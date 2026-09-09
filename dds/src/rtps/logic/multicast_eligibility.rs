@@ -5,7 +5,10 @@ use log::{debug, trace};
 use crate::{
     common::builtin::topic::subscription_builtin_topic_data::SubscriptionBuiltinTopicData,
     rtps::{
-        common::{locator::Locator, sequence::SequenceNumber},
+        common::{
+            locator::{Locator, LOCATOR_KIND_UDP_V4},
+            sequence::SequenceNumber,
+        },
         entities::history::cache_change::CacheChange,
     },
 };
@@ -23,6 +26,10 @@ pub(crate) fn resolve_group_address(group_address: &str) -> Option<Ipv4Addr> {
     group_address.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_multicast)
 }
 
+fn names_an_ipv4_group(locator: &Locator) -> bool {
+    locator.kind() == LOCATOR_KIND_UDP_V4 && locator.to_ip_v4_addr().is_multicast()
+}
+
 pub(crate) fn evaluate_reader_multicast(
     subscription: &SubscriptionBuiltinTopicData,
     has_content_filter: bool,
@@ -34,8 +41,12 @@ pub(crate) fn evaluate_reader_multicast(
     }
 
     let advertised_groups = subscription.multicast_locator_list();
-    let group_locators: Vec<Locator> =
-        advertised_groups.iter().filter(|locator| is_reachable(locator)).cloned().collect();
+    let group_locators: Vec<Locator> = advertised_groups
+        .iter()
+        .filter(|locator| names_an_ipv4_group(locator))
+        .filter(|locator| is_reachable(locator))
+        .cloned()
+        .collect();
 
     if group_locators.is_empty() {
         trace!(
@@ -437,6 +448,36 @@ mod tests {
     #[test]
     fn a_group_that_never_sent_reads_no_hole_below_its_first_change() {
         assert!(group_can_carry_change(&change_with_sn(9), SequenceNumber::UNKNOWN));
+    }
+
+    #[test]
+    fn a_unicast_address_advertised_as_a_group_is_refused() {
+        let subscription = subscription_with_groups(&[Locator::from_ip_v4_addr_and_port(
+            &Ipv4Addr::new(192, 168, 0, 37),
+            USER_TRAFFIC_MULTICAST_PORT,
+        )]);
+
+        assert_eq!(
+            evaluate_reader_multicast(&subscription, false, |_| true),
+            ReaderMulticastVerdict::Ineligible
+        );
+    }
+
+    #[test]
+    fn a_group_is_taken_from_behind_an_address_that_names_none() {
+        let group = group_locator(1);
+        let subscription = subscription_with_groups(&[
+            Locator::from_ip_v4_addr_and_port(
+                &Ipv4Addr::new(192, 168, 0, 37),
+                USER_TRAFFIC_MULTICAST_PORT,
+            ),
+            group.clone(),
+        ]);
+
+        assert_eq!(
+            evaluate_reader_multicast(&subscription, false, |_| true),
+            ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
+        );
     }
 
     #[test]
