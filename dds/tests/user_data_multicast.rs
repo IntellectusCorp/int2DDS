@@ -14,9 +14,10 @@ use int2dds::{
         },
         infrastructure::{
             qos_policy::{
-                HistoryQosPolicy, HistoryQosPolicyKind, PresentationQosAccessScopeKind,
-                PresentationQosPolicy, PropertyQosPolicy, ReaderMulticastExtensionQosPolicy,
-                ReliabilityQosPolicy, ReliabilityQosPolicyKind,
+                DurabilityQosPolicy, DurabilityQosPolicyKind, HistoryQosPolicy,
+                HistoryQosPolicyKind, PresentationQosAccessScopeKind, PresentationQosPolicy,
+                PropertyQosPolicy, ReaderMulticastExtensionQosPolicy, ReliabilityQosPolicy,
+                ReliabilityQosPolicyKind,
             },
             status::StatusMask,
         },
@@ -601,6 +602,20 @@ fn coherent_subscriber_qos() -> SubscriberQos {
     SubscriberQos { presentation: topic_coherent(), ..Default::default() }
 }
 
+fn transient_local_writer_qos() -> DataWriterQos {
+    DataWriterQos {
+        durability: DurabilityQosPolicy { kind: DurabilityQosPolicyKind::TransientLocal },
+        ..reliable_writer_qos()
+    }
+}
+
+fn transient_local_group_reader_qos() -> DataReaderQos {
+    DataReaderQos {
+        durability: DurabilityQosPolicy { kind: DurabilityQosPolicyKind::TransientLocal },
+        ..reliable_group_reader_qos()
+    }
+}
+
 /// Everything a Reader takes over `window`, without stopping early: the point is to see what
 /// does NOT arrive as much as what does.
 fn take_values_for(
@@ -622,6 +637,18 @@ fn take_values_for(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     values
+}
+
+fn write_coherent_set(
+    publisher: &int2dds::dcps::publication::publisher::Publisher,
+    data_writer: &DataWriter<KeyedDataType>,
+    members: &[(i16, i16)],
+) {
+    publisher.begin_coherent_changes().unwrap();
+    for &(key, value) in members {
+        data_writer.write(&KeyedDataType::new(key, value), InstanceHandle::NIL).unwrap();
+    }
+    publisher.end_coherent_changes().unwrap();
 }
 
 #[test]
@@ -657,10 +684,39 @@ fn a_coherent_set_completes_on_every_group_member_with_coherent_access() {
     wait_for_writer_match_count(&data_writer, 2);
 
     let publisher = data_writer.get_publisher().unwrap();
+
+    // Two sets close back to back with nothing taken in between: both have to survive the group
+    // send whole, and neither may borrow a member from the other.
+    write_coherent_set(&publisher, &data_writer, &[(1, 10), (2, 20), (3, 30)]);
+    write_coherent_set(&publisher, &data_writer, &[(4, 40), (5, 50)]);
+
+    for (position, reader) in [&first_reader, &second_reader].into_iter().enumerate() {
+        let mut values = take_values(reader, 5);
+        values.sort_unstable();
+        assert_eq!(
+            values,
+            vec![10, 20, 30, 40, 50],
+            "group member {} must see both coherent sets, and nothing else",
+            position
+        );
+    }
+
+    // A third set stays invisible while it is open, then arrives in one piece.
     publisher.begin_coherent_changes().unwrap();
-    for (key, value) in [(1, 10), (2, 20), (3, 30)] {
+    for (key, value) in [(6, 60), (7, 70), (8, 80)] {
         data_writer.write(&KeyedDataType::new(key, value), InstanceHandle::NIL).unwrap();
     }
+
+    for (position, reader) in [&first_reader, &second_reader].into_iter().enumerate() {
+        let leaked = take_values_for(reader, std::time::Duration::from_millis(300));
+        assert!(
+            leaked.is_empty(),
+            "group member {} must see nothing of a set that is still open, got {:?}",
+            position,
+            leaked
+        );
+    }
+
     publisher.end_coherent_changes().unwrap();
 
     for (position, reader) in [&first_reader, &second_reader].into_iter().enumerate() {
@@ -668,8 +724,8 @@ fn a_coherent_set_completes_on_every_group_member_with_coherent_access() {
         values.sort_unstable();
         assert_eq!(
             values,
-            vec![10, 20, 30],
-            "group member {} must see the whole coherent set, and nothing else",
+            vec![60, 70, 80],
+            "group member {} must see the set that closed last",
             position
         );
     }
@@ -745,6 +801,77 @@ fn a_volatile_member_matched_mid_set_sees_none_of_that_set() {
     let mut early_values = take_values(&early_reader, 2);
     early_values.sort_unstable();
     assert_eq!(early_values, vec![40, 50]);
+
+    cleanup(factory, vec![writer_participant, early_participant, late_participant]);
+}
+
+/// The volatile case above answers only half the question. With TRANSIENT_LOCAL the Writer keeps
+/// its sets, so a Reader joining mid-set is served them from history over unicast while the group
+/// keeps carrying whatever comes next.
+#[test]
+fn a_transient_local_member_matched_mid_set_is_served_the_earlier_sets() {
+    let domain_id = next_domain_id();
+    let factory = DomainParticipantFactory::get_instance();
+
+    let writer_participant = factory
+        .create_participant(domain_id, DomainParticipantQos::default(), None, StatusMask::default())
+        .unwrap();
+    let early_participant = factory
+        .create_participant(domain_id, DomainParticipantQos::default(), None, StatusMask::default())
+        .unwrap();
+    let late_participant = factory
+        .create_participant(domain_id, DomainParticipantQos::default(), None, StatusMask::default())
+        .unwrap();
+
+    let data_writer = create_datawriter(
+        &writer_participant,
+        coherent_publisher_qos(),
+        transient_local_writer_qos(),
+    );
+    let early_reader = create_datareader(
+        &early_participant,
+        coherent_subscriber_qos(),
+        transient_local_group_reader_qos(),
+    );
+    wait_until_matched(&early_reader);
+    wait_for_writer_match_count(&data_writer, 1);
+
+    let publisher = data_writer.get_publisher().unwrap();
+    write_coherent_set(&publisher, &data_writer, &[(1, 10), (2, 20), (3, 30)]);
+    write_coherent_set(&publisher, &data_writer, &[(4, 40), (5, 50)]);
+
+    let mut early_values = take_values(&early_reader, 5);
+    early_values.sort_unstable();
+    assert_eq!(early_values, vec![10, 20, 30, 40, 50], "the early member sees both sets");
+
+    // A third set opens, and the late Reader is matched before it closes.
+    publisher.begin_coherent_changes().unwrap();
+    for (key, value) in [(6, 60), (7, 70)] {
+        data_writer.write(&KeyedDataType::new(key, value), InstanceHandle::NIL).unwrap();
+    }
+
+    let late_reader = create_datareader(
+        &late_participant,
+        coherent_subscriber_qos(),
+        transient_local_group_reader_qos(),
+    );
+    wait_until_matched(&late_reader);
+    wait_for_writer_match_count(&data_writer, 2);
+
+    data_writer.write(&KeyedDataType::new(8, 80), InstanceHandle::NIL).unwrap();
+    publisher.end_coherent_changes().unwrap();
+
+    let mut late_values = take_values(&late_reader, 8);
+    late_values.sort_unstable();
+    assert_eq!(
+        late_values,
+        vec![10, 20, 30, 40, 50, 60, 70, 80],
+        "a durable late joiner must get every closed set plus the set it was matched inside, each whole"
+    );
+
+    let mut early_values = take_values(&early_reader, 3);
+    early_values.sort_unstable();
+    assert_eq!(early_values, vec![60, 70, 80], "the early member still sees the last set whole");
 
     cleanup(factory, vec![writer_participant, early_participant, late_participant]);
 }

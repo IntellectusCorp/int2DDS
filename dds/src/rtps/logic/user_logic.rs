@@ -41,7 +41,7 @@ use crate::rtps::logic::message_processor::multicast_message_processor::Multicas
 use crate::rtps::logic::message_processor::unicast_message_processor::UnicastMessageProcessor;
 use crate::rtps::logic::multicast_eligibility::{
     group_can_carry_change, group_start_sequence_number, group_targets_by_multicast,
-    readers_listening_on, sample_allows_multicast,
+    readers_listening_on,
 };
 use crate::rtps::messages::header::Header;
 use crate::rtps::messages::message_creator::{AckNackRequest, MessageCreator};
@@ -1469,9 +1469,8 @@ impl UserLogic {
             let change_sn = change.sequence_number();
 
             if !group_can_carry_change(&change, group_sent_sn) {
-                // Per-reader state decides here: the hole below the change needs a GAP, and a
-                // coherent set may turn the change itself into one. The single-reader path
-                // already owns both rules, so it is handed the change instead of the group.
+                // The hole below the change needs a GAP, and only per-reader state knows how
+                // far back it runs, so the single-reader path is handed the change.
                 self.advance_group_highest_sent_change_sn(writer, member_guids, group_sent_sn)?;
                 readers_with_sent_data.extend(self.send_group_members_up_to(
                     writer,
@@ -2307,25 +2306,13 @@ impl UserLogic {
             while let Some(change) = cache.next_change_after(current_sn) {
                 current_sn = change.sequence_number();
 
-                if sample_allows_multicast(&change) {
-                    self.send_change_to_multicast_group(
-                        &change,
-                        &group.locator,
-                        writer_entity_id,
-                        &participant,
-                        max_message_size,
-                    )?;
-                } else {
-                    for &index in &group.reader_list {
-                        self.send_change_to_reader_locator(
-                            &change,
-                            &reader_locators[index],
-                            writer_entity_id,
-                            &participant,
-                            max_message_size,
-                        )?;
-                    }
-                }
+                self.send_change_to_multicast_group(
+                    &change,
+                    &group.locator,
+                    writer_entity_id,
+                    &participant,
+                    max_message_size,
+                )?;
             }
 
             for &index in &group.reader_list {

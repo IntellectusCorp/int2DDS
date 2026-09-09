@@ -166,28 +166,6 @@ pub(crate) fn group_can_carry_change(change: &CacheChange, group_sent_sn: Sequen
         return false;
     }
 
-    sample_allows_multicast(change)
-}
-
-/// Whether a sample may go out as one datagram shared by a whole group.
-///
-/// Only a first transmission ever asks: a repair answers one reader's ACKNACK or
-/// NACK_FRAG, so it goes back over that reader's unicast locators and never reaches
-/// here.
-pub(crate) fn sample_allows_multicast(change: &CacheChange) -> bool {
-    // A writer-level coherent set needs no rule here: every member of the group already holds,
-    // or was GAPped past, everything below the group's position, and a reader that lacks a
-    // set's start discards that set when it closes. A group-level set spans several writers,
-    // so no single send loop can tell whether the group holds all of it; it stays on the
-    // per-reader path.
-    if change.presentation_info().group_coherent_set.is_some() {
-        trace!(
-            "[Multicast] SN {} not eligible: belongs to a group coherent set",
-            change.sequence_number()
-        );
-        return false;
-    }
-
     true
 }
 
@@ -199,12 +177,9 @@ mod tests {
     use crate::{
         common::instance_handle::InstanceHandle,
         infrastructure::qos_policy::{DurabilityQosPolicyKind, ReliabilityQosPolicyKind},
-        rtps::{
-            common::{
-                entity_id::EntityId, entity_kind::EntityKind, guid::Guid, sequence::SequenceNumber,
-                types::ChangeKind,
-            },
-            entities::history::cache_change::PresentationInfo,
+        rtps::common::{
+            entity_id::EntityId, entity_kind::EntityKind, guid::Guid, sequence::SequenceNumber,
+            types::ChangeKind,
         },
         subscription::qos::{DataReaderQos, SubscriberQos},
         topic::qos::TopicQos,
@@ -229,10 +204,6 @@ mod tests {
 
     fn writer_guid() -> Guid {
         Guid::new([1; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_WRITER_WITH_KEY))
-    }
-
-    fn plain_change() -> CacheChange {
-        change_with_sn(1)
     }
 
     fn change_with_sn(sn: i64) -> CacheChange {
@@ -439,55 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_first_sample_allows_multicast() {
-        assert!(sample_allows_multicast(&plain_change()));
-    }
-
-    #[test]
-    fn fragmented_first_sample_allows_multicast() {
-        let mut change = plain_change();
-        change.apply_fragmentation(4, 4);
-
-        assert!(sample_allows_multicast(&change));
-    }
-
-    #[test]
-    fn coherent_set_member_allows_multicast() {
-        let mut change = plain_change();
-        change.set_presentation_info(PresentationInfo {
-            coherent_set: Some(SequenceNumber::from_i64(1)),
-            ..Default::default()
-        });
-
-        assert!(sample_allows_multicast(&change));
-    }
-
-    #[test]
-    fn group_coherent_set_member_is_denied() {
-        let mut change = plain_change();
-        change.set_presentation_info(PresentationInfo {
-            group_coherent_set: Some(SequenceNumber::from_i64(1)),
-            ..Default::default()
-        });
-
-        assert!(!sample_allows_multicast(&change));
-    }
-
-    #[test]
-    fn coherent_end_marker_allows_multicast() {
-        let marker = CacheChange::new(
-            ChangeKind::Alive,
-            writer_guid(),
-            InstanceHandle::default(),
-            SequenceNumber::from_i64(2),
-            Vec::new(),
-            None,
-        );
-
-        assert!(sample_allows_multicast(&marker));
-    }
-
-    #[test]
     fn group_with_no_member_starts_from_unknown() {
         assert_eq!(group_start_sequence_number([]), SequenceNumber::UNKNOWN);
     }
@@ -521,17 +443,6 @@ mod tests {
     fn group_carries_a_fragmented_change_it_stands_right_below() {
         let mut change = change_with_sn(5);
         change.apply_fragmentation(4, 4);
-
-        assert!(group_can_carry_change(&change, sn(4)));
-    }
-
-    #[test]
-    fn group_carries_a_coherent_set_member_it_stands_right_below() {
-        let mut change = change_with_sn(5);
-        change.set_presentation_info(PresentationInfo {
-            coherent_set: Some(SequenceNumber::from_i64(5)),
-            ..Default::default()
-        });
 
         assert!(group_can_carry_change(&change, sn(4)));
     }
