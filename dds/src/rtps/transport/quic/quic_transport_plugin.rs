@@ -1,0 +1,2133 @@
+//! QUIC transport plugin: the core's side of the QUIC engine. It decides who
+//! is dialed and what each message is, binds the endpoint and holds the TLS
+//! policy; the engine carries the connections.
+
+use std::collections::HashSet;
+use std::io;
+use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use log::{debug, info};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+use crate::rtps::common::locator::{is_same_host, Locator};
+use crate::rtps::messages::submessage_id::SubmessageId;
+use crate::rtps::messages::traffic_class::first_endpoint_submessage;
+use crate::rtps::transport::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
+use crate::rtps::transport::peer_gate::{candidates, resolve_peers, DialGate};
+use crate::rtps::transport::plugin::{
+    DeliveryKind, IncomingMessage, ListenLoop, ListenLoopHandler, LoopWaker, MessageSource,
+    SendTarget, TransportPlugin,
+};
+use crate::rtps::transport::port_manager::PortManager;
+use crate::rtps::transport::quic::engine::{
+    Delivery, DeliverySink, EngineLoop, EngineSettings, EngineWaker, MessageKind, QuicEngine,
+    StreamKey, TransportSettings,
+};
+use crate::rtps::transport::quic::quic_config::QuicConfig;
+use crate::rtps::transport::quic::quic_host::{credentials_from, CoreQuicHost};
+use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
+use crate::rtps::transport::tls::policy::TlsPolicyHandle;
+use crate::rtps::transport::tls::TlsConfig;
+use crate::rtps::transport::TransportType;
+
+/// Largest value the receive-buffer announcement can carry.
+const UNBOUNDED_RECEIVE_BYTES: usize = u32::MAX as usize;
+
+pub(crate) struct QuicTransportPlugin {
+    domain_id: u32,
+    participant_id: u32,
+    working_ips: Vec<String>,
+    listener_port: u16,
+
+    dial_gate: DialGate,
+
+    /// Where announcements go, and how that list settles as peers answer or
+    /// fail to.
+    announce_targets: Mutex<AnnounceTargets>,
+
+    /// Addresses already named by `report_unreachable_peer`, so one
+    /// misconfigured peer is reported once instead of every announcement.
+    reported_unreachable: Mutex<HashSet<SocketAddr>>,
+
+    /// Advertised in place of the per-NIC addresses when the participant sits
+    /// behind NAT and its peers cannot reach those.
+    public_address: Option<SocketAddr>,
+
+    accept_undefined_peers: bool,
+
+    /// Send every message as a QUIC DATAGRAM rather than on a stream.
+    engine: QuicEngine,
+
+    /// Take-once: the DDS layer runs the receive loop after the first call.
+    listener: Mutex<Option<EngineLoop>>,
+
+    /// Bytes of our own leaf certificate that the participant's GUID prefix
+    /// carries, so peers can tie every message back to the connection it
+    /// authenticated on.
+    identity: Option<[u8; IDENTITY_LEN]>,
+
+    tls_policy: Arc<TlsPolicyHandle>,
+
+    quic_config: QuicConfig,
+}
+
+impl QuicTransportPlugin {
+    /// The listener, taken once. Kept separate from `take_stream_source` so the
+    /// concrete listener is reachable without the boxed trait object.
+    pub(crate) fn take_listener(&self) -> Option<EngineLoop> {
+        self.listener.lock().ok()?.take()
+    }
+
+    pub(crate) fn new(
+        domain_id: u32,
+        participant_id: u32,
+        working_ips: Vec<String>,
+        tls_config: Option<Arc<TlsConfig>>,
+        quic_config: QuicConfig,
+    ) -> io::Result<Self> {
+        let peers = resolve_peers(&quic_config.initial_peers);
+        let connect_timeout = quic_config.connect_timeout;
+        let dial_retry_interval = quic_config.dial_retry_interval;
+
+        // QUIC has no multicast: a peer is reached because it was named, never
+        // because it was overheard. With the dial gate closed, an empty list is
+        // a participant that can neither reach anyone nor be reached, so it is
+        // refused here rather than left to look alive and stay silent.
+        if quic_config.transport_type == TransportType::Quic
+            && !quic_config.accept_undefined_peers
+            && peers.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "No initial peers configured for the QUIC transport (domain={domain_id}). \
+                     QUIC has no multicast, so every peer has to be named: set the \
+                     int2dds.initial_peers QoS property (or INT2DDS_INITIAL_PEERS) to \
+                     '127.0.0.1:0' for this host, to '<ip>:0' to search another host, or to \
+                     an exact ip:port."
+                ),
+            ));
+        }
+
+        let port_manager = quic_config.port_manager;
+        let dial_gate = DialGate::new(&peers, None, Self::domain_block(domain_id, &port_manager));
+        let announce_targets = Mutex::new(AnnounceTargets::new(
+            candidates(
+                &peers,
+                |index| port_manager.calculate_quic_physical_port(domain_id, index).ok(),
+                quic_config.peer_search_slots,
+            ),
+            Some(PEER_PRUNE_DELAY),
+            Instant::now(),
+        ));
+
+        let Some(tls_config) = tls_config else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC transport requires TLS certificates \
+                 (int2dds.tls.ca_file/cert_file/key_file)",
+            ));
+        };
+        let server_name = tls_config.server_name.clone();
+        let identity = tls_config.load_cert_chain()?.first().map(identity_from_cert);
+
+        if !tls_config.verify_peer {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "QUIC always uses mutual TLS, so {}=false is not supported on it",
+                    crate::rtps::transport::tls::config::keys::VERIFY_PEER
+                ),
+            ));
+        }
+        let tls_policy = Arc::new(TlsPolicyHandle::new(&tls_config)?);
+        let credentials = credentials_from(&tls_policy)?;
+
+        let (socket, participant_id) =
+            Self::bind_endpoint(domain_id, participant_id, &quic_config)?;
+        let (engine, listener) = QuicEngine::open(
+            socket,
+            EngineSettings {
+                transport: transport_settings(&quic_config),
+                server_name,
+                connect_timeout,
+                dial_retry_interval,
+                send_queue_bytes: quic_config.send_queue_bytes,
+            },
+            credentials,
+            Arc::new(CoreQuicHost::new(Arc::clone(&tls_policy))),
+        )?;
+        let listener_port = engine.local_port();
+
+        info!(
+            "[QuicTransportPlugin] Created (domain={}, pid={}, port={})",
+            domain_id, participant_id, listener_port
+        );
+
+        Ok(Self {
+            domain_id,
+            participant_id,
+            working_ips,
+            listener_port,
+            dial_gate,
+            announce_targets,
+            reported_unreachable: Mutex::new(HashSet::new()),
+            public_address: quic_config.public_address,
+            accept_undefined_peers: quic_config.accept_undefined_peers,
+            engine,
+            listener: Mutex::new(Some(listener)),
+            identity,
+            tls_policy,
+            quic_config,
+        })
+    }
+
+    /// Both discovery and user-data advertise the same locator. Traffic kind
+    /// is recovered from each message, not from a port.
+    fn advertised_quic_locators(&self) -> Vec<Locator> {
+        if let Some(public_addr) = self.public_address {
+            if let IpAddr::V4(v4) = public_addr.ip() {
+                return vec![Locator::from_quic_v4(v4, public_addr.port() as u32)];
+            }
+        }
+
+        if let Some(ext_ip) = crate::common::env::get_external_address() {
+            return vec![Locator::from_quic_v4(ext_ip, self.listener_port as u32)];
+        }
+
+        self.working_ips
+            .iter()
+            .filter_map(|ip_str| ip_str.parse::<Ipv4Addr>().ok())
+            .map(|ip| Locator::from_quic_v4(ip, self.listener_port as u32))
+            .collect()
+    }
+
+    /// Bind the socket this participant answers on, and report which
+    /// participant id it ended up owning.
+    ///
+    /// An explicit `bind_port` is taken as given and never searched around: the
+    /// operator named that port, so a conflict has to surface rather than be
+    /// worked around. Otherwise the domain formula is walked upwards until a free
+    /// slot is found, which is what lets several participants share a host while
+    /// every port stays computable by a peer. The walk stops at the end of this
+    /// domain's own block — one step further would hand out the next domain's
+    /// base port and break the isolation between domains.
+    fn bind_endpoint(
+        domain_id: u32,
+        first_participant_id: u32,
+        quic_config: &QuicConfig,
+    ) -> io::Result<(UdpSocket, u32)> {
+        // One socket serves both directions, so a peer dialing back reaches the advertised port.
+        // The port is never shared, so a bind on a held port fails and the walk below moves on.
+        let open = |port: u16| -> io::Result<UdpSocket> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            if let Some(size) = quic_config.so_rcvbuf {
+                socket.set_recv_buffer_size(size)?;
+            }
+            if let Some(size) = quic_config.so_sndbuf {
+                socket.set_send_buffer_size(size)?;
+            }
+            let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+            socket.bind(&SockAddr::from(bind_addr))?;
+
+            let std_sock: UdpSocket = socket.into();
+            std_sock.set_nonblocking(true)?;
+            Ok(std_sock)
+        };
+
+        let port_manager = quic_config.port_manager;
+        let max_participant_id = port_manager.max_quic_participant_id()?;
+        let (first_participant_id, last_participant_id) = match quic_config.participant_id {
+            Some(fixed_participant_id) => (fixed_participant_id, fixed_participant_id),
+            None => (first_participant_id, max_participant_id),
+        };
+
+        if let Some(port) = quic_config.bind_port {
+            return open(port).map(|socket| (socket, first_participant_id)).map_err(|e| {
+                log::error!(
+                    "[QuicTransportPlugin] Failed to bind QUIC endpoint on the configured port {} \
+                     (domain={}): {}. int2dds.transport.QUICv4.bind_port is used as given, so \
+                     give each participant its own port or drop the property to have one picked \
+                     from the domain formula.",
+                    port,
+                    domain_id,
+                    e
+                );
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "Failed to bind QUIC endpoint on the configured port {} (domain={}): {}",
+                        port, domain_id, e
+                    ),
+                )
+            });
+        }
+
+        if first_participant_id > max_participant_id {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "No QUIC port left for domain {}: participant id {} is past the domain's \
+                     last slot {}",
+                    domain_id, first_participant_id, max_participant_id
+                ),
+            ));
+        }
+
+        let mut last_error = None;
+        for participant_id in first_participant_id..=last_participant_id {
+            let port = port_manager.calculate_quic_physical_port(domain_id, participant_id)?;
+            match open(port) {
+                Ok(socket) => return Ok((socket, participant_id)),
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && quic_config.participant_id.is_none() =>
+                {
+                    debug!(
+                        "[QuicTransportPlugin] Port {} taken, trying participant id {}",
+                        port,
+                        participant_id + 1
+                    );
+                    last_error = Some(e);
+                }
+                Err(e) => {
+                    log::error!(
+                        "[QuicTransportPlugin] Failed to bind QUIC endpoint on port {} for \
+                         participant id {} (domain={}): {}",
+                        port,
+                        participant_id,
+                        domain_id,
+                        e
+                    );
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "Failed to bind QUIC endpoint on port {} for participant id {} \
+                             (domain={}): {}",
+                            port, participant_id, domain_id, e
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let first_port =
+            port_manager.calculate_quic_physical_port(domain_id, first_participant_id)?;
+        let last_port =
+            port_manager.calculate_quic_physical_port(domain_id, last_participant_id)?;
+        log::error!(
+            "[QuicTransportPlugin] No free QUIC port for domain {}: ports {}..={} are all in use. \
+             A domain holds at most {} participants per host; the next port belongs to domain {}.",
+            domain_id,
+            first_port,
+            last_port,
+            max_participant_id + 1,
+            domain_id + 1
+        );
+        Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "No free QUIC port for domain {} (tried {}..={}): {}",
+                domain_id,
+                first_port,
+                last_port,
+                last_error.map(|e| e.to_string()).unwrap_or_default()
+            ),
+        ))
+    }
+
+    /// The ports this domain hands out to its QUIC participants.
+    fn domain_block(domain_id: u32, port_manager: &PortManager) -> RangeInclusive<u16> {
+        // No port at all for the domain's first slot leaves the block empty
+        let Ok(first) = port_manager.calculate_quic_physical_port(domain_id, 0) else {
+            return RangeInclusive::new(1, 0);
+        };
+
+        // Slots above 65535 have no port, so the block ends at u16::MAX
+        let last = port_manager
+            .max_quic_participant_id()
+            .and_then(|last_id| port_manager.calculate_quic_physical_port(domain_id, last_id))
+            .unwrap_or(u16::MAX);
+
+        first..=last
+    }
+
+    /// Whether an outbound dial to `addr` is permitted. Restricted to what the
+    /// dial gate admits unless `accept_undefined_peers` is set.
+    fn should_dial(&self, addr: &SocketAddr) -> bool {
+        self.accept_undefined_peers || self.dial_gate.permits(addr)
+    }
+
+    /// Record that a participant lives at `addr`, so announcements keep going
+    /// there and the address is never given up on.
+    fn note_participant_at(&self, addr: SocketAddr) {
+        match self.announce_targets.lock() {
+            Ok(mut targets) => targets.confirm(addr),
+            Err(poisoned) => poisoned.into_inner().confirm(addr),
+        };
+    }
+
+    /// Report a peer this participant has discovered but is not allowed to
+    /// answer, once per address.
+    ///
+    /// Only an address on a host this participant was meant to reach is
+    /// reported — one already named in the configuration, or this host itself.
+    /// A port outside the list there means a participant landed on a slot the
+    /// list does not cover and the two will never match. A locator on any other
+    /// host is the dial gate doing its job: a peer with several NICs advertises
+    /// one locator per NIC, and skipping the ones not named is expected rather
+    /// than a fault.
+    fn report_unreachable_peer(&self, addr: &SocketAddr) {
+        if !self.dial_gate.names_host(&addr.ip()) && !is_same_host(*addr) {
+            return;
+        }
+        let first_report = match self.reported_unreachable.lock() {
+            Ok(mut reported) => reported.insert(*addr),
+            Err(_) => false,
+        };
+        if first_report {
+            log::error!(
+                "[QuicTransportPlugin] Discovered a participant at {} but it is not reachable \
+                 through int2dds.initial_peers, so nothing will be sent to it and the two will \
+                 not match. That host was meant to be reachable, so a participant landed on a \
+                 port the list does not cover: add {} to the list.",
+                addr,
+                addr
+            );
+        }
+    }
+}
+
+impl TransportPlugin for QuicTransportPlugin {
+    fn identity_bytes(&self) -> Option<[u8; IDENTITY_LEN]> {
+        self.identity
+    }
+
+    fn tls_policy(&self) -> Option<Arc<TlsPolicyHandle>> {
+        Some(Arc::clone(&self.tls_policy))
+    }
+
+    fn reload_tls_policy(&self) -> io::Result<()> {
+        let policy = &self.tls_policy;
+        policy.reload().inspect_err(|error| {
+            log::error!("TLS policy reload failed, the policy in force is kept: {error}");
+        })?;
+        let rebuilt = credentials_from(policy)
+            .and_then(|credentials| self.engine.replace_credentials(credentials));
+        self.engine.recheck_peers();
+        rebuilt.inspect_err(|error| {
+            log::error!("QUIC kept its handshake settings after the TLS policy reload: {error}");
+        })
+    }
+
+    fn send(&self, data: &[u8], target: &SendTarget) -> io::Result<()> {
+        match target {
+            SendTarget::SPDPDiscovery { .. } => {
+                // The list announcements go to is this transport's own: it
+                // starts from the configuration and narrows to the peers that
+                // answer, which the caller has no way to track.
+                let targets = match self.announce_targets.lock() {
+                    Ok(mut targets) => targets.due(Instant::now()),
+                    Err(poisoned) => poisoned.into_inner().due(Instant::now()),
+                };
+                for peer in &targets {
+                    let _ = self.engine.send_stream(*peer, StreamKey::Discovery, data);
+                }
+                Ok(())
+            }
+            SendTarget::SEDPDiscovery(locator) | SendTarget::UserData(locator) => {
+                if !locator.is_quic() {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported, locator.kind_name()));
+                }
+                let addr =
+                    SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
+                if !self.should_dial(&addr) {
+                    debug!("[QuicTransportPlugin] skip non-initial-peer locator {}", addr);
+                    self.report_unreachable_peer(&addr);
+                    return Ok(());
+                }
+                // Reaching this point means a participant was discovered there,
+                // which is the only evidence that settles a guessed address.
+                self.note_participant_at(addr);
+                let key = match target {
+                    SendTarget::UserData(_) => user_stream_key(data),
+                    _ => StreamKey::Discovery,
+                };
+                self.engine.send_stream(addr, key, data)
+            }
+        }
+    }
+
+    fn can_handle(&self, locator: &Locator) -> bool {
+        locator.is_quic()
+    }
+
+    fn advertised_receive_buffer_size(&self) -> Option<usize> {
+        Some(UNBOUNDED_RECEIVE_BYTES)
+    }
+
+    /// Every address a discovery or user-data send reaches is confirmed into the announcement
+    /// list, and a confirmed address is announced to on every round.
+    fn announces_to_each_known_peer(&self) -> bool {
+        true
+    }
+
+    fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+        self.advertised_quic_locators()
+    }
+
+    fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+        self.advertised_quic_locators()
+    }
+
+    fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+        None
+    }
+
+    fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+        None
+    }
+
+    fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+        None
+    }
+
+    fn take_stream_source(&self) -> Option<MessageSource> {
+        Some(MessageSource::Loop(Box::new(QuicLoop(self.take_listener()?))))
+    }
+
+    fn port(&self) -> u16 {
+        self.listener_port
+    }
+
+    fn tcp_listener_port(&self) -> Option<u16> {
+        // This hook builds TCP locators only; QUIC advertises its own.
+        None
+    }
+
+    fn participant_id(&self) -> u32 {
+        self.participant_id
+    }
+
+    fn close(&self) {
+        self.engine.close();
+        debug!("[QuicTransportPlugin] Closed");
+    }
+
+    fn disconnect_peer(&self, locators: &[Locator]) {
+        let mut seen: Vec<SocketAddr> = Vec::new();
+        for locator in locators {
+            if !locator.is_quic() {
+                continue;
+            }
+            let addr = SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
+            if !seen.contains(&addr) {
+                seen.push(addr);
+                let now = Instant::now();
+                match self.announce_targets.lock() {
+                    Ok(mut targets) => targets.revoke(addr, now),
+                    Err(poisoned) => poisoned.into_inner().revoke(addr, now),
+                }
+                self.engine.disconnect_peer(addr);
+            }
+        }
+    }
+}
+
+fn transport_settings(config: &QuicConfig) -> TransportSettings {
+    TransportSettings {
+        idle_timeout: config.idle_timeout,
+        keepalive_interval: config.keepalive_interval,
+        max_uni_streams: config.max_uni_streams,
+        send_window: config.send_window,
+        stream_receive_window: config.stream_receive_window,
+        receive_window: config.receive_window,
+        initial_mtu: config.initial_mtu,
+        ack_eliciting_threshold: config.ack_eliciting_threshold,
+        alpn: config.alpn.clone(),
+    }
+}
+
+/// The engine's receive loop, run by the DDS listening task.
+struct QuicLoop(EngineLoop);
+
+impl LoopWaker for EngineWaker {
+    fn wake(&self) -> io::Result<()> {
+        EngineWaker::wake(self)
+    }
+}
+
+impl ListenLoop for QuicLoop {
+    fn shutdown_waker(&self) -> Arc<dyn LoopWaker> {
+        Arc::new(self.0.waker())
+    }
+
+    fn run(self: Box<Self>, handler: &mut dyn ListenLoopHandler) -> io::Result<()> {
+        self.0.run(&mut HandlerSink(handler))
+    }
+}
+
+struct HandlerSink<'a>(&'a mut dyn ListenLoopHandler);
+
+impl DeliverySink for HandlerSink<'_> {
+    fn deliver(&mut self, delivery: Delivery) {
+        let locator_kind = delivery.locator_kind;
+        let (kind, message) = classify(delivery);
+        self.0.deliver(kind, locator_kind, message);
+    }
+
+    fn keep_running(&self) -> bool {
+        self.0.keep_running()
+    }
+}
+
+/// The stream a message came on tells its kind.
+fn classify(delivery: Delivery) -> (DeliveryKind, IncomingMessage) {
+    let kind = match delivery.stream_kind {
+        MessageKind::Discovery => DeliveryKind::Discovery,
+        MessageKind::UserData => DeliveryKind::UserData,
+    };
+    let message = IncomingMessage {
+        data: delivery.data,
+        source: delivery.source,
+        peer_identity: delivery.peer_identity,
+    };
+    (kind, message)
+}
+
+/// ACKNACK and NACK_FRAG go to one shared stream: one message may answer several writers,
+/// and the id it names belongs to the peer, where it could equal a local writer's.
+fn user_stream_key(data: &[u8]) -> StreamKey {
+    match first_endpoint_submessage(data) {
+        Some((SubmessageId::ACKNACK | SubmessageId::NACK_FRAG, _)) | None => StreamKey::Control,
+        Some((_, writer_id)) => StreamKey::Writer(writer_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use crate::rtps::transport::framing::{test_framed, test_message};
+    use crate::rtps::transport::tls::test_pki::{
+        with_crls, with_lists, LeafSpec, TestCa, TestLeaf,
+    };
+
+    const BUILTIN_WRITER_KIND: u8 = 0xC2;
+    const USER_WRITER_KIND: u8 = 0x02;
+
+    /// The RTPS header, the length submessage and the DATA submessage header
+    /// come before the payload in what the receive loop hands out.
+    const PAYLOAD_OFFSET: usize = 52;
+
+    fn next_test_domain() -> u32 {
+        crate::test_utils::unique_domain_id() as u32
+    }
+
+    struct CertFiles {
+        ca: PathBuf,
+        cert: PathBuf,
+        key: PathBuf,
+        /// A second leaf under the same CA, for the case of a peer that passes
+        /// mTLS yet is not the participant it claims to be.
+        other_cert: PathBuf,
+        other_key: PathBuf,
+    }
+
+    impl CertFiles {
+        fn remove(&self) {
+            for path in [&self.ca, &self.cert, &self.key, &self.other_cert, &self.other_key] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Every call gets its own file names, so tests running side by side never
+    /// share a certificate on disk.
+    fn generate_certs() -> CertFiles {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let tag = format!("{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+
+        let ca_key = rcgen::KeyPair::generate().expect("ca key");
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca self-sign");
+
+        let leaf = || {
+            let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+            let mut leaf_params =
+                rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+            leaf_params.extended_key_usages = vec![
+                rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+                rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            ];
+            let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).expect("leaf sign");
+            (leaf_cert.pem(), leaf_key.serialize_pem())
+        };
+        let (leaf_pem, leaf_key_pem) = leaf();
+        let (other_pem, other_key_pem) = leaf();
+
+        let dir = std::env::temp_dir();
+        let ca = dir.join(format!("int2dds_quic_ca_{tag}.pem"));
+        let cert = dir.join(format!("int2dds_quic_cert_{tag}.pem"));
+        let key = dir.join(format!("int2dds_quic_key_{tag}.pem"));
+        let other_cert = dir.join(format!("int2dds_quic_cert2_{tag}.pem"));
+        let other_key = dir.join(format!("int2dds_quic_key2_{tag}.pem"));
+        std::fs::write(&ca, ca_cert.pem()).expect("write ca");
+        std::fs::write(&cert, leaf_pem).expect("write cert");
+        std::fs::write(&key, leaf_key_pem).expect("write key");
+        std::fs::write(&other_cert, other_pem).expect("write other cert");
+        std::fs::write(&other_key, other_key_pem).expect("write other key");
+
+        CertFiles { ca, cert, key, other_cert, other_key }
+    }
+
+    fn tls_from(files: &CertFiles) -> Arc<TlsConfig> {
+        Arc::new(TlsConfig {
+            ca_file: files.ca.clone(),
+            cert_file: files.cert.clone(),
+            key_file: files.key.clone(),
+            server_name: Some("localhost".to_string()),
+            verify_peer: true,
+            revocation: None,
+            allow_file: None,
+            deny_file: None,
+        })
+    }
+
+    /// The same CA, a different leaf: a peer the handshake accepts and whose
+    /// identity bytes differ from the first one's.
+    fn other_tls_from(files: &CertFiles) -> Arc<TlsConfig> {
+        Arc::new(TlsConfig {
+            ca_file: files.ca.clone(),
+            cert_file: files.other_cert.clone(),
+            key_file: files.other_key.clone(),
+            server_name: Some("localhost".to_string()),
+            verify_peer: true,
+            revocation: None,
+            allow_file: None,
+            deny_file: None,
+        })
+    }
+
+    /// Writes `identity` into the header's GUID prefix, where a participant
+    /// carries the bytes derived from its certificate.
+    fn with_prefix_identity(mut message: Vec<u8>, identity: [u8; IDENTITY_LEN]) -> Vec<u8> {
+        message[10..10 + IDENTITY_LEN].copy_from_slice(&identity);
+        message
+    }
+
+    fn quic_config(bind_port: Option<u16>, peer: SocketAddr) -> QuicConfig {
+        QuicConfig {
+            transport_type: TransportType::Quic,
+            bind_port,
+            initial_peers: vec![peer.into()],
+            ..QuicConfig::default()
+        }
+    }
+
+    fn make_plugin(
+        domain: u32,
+        participant_id: u32,
+        tls: &Arc<TlsConfig>,
+        cfg: QuicConfig,
+    ) -> QuicTransportPlugin {
+        QuicTransportPlugin::new(
+            domain,
+            participant_id,
+            vec!["127.0.0.1".to_string()],
+            Some(tls.clone()),
+            cfg,
+        )
+        .expect("plugin")
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn identity_bytes_come_from_the_configured_leaf_certificate() {
+        let files = generate_certs();
+        let tls = tls_from(&files);
+        let plugin = make_plugin(91, 0, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+
+        let leaf = tls.load_cert_chain().expect("chain").remove(0);
+        assert_eq!(plugin.identity_bytes(), Some(identity_from_cert(&leaf)));
+
+        let other = tls_from(&generate_certs());
+        let second = make_plugin(91, 1, &other, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        assert_ne!(plugin.identity_bytes(), second.identity_bytes());
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn discovery_does_not_repeat_spdp_to_a_peer_the_announcement_already_reaches() {
+        use crate::rtps::entities::entity::Entity as _;
+        use crate::rtps::entities::participant::Participant;
+        use crate::rtps::logic::sedp_logic::SedpLogic;
+        use crate::utils::timer::timer_handler::TimerHandler;
+
+        let tls = tls_from(&generate_certs());
+        let plugin =
+            Arc::new(make_plugin(91, 2, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap())));
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let sedp_logic = SedpLogic::new(participant.clone(), plugin.clone());
+
+        let repeats = sedp_logic.repeats_spdp_to_each_peer();
+
+        plugin.close();
+        TimerHandler::get_instance(participant.guid().prefix())
+            .lock()
+            .expect("timer handler")
+            .terminate();
+        assert!(
+            !repeats,
+            "every confirmed peer already gets the periodic announcement, so a per-peer SPDP \
+             timer only doubles the discovery traffic"
+        );
+    }
+
+    fn locator_of(plugin: &QuicTransportPlugin) -> Locator {
+        plugin.advertised_default_unicast_locators().into_iter().next().expect("locator")
+    }
+
+    fn addr_of(plugin: &QuicTransportPlugin) -> SocketAddr {
+        format!("127.0.0.1:{}", locator_of(plugin).port()).parse().unwrap()
+    }
+
+    /// A user DATA message whose payload starts with `counter`.
+    fn numbered(sender: &QuicTransportPlugin, counter: u32, payload_len: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; payload_len];
+        payload[..4].copy_from_slice(&counter.to_be_bytes());
+        sent_by(sender, test_message(USER_WRITER_KIND, &payload))
+    }
+
+    /// A message as a participant sends it: the header prefix carries the
+    /// sender's own identity, which the receiver checks the connection against.
+    fn sent_by(sender: &QuicTransportPlugin, message: Vec<u8>) -> Vec<u8> {
+        with_prefix_identity(message, sender.identity_bytes().expect("identity"))
+    }
+
+    fn counter_of(message: &IncomingMessage) -> u32 {
+        let bytes = &message.data[PAYLOAD_OFFSET..PAYLOAD_OFFSET + 4];
+        u32::from_be_bytes(bytes.try_into().expect("counter"))
+    }
+
+    /// Runs a plugin's receive loop on its own thread, as the listening task
+    /// does, and hands every message it delivers to the test.
+    struct ReceiveLoop {
+        rx: flume::Receiver<(DeliveryKind, IncomingMessage)>,
+        stop: Arc<AtomicBool>,
+        waker: Arc<dyn LoopWaker>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    struct ChannelHandler {
+        tx: flume::Sender<(DeliveryKind, IncomingMessage)>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl ListenLoopHandler for ChannelHandler {
+        fn deliver(&mut self, kind: DeliveryKind, _locator_kind: i32, message: IncomingMessage) {
+            let _ = self.tx.send((kind, message));
+        }
+
+        fn keep_running(&self) -> bool {
+            !self.stop.load(Ordering::Acquire)
+        }
+    }
+
+    impl ReceiveLoop {
+        fn start(plugin: &QuicTransportPlugin) -> Self {
+            let listen_loop =
+                Box::new(QuicLoop(plugin.take_listener().expect("expected a QUIC listener")));
+            let (tx, rx) = flume::unbounded();
+            let stop = Arc::new(AtomicBool::new(false));
+            let waker = listen_loop.shutdown_waker();
+            let mut handler = ChannelHandler { tx, stop: Arc::clone(&stop) };
+            let thread = std::thread::spawn(move || {
+                listen_loop.run(&mut handler).expect("receive loop");
+            });
+            Self { rx, stop, waker, thread: Some(thread) }
+        }
+
+        /// `None` once nothing has arrived for `wait`, for asserting that a
+        /// message was dropped rather than merely slow.
+        fn recv_within(&self, wait: Duration) -> Option<(DeliveryKind, IncomingMessage)> {
+            self.rx.recv_timeout(wait).ok()
+        }
+
+        fn recv(&self) -> (DeliveryKind, IncomingMessage) {
+            self.rx.recv_timeout(Duration::from_secs(10)).expect("a message from the receive loop")
+        }
+
+        fn recv_user(&self) -> IncomingMessage {
+            let (kind, message) = self.recv();
+            assert_eq!(kind, DeliveryKind::UserData);
+            message
+        }
+
+        fn stop(mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = self.waker.wake();
+            if let Some(thread) = self.thread.take() {
+                thread.join().expect("receive loop");
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_keeps_its_own_stream_and_readers_share_one() {
+        let data = test_message(USER_WRITER_KIND, b"sample");
+        let mut heartbeat = data.clone();
+        heartbeat[20] = SubmessageId::HEARTBEAT.as_u8();
+        heartbeat[28..32].copy_from_slice(&[0, 1, 0, USER_WRITER_KIND]);
+        let mut acknack = heartbeat.clone();
+        acknack[20] = SubmessageId::ACKNACK.as_u8();
+
+        let writer = StreamKey::Writer([0, 1, 0, USER_WRITER_KIND]);
+        assert_eq!(user_stream_key(&data), writer);
+        assert_eq!(user_stream_key(&heartbeat), writer);
+        assert_eq!(user_stream_key(&acknack), StreamKey::Control);
+        assert_eq!(user_stream_key(&data[..20]), StreamKey::Control);
+    }
+
+    /// Past the peer's stream limit a writer shares the control stream, so its
+    /// frames still arrive, each writer's in order.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn writers_past_the_stream_limit_share_the_control_stream() {
+        const WRITERS: u8 = 4;
+        const PER_WRITER: u32 = 20;
+        const WRITER_KEY_BYTE: usize = 34;
+        const DELIVERED_WRITER_KEY_BYTE: usize = WRITER_KEY_BYTE + 8;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        // Room for discovery, control and a single writer stream.
+        let mut receiver_cfg = quic_config(Some(0), "127.0.0.1:1".parse().unwrap());
+        receiver_cfg.max_uni_streams = Some(3);
+        let receiver = make_plugin(domain, 1, &tls, receiver_cfg);
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        sender.send(&numbered(&sender, u32::MAX, 64), &SendTarget::UserData(&loc)).expect("prime");
+        assert_eq!(counter_of(&receiver_loop.recv_user()), u32::MAX);
+
+        for i in 0..PER_WRITER {
+            for writer in 0..WRITERS {
+                let mut message = numbered(&sender, i, 64);
+                message[WRITER_KEY_BYTE] = writer;
+                sender.send(&message, &SendTarget::UserData(&loc)).expect("send");
+            }
+        }
+
+        let mut next = [0u32; WRITERS as usize];
+        for _ in 0..PER_WRITER * WRITERS as u32 {
+            let message = receiver_loop.recv_user();
+            let writer = message.data[DELIVERED_WRITER_KEY_BYTE] as usize;
+            assert_eq!(counter_of(&message), next[writer], "writer {writer} out of order");
+            next[writer] += 1;
+        }
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn user_data_round_trips_over_mtls_quic() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+        assert!(loc.is_quic());
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        let rtps = sent_by(&sender, test_message(USER_WRITER_KIND, b"payload"));
+        sender.send(&rtps, &SendTarget::UserData(&loc)).expect("send");
+
+        let msg = receiver_loop.recv_user();
+        assert_eq!(msg.data.as_ref(), test_framed(&rtps).as_slice());
+        assert_eq!(msg.source, addr_of(&sender));
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// The receive side judges a frame's prefix against the certificate of the
+    /// connection it came on, so the frame has to arrive with that identity
+    /// rather than the one its header claims.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_delivered_frame_carries_the_identity_of_its_connection() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let impostor_tls = other_tls_from(&certs);
+        let impostor =
+            make_plugin(domain, 0, &impostor_tls, quic_config(Some(0), addr_of(&receiver)));
+        let impostor_loop = ReceiveLoop::start(&impostor);
+
+        let victim = receiver.identity_bytes().expect("identity");
+        assert_ne!(impostor.identity_bytes(), Some(victim));
+
+        let forged = with_prefix_identity(test_message(USER_WRITER_KIND, b"forged"), victim);
+        impostor.send(&forged, &SendTarget::UserData(&loc)).expect("send");
+
+        let delivered = receiver_loop.recv_user();
+        assert_eq!(delivered.peer_identity, impostor.identity_bytes());
+
+        impostor.close();
+        receiver.close();
+        impostor_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// Content never decides the kind: a message sent as discovery arrives as
+    /// discovery whatever writer it names, the way a separate port would keep it.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn the_stream_a_message_travels_on_decides_its_kind() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        let user_writer_as_discovery =
+            sent_by(&sender, test_message(USER_WRITER_KIND, b"discovery"));
+        let builtin_writer_as_user = sent_by(&sender, test_message(BUILTIN_WRITER_KIND, b"user"));
+        sender.send(&user_writer_as_discovery, &SendTarget::SEDPDiscovery(&loc)).expect("send");
+        sender.send(&builtin_writer_as_user, &SendTarget::UserData(&loc)).expect("send");
+
+        let mut seen = [receiver_loop.recv(), receiver_loop.recv()];
+        seen.sort_by_key(|(kind, _)| *kind as u8);
+        assert_eq!(seen[0].0, DeliveryKind::Discovery);
+        assert_eq!(seen[0].1.data.as_ref(), test_framed(&user_writer_as_discovery).as_slice());
+        assert_eq!(seen[1].0, DeliveryKind::UserData);
+        assert_eq!(seen[1].1.data.as_ref(), test_framed(&builtin_writer_as_user).as_slice());
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// A large message followed by a small one is the case that breaks: with a
+    /// stream per message the connection schedules the two round-robin, the
+    /// small one finishes first, and a BestEffort reader then discards the
+    /// earlier sample as stale.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn messages_arrive_in_send_order() {
+        const TOTAL: u32 = 80;
+        const LARGE_LEN: usize = 60 * 1024;
+        const SMALL_LEN: usize = 64;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        // Establish the connection before the run below. Sends made while the
+        // dial is in flight land in the bounded dial window, which these frames
+        // would overflow — a different case, covered by its own test.
+        sender
+            .send(&numbered(&sender, u32::MAX, SMALL_LEN), &SendTarget::UserData(&loc))
+            .expect("prime");
+        assert_eq!(counter_of(&receiver_loop.recv_user()), u32::MAX);
+
+        for i in 0..TOTAL {
+            let len = if i % 2 == 0 { LARGE_LEN } else { SMALL_LEN };
+            sender.send(&numbered(&sender, i, len), &SendTarget::UserData(&loc)).expect("send");
+        }
+
+        let seen: Vec<u32> = (0..TOTAL).map(|_| counter_of(&receiver_loop.recv_user())).collect();
+        let expected: Vec<u32> = (0..TOTAL).collect();
+        assert_eq!(seen, expected, "messages were delivered out of send order");
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// A large sample reaches the transport as one burst of fragments, many times
+    /// the default queue. With a user stream budget sized for it, none may be lost.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_burst_within_the_configured_send_queue_reaches_the_reader_whole() {
+        const TOTAL: u32 = 800;
+        const LEN: usize = 60 * 1024;
+        const SMALL_LEN: usize = 64;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let mut sender_cfg = quic_config(Some(0), addr_of(&receiver));
+        sender_cfg.send_queue_bytes = 64 * 1024 * 1024;
+        let sender = make_plugin(domain, 0, &tls, sender_cfg);
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        sender
+            .send(&numbered(&sender, u32::MAX, SMALL_LEN), &SendTarget::UserData(&loc))
+            .expect("prime");
+        assert_eq!(counter_of(&receiver_loop.recv_user()), u32::MAX);
+
+        for i in 0..TOTAL {
+            sender.send(&numbered(&sender, i, LEN), &SendTarget::UserData(&loc)).expect("send");
+        }
+
+        let mut seen = Vec::new();
+        while let Some((_, message)) = receiver_loop.recv_within(Duration::from_secs(3)) {
+            seen.push(counter_of(&message));
+        }
+        let expected: Vec<u32> = (0..TOTAL).collect();
+        let first_missing = expected.iter().find(|i| !seen.contains(i));
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+
+        assert_eq!(
+            seen.len(),
+            expected.len(),
+            "{} of {} messages ({} MiB) arrived, first missing {:?}",
+            seen.len(),
+            TOTAL,
+            TOTAL as usize * LEN / (1024 * 1024),
+            first_missing
+        );
+        assert_eq!(seen, expected);
+    }
+
+    /// A frame larger than the room left in the send window is taken only in
+    /// part. The rest has to go out once acknowledgements free the window,
+    /// even though the stream itself still has credit to spare.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_frame_cut_by_the_send_window_is_finished_later() {
+        const SEND_WINDOW: u64 = 16 * 1024;
+        const LARGE_LEN: usize = 60 * 1024;
+        const SMALL_LEN: usize = 64;
+        const TRAILING: u32 = 4;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let mut sender_cfg = quic_config(Some(0), addr_of(&receiver));
+        sender_cfg.send_window = Some(SEND_WINDOW);
+        let sender = make_plugin(domain, 0, &tls, sender_cfg);
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        sender
+            .send(&numbered(&sender, u32::MAX, SMALL_LEN), &SendTarget::UserData(&loc))
+            .expect("prime");
+        assert_eq!(counter_of(&receiver_loop.recv_user()), u32::MAX);
+
+        sender.send(&numbered(&sender, 0, LARGE_LEN), &SendTarget::UserData(&loc)).expect("send");
+        for i in 1..=TRAILING {
+            sender
+                .send(&numbered(&sender, i, SMALL_LEN), &SendTarget::UserData(&loc))
+                .expect("send");
+        }
+
+        let seen: Vec<u32> =
+            (0..=TRAILING).map(|_| counter_of(&receiver_loop.recv_user())).collect();
+        let expected: Vec<u32> = (0..=TRAILING).collect();
+        assert_eq!(seen, expected);
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// Closing only the outbound half leaves the inbound one delivering data
+    /// until the idle timeout.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn disconnect_peer_closes_the_inbound_connection() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let recv_loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        // The delivered frame proves the inbound connection is up and registered.
+        sender.send(&numbered(&sender, 0, 64), &SendTarget::UserData(&recv_loc)).expect("send");
+        receiver_loop.recv_user();
+        assert_eq!(receiver.engine.stats().inbound_connections, 1);
+
+        receiver.disconnect_peer(&[locator_of(&sender)]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while receiver.engine.stats().inbound_connections > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            receiver.engine.stats().inbound_connections,
+            0,
+            "inbound connection outlived disconnect_peer"
+        );
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_connection_that_forged_its_prefix_is_closed() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 2, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let recv_loc = locator_of(&receiver);
+
+        let forger_tls = other_tls_from(&certs);
+        let forger = make_plugin(domain, 0, &forger_tls, quic_config(Some(0), addr_of(&receiver)));
+        let forger_loop = ReceiveLoop::start(&forger);
+        let honest = make_plugin(domain, 1, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let honest_loop = ReceiveLoop::start(&honest);
+
+        for peer in [&forger, &honest] {
+            peer.send(&numbered(peer, 0, 64), &SendTarget::UserData(&recv_loc)).expect("send");
+            receiver_loop.recv_user();
+        }
+        assert_eq!(receiver.engine.stats().inbound_connections, 2);
+
+        let policy = receiver.tls_policy().expect("a TLS policy");
+        policy.report_identity_mismatch(addr_of(&forger), forger.identity_bytes(), [9; 12]);
+        // The receive loop closes a reported connection on its next pass.
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while receiver.engine.stats().inbound_connections > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(receiver.engine.stats().inbound_connections, 1);
+
+        honest.send(&numbered(&honest, 1, 64), &SendTarget::UserData(&recv_loc)).expect("send");
+        let survivor = receiver_loop.recv_user();
+        assert_eq!(survivor.source, addr_of(&honest));
+        assert_eq!(counter_of(&survivor), 1);
+
+        forger.close();
+        honest.close();
+        receiver.close();
+        forger_loop.stop();
+        honest_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    fn policy_plugin(
+        domain: u32,
+        participant_id: u32,
+        config: TlsConfig,
+        peer: SocketAddr,
+    ) -> QuicTransportPlugin {
+        make_plugin(domain, participant_id, &Arc::new(config), quic_config(Some(0), peer))
+    }
+
+    /// Sends one numbered message from each of `senders` to `receiver` and
+    /// returns which counters arrived.
+    fn counters_delivered(
+        receiver: &QuicTransportPlugin,
+        receiver_loop: &ReceiveLoop,
+        senders: &[(&QuicTransportPlugin, u32)],
+    ) -> Vec<u32> {
+        let loc = locator_of(receiver);
+        for (sender, counter) in senders {
+            sender
+                .send(&numbered(sender, *counter, 64), &SendTarget::UserData(&loc))
+                .expect("send");
+        }
+        let mut arrived = Vec::new();
+        while let Some((_, message)) = receiver_loop.recv_within(Duration::from_secs(3)) {
+            arrived.push(counter_of(&message));
+        }
+        arrived.sort();
+        arrived
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_peer_without_a_server_name_connects_whatever_its_certificate_names() {
+        let domain = next_test_domain();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let receiver_config = ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]);
+        let sender_config = ca.issue(LeafSpec::named("sender")).config(dir.path(), &[&ca]);
+        assert!(receiver_config.server_name.is_none() && sender_config.server_name.is_none());
+
+        let receiver = policy_plugin(domain, 2, receiver_config, "127.0.0.1:1".parse().unwrap());
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let sender = policy_plugin(domain, 0, sender_config, addr_of(&receiver));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        assert_eq!(counters_delivered(&receiver, &receiver_loop, &[(&sender, 7)]), [7]);
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_peer_on_the_deny_list_is_refused() {
+        let domain = next_test_domain();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let denied = ca.issue(LeafSpec::named("denied"));
+        let allowed = ca.issue(LeafSpec::named("allowed"));
+        let receiver_config = with_lists(
+            ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]),
+            &[],
+            &[&denied],
+        );
+
+        let receiver = policy_plugin(domain, 2, receiver_config, "127.0.0.1:1".parse().unwrap());
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let denied =
+            policy_plugin(domain, 0, denied.config(dir.path(), &[&ca]), addr_of(&receiver));
+        let denied_loop = ReceiveLoop::start(&denied);
+        let allowed =
+            policy_plugin(domain, 1, allowed.config(dir.path(), &[&ca]), addr_of(&receiver));
+        let allowed_loop = ReceiveLoop::start(&allowed);
+
+        let arrived = counters_delivered(&receiver, &receiver_loop, &[(&denied, 1), (&allowed, 2)]);
+        assert_eq!(arrived, [2]);
+
+        denied.close();
+        allowed.close();
+        receiver.close();
+        denied_loop.stop();
+        allowed_loop.stop();
+        receiver_loop.stop();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_revoked_peer_is_refused() {
+        let domain = next_test_domain();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let revoked = ca.issue(LeafSpec::named("revoked"));
+        let valid = ca.issue(LeafSpec::named("valid"));
+        let receiver_config = with_crls(
+            ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]),
+            &[ca.crl(&[revoked.serial], 2999)],
+        );
+
+        let receiver = policy_plugin(domain, 2, receiver_config, "127.0.0.1:1".parse().unwrap());
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let revoked =
+            policy_plugin(domain, 0, revoked.config(dir.path(), &[&ca]), addr_of(&receiver));
+        let revoked_loop = ReceiveLoop::start(&revoked);
+        let valid = policy_plugin(domain, 1, valid.config(dir.path(), &[&ca]), addr_of(&receiver));
+        let valid_loop = ReceiveLoop::start(&valid);
+
+        let arrived = counters_delivered(&receiver, &receiver_loop, &[(&revoked, 1), (&valid, 2)]);
+        assert_eq!(arrived, [2]);
+
+        revoked.close();
+        valid.close();
+        receiver.close();
+        revoked_loop.stop();
+        valid_loop.stop();
+        receiver_loop.stop();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_reload_closes_the_peers_it_denies_and_refuses_them_from_then_on() {
+        let domain = next_test_domain();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let nobody = ca.issue(LeafSpec::named("nobody"));
+        let denied_leaf = ca.issue(LeafSpec::named("denied"));
+        let late_leaf = ca.issue(LeafSpec::named("late"));
+        let kept_leaf = ca.issue(LeafSpec::named("kept"));
+        let receiver_config = with_lists(
+            ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]),
+            &[],
+            &[&nobody],
+        );
+
+        let receiver =
+            policy_plugin(domain, 3, receiver_config.clone(), "127.0.0.1:1".parse().unwrap());
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let peer = |id, leaf: &TestLeaf| {
+            policy_plugin(domain, id, leaf.config(dir.path(), &[&ca]), addr_of(&receiver))
+        };
+        let (denied, kept, late) =
+            (peer(0, &denied_leaf), peer(1, &kept_leaf), peer(2, &late_leaf));
+        let loops = [&denied, &kept, &late].map(ReceiveLoop::start);
+
+        let arrived = counters_delivered(&receiver, &receiver_loop, &[(&denied, 1), (&kept, 2)]);
+        assert_eq!(arrived, [1, 2]);
+        assert_eq!(receiver.engine.stats().inbound_connections, 2);
+
+        with_lists(receiver_config, &[], &[&denied_leaf, &late_leaf]);
+        receiver.reload_tls_policy().expect("reload");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while receiver.engine.stats().inbound_connections > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(receiver.engine.stats().inbound_connections, 1);
+
+        let arrived =
+            counters_delivered(&receiver, &receiver_loop, &[(&denied, 3), (&kept, 4), (&late, 5)]);
+        assert_eq!(arrived, [4]);
+
+        for plugin in [&denied, &kept, &late, &receiver] {
+            plugin.close();
+        }
+        loops.into_iter().for_each(ReceiveLoop::stop);
+        receiver_loop.stop();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_handshake_begun_before_a_reload_is_judged_by_the_new_policy() {
+        let domain = next_test_domain();
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let nobody = ca.issue(LeafSpec::named("nobody"));
+        let sender_leaf = ca.issue(LeafSpec::named("sender"));
+        let receiver_config = with_lists(
+            ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]),
+            &[],
+            &[&nobody],
+        );
+
+        let receiver =
+            policy_plugin(domain, 1, receiver_config.clone(), "127.0.0.1:1".parse().unwrap());
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let sender =
+            policy_plugin(domain, 0, sender_leaf.config(dir.path(), &[&ca]), addr_of(&receiver));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        // The policy moves on while the handshake settings stay those of the
+        // policy before it, as they do between the two steps of a reload.
+        with_lists(receiver_config, &[], &[&sender_leaf]);
+        receiver.tls_policy().expect("a TLS policy").reload().expect("reload");
+
+        assert!(counters_delivered(&receiver, &receiver_loop, &[(&sender, 1)]).is_empty());
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+    }
+
+    #[test]
+    fn turning_off_peer_verification_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let config = TlsConfig {
+            verify_peer: false,
+            ..ca.issue(LeafSpec::named("own")).config(dir.path(), &[&ca])
+        };
+
+        let result = QuicTransportPlugin::new(
+            next_test_domain(),
+            0,
+            vec!["127.0.0.1".to_string()],
+            Some(Arc::new(config)),
+            quic_config(Some(0), "127.0.0.1:1".parse().unwrap()),
+        );
+
+        let error = result.err().expect("verify_peer=false must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("int2dds.tls.verify_peer"), "{error}");
+    }
+
+    /// Nobody calls `disconnect_peer` here: the connection has to leave the
+    /// table on its own once the peer closes it.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn outbound_connection_is_reaped_when_the_peer_goes_away() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let recv_loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        // The delivered frame proves the outbound connection is up and cached.
+        sender.send(&numbered(&sender, 0, 64), &SendTarget::UserData(&recv_loc)).expect("send");
+        receiver_loop.recv_user();
+        assert_eq!(sender.engine.stats().outbound_connections, 1);
+
+        receiver.close();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.engine.stats().outbound_connections > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            sender.engine.stats().outbound_connections,
+            0,
+            "dead outbound connection stayed cached until the next send"
+        );
+
+        sender.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn racing_sends_dial_the_peer_once() {
+        const RACERS: usize = 8;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let recv_loc = Arc::new(
+            receiver.advertised_metatraffic_unicast_locators().into_iter().next().expect("locator"),
+        );
+
+        let sender =
+            Arc::new(make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver))));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        let barrier = Arc::new(std::sync::Barrier::new(RACERS));
+        let racers: Vec<_> = (0..RACERS)
+            .map(|_| {
+                let sender = Arc::clone(&sender);
+                let barrier = Arc::clone(&barrier);
+                let loc = Arc::clone(&recv_loc);
+                std::thread::spawn(move || {
+                    let rtps = sent_by(&sender, test_message(BUILTIN_WRITER_KIND, b"discovery"));
+                    barrier.wait();
+                    let _ = sender.send(&rtps, &SendTarget::SEDPDiscovery(&loc));
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("racer");
+        }
+
+        // A delivered frame proves the surviving connection is the working one.
+        assert_eq!(receiver_loop.recv().0, DeliveryKind::Discovery);
+        assert_eq!(sender.engine.stats().outbound_connections, 1);
+
+        // A duplicate handshake completes on the far side slightly after the
+        // dialer's, so let the inbound count settle before reading it.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            receiver.engine.stats().inbound_connections,
+            1,
+            "the racing sends opened more than one connection to the peer"
+        );
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// The caller is a DDS thread — during shutdown the one closing the
+    /// transport — so it must never wait on a handshake with nobody answering.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn send_to_an_unreachable_peer_returns_without_waiting_for_the_dial() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        // Nothing listens here, so the dial can only end at the deadline. Both
+        // timeouts keep their defaults: an inline dial would show up as a call
+        // measured in seconds rather than one that returns straight away.
+        let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let cfg = quic_config(Some(0), dead_addr);
+        assert_eq!(cfg.connect_timeout, Duration::from_millis(5_000));
+        assert_eq!(cfg.idle_timeout, Some(Duration::from_millis(30_000)));
+        let sender = make_plugin(domain, 0, &tls, cfg);
+
+        let dead_loc = Locator::from_quic_v4(Ipv4Addr::new(127, 0, 0, 1), dead_addr.port() as u32);
+
+        let started = Instant::now();
+        sender
+            .send(&numbered(&sender, 0, 64), &SendTarget::UserData(&dead_loc))
+            .expect("send must not fail");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "send blocked {elapsed:?} on an unreachable peer — the dial ran on the caller"
+        );
+
+        // Closing while that dial is still in flight must be just as quick.
+        let started = Instant::now();
+        sender.close();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "close blocked {elapsed:?} on a live dial");
+
+        certs.remove();
+    }
+
+    /// The first send of a peer's life is the one that starts the dial, so
+    /// dropping what follows it would lose the start of every stream.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn frames_sent_during_the_dial_are_delivered_in_order() {
+        const TOTAL: u32 = 16;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver =
+            make_plugin(domain, 1, &tls, quic_config(Some(0), "127.0.0.1:1".parse().unwrap()));
+        let receiver_loop = ReceiveLoop::start(&receiver);
+        let loc = locator_of(&receiver);
+
+        let sender = make_plugin(domain, 0, &tls, quic_config(Some(0), addr_of(&receiver)));
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        // No prior send, so every frame here is handed over inside the dial
+        // window. They are small enough that the window keeps all of them.
+        let started = Instant::now();
+        for i in 0..TOTAL {
+            sender.send(&numbered(&sender, i, 64), &SendTarget::UserData(&loc)).expect("send");
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "sends blocked {elapsed:?} on the dial");
+
+        let seen: Vec<u32> = (0..TOTAL).map(|_| counter_of(&receiver_loop.recv_user())).collect();
+        let expected: Vec<u32> = (0..TOTAL).collect();
+        assert_eq!(seen, expected, "dial-window frames were lost or reordered");
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        certs.remove();
+    }
+
+    /// A dial whose first packet arrives before the peer has bound its socket is
+    /// dropped with nothing to report it, so the handshake goes quiet until its
+    /// probe timeout. A handshake accepted from that same address says the peer
+    /// is up now, and restarting on it is what releases the queued frames.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn an_inbound_handshake_restarts_a_stalled_dial() {
+        const TOTAL: u32 = 8;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        // Reserved and released again, so the address can be dialed while
+        // nothing is bound to it — the window this test is about.
+        let late_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("probe socket")
+            .local_addr()
+            .expect("probe addr")
+            .port();
+        let late_addr: SocketAddr = format!("127.0.0.1:{late_port}").parse().unwrap();
+
+        let mut early_cfg = quic_config(Some(0), late_addr);
+        // Disabled so the interval cannot reach the peer on its own: the inbound
+        // handshake has to be what restarts this dial.
+        early_cfg.dial_retry_interval = None;
+        let early = make_plugin(domain, 0, &tls, early_cfg);
+        let early_loop = ReceiveLoop::start(&early);
+        let early_loc = locator_of(&early);
+
+        let late_loc = Locator::from_quic_v4(Ipv4Addr::new(127, 0, 0, 1), late_port as u32);
+        for i in 0..TOTAL {
+            early.send(&numbered(&early, i, 64), &SendTarget::UserData(&late_loc)).expect("send");
+        }
+
+        let late = make_plugin(domain, 1, &tls, quic_config(Some(late_port), addr_of(&early)));
+        let late_loop = ReceiveLoop::start(&late);
+
+        let started = Instant::now();
+        late.send(&numbered(&late, u32::MAX, 64), &SendTarget::UserData(&early_loc)).expect("send");
+
+        let seen: Vec<u32> = (0..TOTAL).map(|_| counter_of(&late_loop.recv_user())).collect();
+        let elapsed = started.elapsed();
+
+        let expected: Vec<u32> = (0..TOTAL).collect();
+        assert_eq!(seen, expected, "the queued frames were lost or reordered");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "queued frames took {elapsed:?} — the dial waited out its probe timeout \
+             instead of restarting on the inbound handshake"
+        );
+
+        early.close();
+        late.close();
+        early_loop.stop();
+        late_loop.stop();
+        certs.remove();
+    }
+
+    /// Nothing answers a dead address and nothing reports it either, so a single
+    /// handshake would sit idle for the whole budget.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_dial_restarts_the_handshake_until_the_connect_timeout_expires() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut cfg = quic_config(Some(0), dead_addr);
+        cfg.connect_timeout = Duration::from_millis(900);
+        cfg.dial_retry_interval = Some(Duration::from_millis(150));
+        let sender = make_plugin(domain, 0, &tls, cfg);
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        let dead_loc = Locator::from_quic_v4(Ipv4Addr::new(127, 0, 0, 1), dead_addr.port() as u32);
+
+        let started = Instant::now();
+        sender.send(&numbered(&sender, 0, 64), &SendTarget::UserData(&dead_loc)).expect("send");
+        assert_eq!(sender.engine.stats().outbound_connections, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.engine.stats().outbound_connections > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            sender.engine.stats().outbound_connections,
+            0,
+            "the retries outlived the dial deadline"
+        );
+        assert!(
+            sender.engine.stats().dial_attempts > 1,
+            "the dial spent its whole budget on a single handshake"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "the dial gave up after {elapsed:?} — a restart was counted as a failure"
+        );
+
+        sender.close();
+        sender_loop.stop();
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_restarted_dial_reaches_a_peer_that_binds_late() {
+        const TOTAL: u32 = 4;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let late_port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("probe socket")
+            .local_addr()
+            .expect("probe addr")
+            .port();
+        let late_addr: SocketAddr = format!("127.0.0.1:{late_port}").parse().unwrap();
+
+        let mut early_cfg = quic_config(Some(0), late_addr);
+        early_cfg.connect_timeout = Duration::from_secs(3);
+        early_cfg.dial_retry_interval = Some(Duration::from_millis(150));
+        let early = make_plugin(domain, 0, &tls, early_cfg);
+        let early_loop = ReceiveLoop::start(&early);
+
+        let late_loc = Locator::from_quic_v4(Ipv4Addr::new(127, 0, 0, 1), late_port as u32);
+        for i in 0..TOTAL {
+            early.send(&numbered(&early, i, 64), &SendTarget::UserData(&late_loc)).expect("send");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+
+        // The late peer never sends, so only the dial's own restarts can reach it.
+        let late = make_plugin(domain, 1, &tls, quic_config(Some(late_port), addr_of(&early)));
+        let late_loop = ReceiveLoop::start(&late);
+        let started = Instant::now();
+
+        let seen: Vec<u32> = (0..TOTAL).map(|_| counter_of(&late_loop.recv_user())).collect();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            seen,
+            (0..TOTAL).collect::<Vec<_>>(),
+            "the queued frames were lost or reordered"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "queued frames took {elapsed:?} — the dial waited out its probe timeout"
+        );
+        // Each restart is a new connection; the ones it replaced linger until they drain.
+        assert_eq!(early.engine.stats().outbound_connections, 1);
+
+        early.close();
+        late.close();
+        early_loop.stop();
+        late_loop.stop();
+        certs.remove();
+    }
+
+    fn make_scanning_plugin(
+        domain: u32,
+        bind_port: Option<u16>,
+        tls: &Arc<TlsConfig>,
+    ) -> io::Result<QuicTransportPlugin> {
+        QuicTransportPlugin::new(
+            domain,
+            0,
+            vec!["127.0.0.1".to_string()],
+            Some(tls.clone()),
+            quic_config(bind_port, "127.0.0.1:1".parse().unwrap()),
+        )
+    }
+
+    /// Two participants on one host and domain both come up, the second on a
+    /// later slot of the same domain block.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_second_participant_takes_the_next_slot_in_the_domain_block() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let first = make_scanning_plugin(domain, None, &tls).expect("first plugin");
+        let second = make_scanning_plugin(domain, None, &tls).expect("second plugin");
+
+        assert!(second.participant_id() > first.participant_id());
+        for plugin in [&first, &second] {
+            let slot_port = PortManager::default()
+                .calculate_quic_physical_port(domain, plugin.participant_id());
+            assert_eq!(plugin.port(), slot_port.unwrap());
+        }
+
+        first.close();
+        second.close();
+        certs.remove();
+    }
+
+    /// A UDP socket already holding a slot is not shared, so the endpoint moves
+    /// on instead of binding alongside it.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_slot_held_by_another_udp_socket_is_skipped() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let held = std::net::UdpSocket::bind((
+            Ipv4Addr::UNSPECIFIED,
+            PortManager::default().calculate_quic_physical_port(domain, 0).unwrap(),
+        ))
+        .expect("hold the first slot");
+
+        let plugin = make_scanning_plugin(domain, None, &tls).expect("plugin");
+
+        assert_ne!(plugin.participant_id(), 0);
+        let slot_port =
+            PortManager::default().calculate_quic_physical_port(domain, plugin.participant_id());
+        assert_eq!(plugin.port(), slot_port.unwrap());
+
+        plugin.close();
+        drop(held);
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn the_port_parameters_of_the_participant_place_the_endpoint() {
+        use crate::dcps::infrastructure::qos_policy::{PropertyQosPolicy, PROP_PORT_BASE};
+        use crate::rtps::transport::TransportConfig;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let mut property = PropertyQosPolicy::default();
+        property.add_property(PROP_PORT_BASE, "7000", false);
+        let cfg = QuicConfig {
+            transport_type: TransportType::Quic,
+            initial_peers: vec!["127.0.0.1:1".parse::<SocketAddr>().unwrap().into()],
+            ..QuicConfig::from_property(&property, domain)
+        };
+
+        let plugin = make_plugin(domain, 0, &tls, cfg);
+
+        // 7000 + 250 * domain + 10 + 2 * participant_id
+        let expected = 7000 + 250 * domain + 10 + 2 * plugin.participant_id();
+        assert_eq!(u32::from(plugin.port()), expected);
+
+        plugin.close();
+        certs.remove();
+    }
+
+    #[test]
+    fn a_fixed_participant_id_is_not_searched_around() {
+        use crate::dcps::infrastructure::qos_policy::{PropertyQosPolicy, PROP_PARTICIPANT_ID};
+        use crate::rtps::transport::TransportConfig;
+
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let mut property = PropertyQosPolicy::default();
+        property.add_property(PROP_PARTICIPANT_ID, "0", false);
+        let cfg = QuicConfig {
+            transport_type: TransportType::Quic,
+            initial_peers: vec!["127.0.0.1:1".parse::<SocketAddr>().unwrap().into()],
+            ..QuicConfig::from_property(&property, domain)
+        };
+        let held =
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 7400 + 250 * domain as u16 + 10))
+                .expect("hold the slot of participant id 0");
+
+        let result = QuicTransportPlugin::new(
+            domain,
+            0,
+            vec!["127.0.0.1".to_string()],
+            Some(tls.clone()),
+            cfg,
+        );
+
+        match result {
+            Ok(plugin) => {
+                let participant_id = plugin.participant_id();
+                plugin.close();
+                panic!(
+                    "a fixed participant id whose port is taken must fail, got {participant_id}"
+                );
+            }
+            Err(error) => assert!(error.to_string().contains("participant id 0"), "{error}"),
+        }
+
+        drop(held);
+        certs.remove();
+    }
+
+    /// A pinned port is used as given: the walk that finds a free slot must not
+    /// silently move a participant off the port an operator named.
+    #[test]
+    fn a_pinned_bind_port_is_never_searched_around() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").expect("occupy a port");
+        let port = occupied.local_addr().expect("local addr").port();
+
+        let result = make_scanning_plugin(domain, Some(port), &tls);
+
+        assert!(result.is_err());
+        drop(occupied);
+        certs.remove();
+    }
+
+    /// Every QUIC path must carry 1200 bytes, so a smaller initial MTU is refused as a
+    /// configuration error.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn an_initial_mtu_below_the_quic_floor_is_refused() {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let build = |mtu| {
+            let mut cfg = quic_config(Some(0), "127.0.0.1:1".parse().unwrap());
+            cfg.initial_mtu = Some(mtu);
+            QuicTransportPlugin::new(
+                domain,
+                0,
+                vec!["127.0.0.1".to_string()],
+                Some(tls.clone()),
+                cfg,
+            )
+        };
+
+        let refused = match build(1199) {
+            Err(err) => err,
+            Ok(plugin) => {
+                plugin.close();
+                panic!("an initial MTU of 1199 was accepted");
+            }
+        };
+        assert!(refused.to_string().contains("at least 1200"), "{refused}");
+        build(1200).expect("1200 is the floor itself").close();
+
+        certs.remove();
+    }
+
+    /// The payload of a delivered message is nowhere in the traffic that carried it.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn quic_never_puts_the_payload_on_the_wire_in_the_clear() {
+        const MARKER: &[u8] = b"PLAINTEXT-CANARY-0123456789";
+        let carry_marker = |datagrams: &[Vec<u8>]| {
+            datagrams.iter().filter(|d| d.windows(MARKER.len()).any(|w| w == MARKER)).count()
+        };
+
+        let protected = relayed_datagrams(MARKER);
+        assert!(!protected.is_empty(), "the relay passed nothing on");
+        assert_eq!(
+            carry_marker(&protected),
+            0,
+            "the payload was readable in protected traffic ({} datagrams)",
+            protected.len()
+        );
+    }
+
+    #[test]
+    fn quic_without_certificates_is_refused() {
+        let cfg = quic_config(Some(0), "127.0.0.1:1".parse().unwrap());
+        let refused = QuicTransportPlugin::new(
+            next_test_domain(),
+            0,
+            vec!["127.0.0.1".to_string()],
+            None,
+            cfg,
+        );
+        let error = refused.err().expect("a participant without certificates is refused");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("requires TLS certificates"), "{error}");
+    }
+
+    /// Sends `payload` from one participant to another through a UDP relay and returns every
+    /// datagram the relay passed on, in both directions.
+    fn relayed_datagrams(payload: &[u8]) -> Vec<Vec<u8>> {
+        let domain = next_test_domain();
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+
+        let receiver_cfg = quic_config(Some(0), "127.0.0.1:1".parse().unwrap());
+        let receiver = make_plugin(domain, 1, &tls, receiver_cfg);
+        let receiver_loop = ReceiveLoop::start(&receiver);
+
+        let relay = UdpSocket::bind("127.0.0.1:0").expect("relay socket");
+        relay.set_read_timeout(Some(Duration::from_millis(20))).expect("relay timeout");
+        let relay_addr = relay.local_addr().expect("relay address");
+        let receiver_addr = addr_of(&receiver);
+        let stop = Arc::new(AtomicBool::new(false));
+        let relaying = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut seen = Vec::new();
+                let mut buf = vec![0u8; 65536];
+                let mut sender_addr = None;
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok((len, from)) = relay.recv_from(&mut buf) else { continue };
+                    seen.push(buf[..len].to_vec());
+                    let to = match from == receiver_addr {
+                        true => match sender_addr {
+                            Some(addr) => addr,
+                            None => continue,
+                        },
+                        false => {
+                            sender_addr = Some(from);
+                            receiver_addr
+                        }
+                    };
+                    let _ = relay.send_to(&buf[..len], to);
+                }
+                seen
+            })
+        };
+
+        let sender_cfg = quic_config(Some(0), relay_addr);
+        let sender = make_plugin(domain, 0, &tls, sender_cfg);
+        let sender_loop = ReceiveLoop::start(&sender);
+
+        let rtps = sent_by(&sender, test_message(USER_WRITER_KIND, payload));
+        sender.engine.send_stream(relay_addr, user_stream_key(&rtps), &rtps).expect("send");
+        let msg = receiver_loop.recv_user();
+        assert_eq!(msg.data.as_ref(), test_framed(&rtps).as_slice());
+
+        sender.close();
+        receiver.close();
+        sender_loop.stop();
+        receiver_loop.stop();
+        stop.store(true, Ordering::Relaxed);
+        let seen = relaying.join().expect("relay thread");
+        certs.remove();
+        seen
+    }
+}

@@ -88,7 +88,7 @@ impl AnnounceTargets {
             let expired = !candidate.settled()
                 && candidate.give_up_at.is_some_and(|deadline| now >= deadline);
             if expired {
-                log::debug!("[TcpTransportPlugin] no participant at {}, dropping it", addr);
+                log::debug!("[AnnounceTargets] no participant at {}, dropping it", addr);
             }
             !expired
         });

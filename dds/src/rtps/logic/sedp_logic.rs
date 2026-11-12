@@ -14,6 +14,7 @@ use std::{
 use log::{debug, error, warn};
 use speedy::{Endianness, Writable};
 
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::{
     common::{
         builtin::topic::{
@@ -37,10 +38,7 @@ use crate::{
             count_filter::should_accept_count,
             entity_id::EntityId,
             guid::{Guid, GuidPrefix},
-            locator::{
-                same_host_locators, Locator, LOCATOR_KIND_SHM, LOCATOR_KIND_TCP_V4,
-                LOCATOR_KIND_TCP_V6, LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
-            },
+            locator::{same_host_locators, Locator},
             parameters::ParameterList,
             rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
             sequence::SequenceNumber,
@@ -141,8 +139,8 @@ pub(crate) struct SedpLogic {
     transport: Arc<dyn TransportPlugin>,
     multicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     unicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    multicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
-    unicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
+    multicast_listening_waker: Arc<std::sync::OnceLock<Arc<dyn LoopWaker>>>,
+    unicast_listening_waker: Arc<std::sync::OnceLock<Arc<dyn LoopWaker>>>,
     timer_handler: Arc<Mutex<TimerHandler>>,
     pub(crate) type_lookup_pending:
         Arc<Mutex<HashMap<SampleIdentity, (GuidPrefix, TypeIdentifier)>>>,
@@ -1311,12 +1309,7 @@ impl SedpLogic {
             subscription_builtin_topic_data.endpoint_guid().prefix(),
         );
         for locator in unicast_locator_list {
-            if !(locator.kind() == LOCATOR_KIND_UDP_V4
-                || locator.kind() == LOCATOR_KIND_UDP_V6
-                || locator.kind() == LOCATOR_KIND_TCP_V4
-                || locator.kind() == LOCATOR_KIND_TCP_V6
-                || locator.kind() == LOCATOR_KIND_SHM)
-            {
+            if !locator.is_routable_kind() {
                 continue;
             }
             attempted_locators += 1;
@@ -1338,12 +1331,7 @@ impl SedpLogic {
             // if !writer.multicast_locator_list().contains(&locator) {
             //     writer.add_multicast_locator(locator.clone());
             // }
-            if !(locator.kind() == LOCATOR_KIND_UDP_V4
-                || locator.kind() == LOCATOR_KIND_UDP_V6
-                || locator.kind() == LOCATOR_KIND_TCP_V4
-                || locator.kind() == LOCATOR_KIND_TCP_V6
-                || locator.kind() == LOCATOR_KIND_SHM)
-            {
+            if !locator.is_routable_kind() {
                 continue;
             }
 
@@ -2039,8 +2027,8 @@ impl SedpLogic {
             match buffer {
                 Ok(buffer) => {
                     for locator in reader_proxy.unicast_locator_list() {
-                        // SEDP heartbeat is a UDP/TCP-only path
-                        if !locator.is_udp() && !locator.is_tcp() {
+                        // The SEDP heartbeat never rides the shared-memory path.
+                        if !locator.is_routable_kind() || locator.is_shm() {
                             continue;
                         }
                         if !self.transport.can_handle(locator) {

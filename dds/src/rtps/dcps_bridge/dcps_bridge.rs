@@ -2407,7 +2407,7 @@ mod tests {
         message: &[u8],
     ) {
         let mut frame = Vec::new();
-        crate::rtps::transport::tcp::framing::encode_frame(message, &mut frame).unwrap();
+        crate::rtps::transport::framing::encode_frame(message, &mut frame).unwrap();
         connection.send(&frame).unwrap();
     }
 

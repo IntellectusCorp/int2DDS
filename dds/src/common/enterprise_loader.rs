@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::dcps::core::error::{DdsError, DdsResult};
+use crate::rtps::transport::quic::engine::abi::{LogFn, QuicEntries};
 
 /// Must match `INT2DDS_EE_ABI_VERSION` in the enterprise library.
-const EXPECTED_ABI_VERSION: u32 = 1;
+const EXPECTED_ABI_VERSION: u32 = 2;
 
 #[cfg(windows)]
 const LIBRARY_NAME: &str = "int2dds_enterprise.dll";
@@ -30,12 +31,14 @@ type GuardFn = unsafe extern "C" fn(*mut GateResult) -> i32;
 type DiscoveryInitFn = unsafe extern "C" fn(usize) -> i32;
 type DiscoverySendFn = unsafe extern "C" fn(usize, u16, *const u8, usize, u32) -> i32;
 type HeartbeatPeriodFn = unsafe extern "C" fn(f64) -> f64;
+type SetLoggerFn = unsafe extern "C" fn(Option<LogFn>, i32);
 
 struct Entries {
     discovery_send: DiscoverySendFn,
     guard: GuardFn,
     discovery_init: DiscoveryInitFn,
     heartbeat_period: HeartbeatPeriodFn,
+    quic: QuicEntries,
 }
 
 struct Enterprise {
@@ -250,12 +253,28 @@ fn resolve_entries(library: Library, path: &Path) -> Result<Enterprise, String> 
             }};
         }
 
+        let set_logger = entry!(SetLoggerFn, b"int2dds_ee_set_logger");
         let entries = Entries {
             discovery_send: entry!(DiscoverySendFn, b"int2dds_ee_discovery_send"),
             guard: entry!(GuardFn, b"int2dds_ee_guard"),
             discovery_init: entry!(DiscoveryInitFn, b"int2dds_ee_discovery_init"),
             heartbeat_period: entry!(HeartbeatPeriodFn, b"int2dds_ee_heartbeat_period"),
+            quic: QuicEntries {
+                create: entry!(_, b"int2dds_ee_quic_create"),
+                close: entry!(_, b"int2dds_ee_quic_close"),
+                destroy: entry!(_, b"int2dds_ee_quic_destroy"),
+                run: entry!(_, b"int2dds_ee_quic_run"),
+                waker: entry!(_, b"int2dds_ee_quic_waker"),
+                wake: entry!(_, b"int2dds_ee_quic_wake"),
+                waker_release: entry!(_, b"int2dds_ee_quic_waker_release"),
+                send_stream: entry!(_, b"int2dds_ee_quic_send_stream"),
+                disconnect_peer: entry!(_, b"int2dds_ee_quic_disconnect_peer"),
+                replace_credentials: entry!(_, b"int2dds_ee_quic_replace_credentials"),
+                recheck_peers: entry!(_, b"int2dds_ee_quic_recheck_peers"),
+                stats: entry!(_, b"int2dds_ee_quic_stats"),
+            },
         };
+        set_logger(Some(forward_log), log::max_level() as i32);
         log::info!("[enterprise] loaded {}", path.display());
         Ok(Enterprise { _library: library, entries })
     }
@@ -283,6 +302,39 @@ fn enterprise() -> Option<&'static Enterprise> {
         LoadState::Loaded(e) => Some(e),
         _ => None,
     }
+}
+
+/// The library's QUIC engine entry points; `None` without a usable library.
+pub(crate) fn quic_entries() -> Option<&'static QuicEntries> {
+    enterprise().map(|ee| &ee.entries.quic)
+}
+
+/// The library's log records, which its own `log` instance cannot hand to ours.
+unsafe extern "C" fn forward_log(
+    level: i32,
+    target: *const std::os::raw::c_char,
+    target_len: usize,
+    message: *const std::os::raw::c_char,
+    message_len: usize,
+) {
+    let level = match level {
+        1 => log::Level::Error,
+        2 => log::Level::Warn,
+        3 => log::Level::Info,
+        4 => log::Level::Debug,
+        _ => log::Level::Trace,
+    };
+    let text = |ptr: *const std::os::raw::c_char, len| {
+        String::from_utf8_lossy(std::slice::from_raw_parts(ptr.cast::<u8>(), len))
+    };
+    let (target, message) = (text(target, target_len), text(message, message_len));
+    log::logger().log(
+        &log::Record::builder()
+            .level(level)
+            .target(&target)
+            .args(format_args!("{message}"))
+            .build(),
+    );
 }
 
 /// Fail-open only when no library is present (contract row 2); every load
