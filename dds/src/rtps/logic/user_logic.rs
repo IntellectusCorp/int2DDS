@@ -61,6 +61,7 @@ use crate::serialize::pl_cdr::InlineQosParameters;
 use crate::utils::timer::{timer_handler::TimerHandler, timer_id::TimerId};
 use dashmap::DashMap;
 use mio::Waker;
+use smallvec::SmallVec;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -152,22 +153,12 @@ impl NackFragRequest {
 
             // Same SHM > TCP > UDP priority filter as send_rtps_message_to_locators, with
             // can_handle guarding the local-side reachability.
-            let locs: Vec<&Locator> = proxy.unicast_locator_list().iter().collect();
-            let try_kind = |is_kind: fn(&Locator) -> bool| -> Option<Vec<&Locator>> {
-                let v: Vec<&Locator> = locs
-                    .iter()
-                    .copied()
-                    .filter(|l| is_kind(l) && self.transport.can_handle(l))
-                    .collect();
-                (!v.is_empty()).then_some(v)
-            };
-            let chosen: Vec<Locator> = try_kind(Locator::is_shm)
-                .or_else(|| try_kind(Locator::is_tcp))
-                .or_else(|| try_kind(Locator::is_udp))
-                .unwrap_or(locs)
-                .into_iter()
-                .cloned()
-                .collect();
+            let chosen: Vec<Locator> = select_send_locators(proxy.unicast_locator_list(), |l| {
+                self.transport.can_handle(l)
+            })
+            .into_iter()
+            .cloned()
+            .collect();
             (messages, chosen, outstanding)
         }; // released before sending: the receive path takes this lock on every DATA_FRAG
 
@@ -501,6 +492,47 @@ impl SendWindows {
             })
             .or_insert(SendCredit { spent: bytes, since: now });
     }
+}
+
+/// The locators one message goes to; inline up to four, which covers every peer in practice.
+type SendLocators<'a> = SmallVec<[&'a Locator; 4]>;
+
+/// The locators of `locators` one message is written to: those of the highest-priority kind
+/// (SHM > TCP > UDP) that `can_handle` accepts, in input order, or every input locator, in order,
+/// when no kind qualifies. One pass, no heap allocation for up to four locators. `can_handle` is
+/// asked only about SHM, TCP and UDP locators.
+fn select_send_locators<'a, T>(
+    locators: T,
+    can_handle: impl Fn(&Locator) -> bool,
+) -> SendLocators<'a>
+where
+    T: IntoIterator<Item = &'a Locator>,
+{
+    fn rank(locator: &Locator, can_handle: &impl Fn(&Locator) -> bool) -> u8 {
+        let kind_rank = if locator.is_shm() {
+            3
+        } else if locator.is_tcp() {
+            2
+        } else if locator.is_udp() {
+            1
+        } else {
+            return 0;
+        };
+        if can_handle(locator) {
+            kind_rank
+        } else {
+            0
+        }
+    }
+
+    let mut ranked: SmallVec<[(u8, &'a Locator); 8]> = SmallVec::new();
+    let mut best = 0;
+    for locator in locators {
+        let r = rank(locator, &can_handle);
+        best = best.max(r);
+        ranked.push((r, locator));
+    }
+    ranked.into_iter().filter(|(r, _)| best == 0 || *r == best).map(|(_, l)| l).collect()
 }
 
 /// Where a stateless (best-effort) send goes: the three fields of a `ReaderLocator` the send
@@ -1119,7 +1151,9 @@ impl UserLogic {
         // Pre-collect and store the information required for wire-level transmission
         // to minimize the duration of `reader_proxies`.
         struct SendPlan {
-            locators: Vec<Locator>,
+            // Copied out because the sends happen after `reader_proxies` is released; inline
+            // up to four locators so the copy does not allocate.
+            locators: SmallVec<[Locator; 4]>,
             group_id: EntityId,
             reliable: bool,
             piggyback: bool,
@@ -1215,7 +1249,7 @@ impl UserLogic {
                 plans.push((
                     reader_guid,
                     SendPlan {
-                        locators: reader_proxy.unicast_locator_list().to_vec(),
+                        locators: reader_proxy.unicast_locator_list().iter().cloned().collect(),
                         group_id: reader_proxy.remote_group_entity_id(),
                         reliable,
                         piggyback,
@@ -1243,9 +1277,9 @@ impl UserLogic {
         // the original per-reader path below, so that message shape is untouched.
         //---------------------------------------------------------------------
         let mut deferred: Vec<(Guid, SendPlan)> = Vec::with_capacity(plans.len());
-        // (destination prefix, sequence number, locators) -> readers
-        let mut groups: Vec<((GuidPrefix, SequenceNumber, Vec<Locator>), Vec<(Guid, SendPlan)>)> =
-            Vec::new();
+        // (destination prefix, sequence number, readers); every member shares the first
+        // member's locators, so the locator list itself is not copied into a key.
+        let mut groups: Vec<(GuidPrefix, SequenceNumber, Vec<(Guid, SendPlan)>)> = Vec::new();
 
         for (reader_guid, plan) in plans {
             let single_data = match plan.unsent_change_types.as_slice() {
@@ -1255,23 +1289,27 @@ impl UserLogic {
 
             match single_data {
                 Some(sn) => {
-                    let key = (reader_guid.prefix(), sn, plan.locators.clone());
-                    match groups.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, members)) => members.push((reader_guid, plan)),
-                        None => groups.push((key, vec![(reader_guid, plan)])),
+                    let prefix = reader_guid.prefix();
+                    match groups.iter_mut().find(|(p, s, members)| {
+                        *p == prefix && *s == sn && members[0].1.locators == plan.locators
+                    }) {
+                        Some((_, _, members)) => members.push((reader_guid, plan)),
+                        None => groups.push((prefix, sn, vec![(reader_guid, plan)])),
                     }
                 }
                 None => deferred.push((reader_guid, plan)),
             }
         }
 
-        for ((dst_prefix, sn, locators), members) in groups {
+        for (dst_prefix, sn, members) in groups {
             // A lone reader gains nothing from the batched builder; send it on the
             // original path so single-reader traffic keeps the exact same bytes.
             if members.len() < 2 {
                 deferred.extend(members);
                 continue;
             }
+            // Inline SmallVec: copying it does not allocate.
+            let locators = members[0].1.locators.clone();
 
             let Some(a_change) = history_cache.get_change(sn) else {
                 deferred.extend(members);
@@ -2875,23 +2913,11 @@ impl UserLogic {
 
     /// The locators one message is actually written to: the highest-priority kind reachable on
     /// both sides (SHM > TCP > UDP), or the untouched list when none of them matches.
-    fn locators_to_send_to<'a, T>(&self, locators: T) -> Vec<&'a Locator>
+    fn locators_to_send_to<'a, T>(&self, locators: T) -> SendLocators<'a>
     where
         T: IntoIterator<Item = &'a Locator>,
     {
-        let locators: Vec<&Locator> = locators.into_iter().collect();
-        let pick = |is_kind: fn(&Locator) -> bool| -> Option<Vec<&Locator>> {
-            let v: Vec<&Locator> = locators
-                .iter()
-                .copied()
-                .filter(|l| is_kind(l) && self.transport.can_handle(l))
-                .collect();
-            (!v.is_empty()).then_some(v)
-        };
-        pick(Locator::is_shm)
-            .or_else(|| pick(Locator::is_tcp))
-            .or_else(|| pick(Locator::is_udp))
-            .unwrap_or(locators)
+        select_send_locators(locators, |l| self.transport.can_handle(l))
     }
 
     /// Send `buffer` via the highest-priority transport reachable on both
@@ -5107,6 +5133,170 @@ mod tests {
 
         assert_eq!(pool_state(&participant), before);
         assert!(transport.recorder.take().is_empty());
+    }
+
+    /// Readers behind one participant on the same locators share one DATA addressed to every
+    /// reader; different locators, or a lone reader, take the per-reader path.
+    #[test]
+    fn batched_grouping_unchanged_without_key_clone() {
+        // (readers, give the second reader its own locator) -> datagrams sent
+        let send_one = |readers: usize, split_locators: bool| {
+            let (_p, user_logic, recorder, writer, _) = windowed_writer(readers, 1, None);
+            if split_locators {
+                let proxies = writer.reader_proxies();
+                let mut proxies = proxies.lock().unwrap();
+                *proxies[1].unicast_locator_list_mut() = vec![stateless_locator(5)];
+            }
+            writer
+                .writer_cache()
+                .lock()
+                .unwrap()
+                .add_change(window_test_change(&writer, 1), writer.as_ref())
+                .unwrap();
+            first_transmission(&user_logic, &writer, &recorder)
+        };
+        let shared_locator = Locator::from_ip(Ipv4Addr::new(127, 0, 0, 1), 7411);
+
+        let batched = send_one(2, false);
+        assert_eq!(batched.len(), 1, "two readers on the same locators must share one datagram");
+        assert_eq!(batched[0].locator, shared_locator);
+
+        let split = send_one(2, true);
+        let mut to: Vec<Locator> = split.iter().map(|d| d.locator.clone()).collect();
+        to.sort_by_key(|l| l.to_string());
+        let mut expected = vec![shared_locator.clone(), stateless_locator(5)];
+        expected.sort_by_key(|l| l.to_string());
+        assert_eq!(to, expected, "readers on different locators get one datagram each");
+
+        let lone = send_one(1, false);
+        assert_eq!(lone.len(), 1, "a lone reader gets exactly one datagram");
+        assert_eq!(lone[0].locator, shared_locator);
+    }
+
+    // ---- Send locator selection ----
+
+    /// The selection `locators_to_send_to` made before it became a single pass, kept as the
+    /// reference the new one must match.
+    fn reference_select_send_locators<'a>(
+        locators: &[&'a Locator],
+        can_handle: impl Fn(&Locator) -> bool,
+    ) -> Vec<&'a Locator> {
+        let pick = |is_kind: fn(&Locator) -> bool| -> Option<Vec<&'a Locator>> {
+            let v: Vec<&Locator> =
+                locators.iter().copied().filter(|l| is_kind(l) && can_handle(l)).collect();
+            (!v.is_empty()).then_some(v)
+        };
+        pick(Locator::is_shm)
+            .or_else(|| pick(Locator::is_tcp))
+            .or_else(|| pick(Locator::is_udp))
+            .unwrap_or_else(|| locators.to_vec())
+    }
+
+    fn udp4(last: u8) -> Locator {
+        Locator::from_ip(Ipv4Addr::new(127, 0, 0, last), 7411)
+    }
+    fn udp6() -> Locator {
+        Locator::from_ip(std::net::Ipv6Addr::LOCALHOST, 7411)
+    }
+    fn tcp4() -> Locator {
+        Locator::from_tcp_v4(Ipv4Addr::new(127, 0, 0, 9), 7412)
+    }
+    fn shm() -> Locator {
+        Locator::from_shm(&Ipv4Addr::new(127, 0, 0, 1), 7413)
+    }
+    fn invalid() -> Locator {
+        crate::rtps::common::locator::LOCATOR_INVALID
+    }
+
+    fn picked<'a>(chosen: &[&'a Locator]) -> Vec<*const Locator> {
+        chosen.iter().map(|l| *l as *const Locator).collect()
+    }
+
+    #[test]
+    fn select_send_locators_table() {
+        let all = |_: &Locator| true;
+        let (u1, u2, u6, t, s, x) = (udp4(1), udp4(2), udp6(), tcp4(), shm(), invalid());
+        let cases: Vec<(&str, Vec<&Locator>, Box<dyn Fn(&Locator) -> bool>, Vec<&Locator>)> = vec![
+            ("empty", vec![], Box::new(all), vec![]),
+            ("udp handled", vec![&u1], Box::new(all), vec![&u1]),
+            ("udp unhandled falls back", vec![&u1], Box::new(|_: &Locator| false), vec![&u1]),
+            ("shm beats udp", vec![&s, &u1], Box::new(all), vec![&s]),
+            (
+                "unhandled shm, tcp wins",
+                vec![&s, &t, &u1],
+                Box::new(|l: &Locator| !l.is_shm()),
+                vec![&t],
+            ),
+            (
+                "unhandled tcp, udps in order",
+                vec![&u1, &t, &u2],
+                Box::new(|l: &Locator| !l.is_tcp()),
+                vec![&u1, &u2],
+            ),
+            ("invalid alone", vec![&x], Box::new(all), vec![&x]),
+            ("invalid dropped next to udp", vec![&x, &u1], Box::new(all), vec![&u1]),
+            ("v6 then v4 both kept", vec![&u6, &u1], Box::new(all), vec![&u6, &u1]),
+            ("duplicates kept", vec![&u1, &u1], Box::new(all), vec![&u1, &u1]),
+        ];
+        for (label, input, can_handle, expected) in cases {
+            let got = select_send_locators(input.iter().copied(), |l| can_handle(l));
+            assert_eq!(picked(&got), picked(&expected), "{label}");
+        }
+
+        let six: Vec<Locator> = (1..=6).map(udp4).collect();
+        let got = select_send_locators(six.iter(), |_| true);
+        assert_eq!(
+            picked(&got),
+            picked(&six.iter().collect::<Vec<_>>()),
+            "six udp past the inline 4"
+        );
+    }
+
+    #[test]
+    fn select_send_locators_matches_reference_exhaustively() {
+        let alphabet = [udp4(1), udp6(), tcp4(), shm(), invalid()];
+        let kinds: Vec<i32> = alphabet.iter().map(|l| l.kind()).collect();
+        let mut sequences: Vec<Vec<usize>> = vec![vec![]];
+        for _ in 0..4 {
+            let longer: Vec<Vec<usize>> = sequences
+                .iter()
+                .filter(|s| s.len() == sequences.last().unwrap().len())
+                .flat_map(|s| (0..alphabet.len()).map(move |i| [s.clone(), vec![i]].concat()))
+                .collect();
+            sequences.extend(longer);
+        }
+        assert_eq!(sequences.len(), 1 + 5 + 25 + 125 + 625);
+        for mask in 0u32..(1 << kinds.len()) {
+            let handled: Vec<i32> = kinds
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, k)| *k)
+                .collect();
+            let can_handle = |l: &Locator| handled.contains(&l.kind());
+            for seq in &sequences {
+                let input: Vec<&Locator> = seq.iter().map(|&i| &alphabet[i]).collect();
+                let expected = reference_select_send_locators(&input, can_handle);
+                let got = select_send_locators(input.iter().copied(), can_handle);
+                assert_eq!(
+                    picked(&got),
+                    picked(&expected),
+                    "seq {seq:?}, handled kinds {handled:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_send_locators_skips_can_handle_for_unknown_kinds() {
+        let calls = std::cell::Cell::new(0);
+        let (x1, x2) = (invalid(), invalid());
+        let got = select_send_locators([&x1, &x2], |_| {
+            calls.set(calls.get() + 1);
+            true
+        });
+        assert_eq!(calls.get(), 0, "can_handle was asked about a locator of no known kind");
+        assert_eq!(got.len(), 2);
     }
 
     /// Runs `f` with `vars` written straight into the process environment, then puts back what
