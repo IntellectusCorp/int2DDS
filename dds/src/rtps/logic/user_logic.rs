@@ -1279,7 +1279,8 @@ impl UserLogic {
         let mut deferred: Vec<(Guid, SendPlan)> = Vec::with_capacity(plans.len());
         // (destination prefix, sequence number, readers); every member shares the first
         // member's locators, so the locator list itself is not copied into a key.
-        let mut groups: Vec<(GuidPrefix, SequenceNumber, Vec<(Guid, SendPlan)>)> = Vec::new();
+        type Group = (GuidPrefix, SequenceNumber, Vec<(Guid, SendPlan)>);
+        let mut groups: Vec<Group> = Vec::new();
 
         for (reader_guid, plan) in plans {
             let single_data = match plan.unsent_change_types.as_slice() {
@@ -5208,7 +5209,7 @@ mod tests {
         crate::rtps::common::locator::LOCATOR_INVALID
     }
 
-    fn picked<'a>(chosen: &[&'a Locator]) -> Vec<*const Locator> {
+    fn picked(chosen: &[&Locator]) -> Vec<*const Locator> {
         chosen.iter().map(|l| *l as *const Locator).collect()
     }
 
