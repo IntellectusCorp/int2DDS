@@ -431,8 +431,9 @@ fragmentation starts and how much payload one message carries, so keep it at or
 above `INT2DDS_DATA_FRAG_SIZE`.
 
 - Valid range: `1` - `65000`
-- Values outside the range, or values that do not parse as an integer, are
-  logged at warn level and ignored — the built-in default `65000` is used.
+- Values that do not parse as an integer are logged at warn level and ignored;
+  values outside the range are ignored without a warning. Either way the
+  built-in default `65000` is used.
 
 #### Configuration
 
@@ -450,8 +451,10 @@ export INT2DDS_MAX_MESSAGE_SIZE=14720
 cargo run --example hello_world_pub
 ```
 
-The Rust core reads this via `env::get_max_message_size` each time a sample is
-written, so a new value takes effect for samples written afterward.
+The send path resolves this value once and keeps it. A new value set through
+`env::set_max_message_size` takes effect for samples written afterward; a value
+written straight into the process environment after the first sample is sent
+is not picked up.
 
 ### INT2DDS_MULTICAST_TTL
 
@@ -756,7 +759,10 @@ where a reader cannot drain fast enough and the loss is showing up as
 peer's socket has to absorb the whole sample at once, and whatever it cannot
 hold is lost in the kernel and recovered by `NACK_FRAG`.
 
-Read once per send call, so it takes effect on the next sample written.
+The send path resolves this value once and keeps it. A new value set through
+`env::set_enable_send_window` takes effect on the next sample written; a value
+written straight into the process environment after the first sample is sent
+is not picked up.
 
 - Default: `false`
 - Values other than `true`/`1` and `false`/`0` are logged at warn level and
@@ -820,6 +826,11 @@ that goes silent. Writer-side, with no QoS field.
 Keep it above one whole reader retry cycle -- `INT2DDS_NACK_FRAG_RESPONSE_DELAY_MS`
 plus `INT2DDS_NACK_FRAG_RETRY_MS`, 205 ms at their defaults. Below that, a
 lost round is recovered by this timeout rather than by the reader's answer.
+
+The send path resolves this value once and keeps it. A new value set through
+`env::set_send_credit_backstop_ms` takes effect on the next send; a value
+written straight into the process environment after the first sample is sent
+is not picked up.
 
 - Default: `250` (milliseconds)
 
