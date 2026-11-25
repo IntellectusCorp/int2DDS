@@ -39,7 +39,6 @@ use crate::serialize::pl_cdr::InlineQosParameters;
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
 
     use bytes::Bytes;
 
