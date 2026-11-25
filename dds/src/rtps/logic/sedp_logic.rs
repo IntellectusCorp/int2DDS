@@ -1958,7 +1958,7 @@ impl SedpLogic {
                 Ok(writer_cache) => (
                     writer_cache.get_seq_num_min().unwrap_or(last_change_sn + 1),
                     writer_cache.get_seq_num_max().unwrap_or(last_change_sn),
-                    writer.heartbeat_count(),
+                    writer.next_heartbeat_count(),
                     writer_cache.get_seq_num_max().is_some(),
                 ),
                 Err(e) => {
@@ -2055,7 +2055,6 @@ impl SedpLogic {
                             }
                         }
                     }
-                    writer.increase_heartbeat_count();
                 }
                 Err(e) => {
                     warn!("Failed to create SEDP heartbeat message: {:?}", e);
@@ -4260,6 +4259,35 @@ mod tests {
             0,
             "an acked SEDP writer must not put another heartbeat on the wire"
         );
+    }
+
+    /// Each periodic SEDP HEARTBEAT takes the next count, so a reader never sees a repeat.
+    #[test]
+    fn builtin_heartbeat_counts_stay_monotonic() {
+        let (sedp_logic, participant, remote_prefix, _last_sn, sends) =
+            sedp_publications_writer(false);
+        let writer = BuiltinEndpointPair::reader_writer_from_entity_id(
+            EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+            participant.clone(),
+        )
+        .unwrap()
+        .unwrap()
+        .writer();
+        writer.set_heartbeat_count_for_test(1);
+
+        for _ in 0..2 {
+            sedp_logic
+                .send_sedp_periodic_heartbeat_message(
+                    None,
+                    StdDuration::from_secs(2),
+                    Arc::new(remote_prefix),
+                    EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+                )
+                .expect("the periodic pass runs");
+        }
+
+        assert_eq!(*sends.lock().expect("send counter"), 2);
+        assert_eq!(writer.next_heartbeat_count(), 3, "the two passes used counts 1 and 2");
     }
 
     /// The suppression above must not swallow a heartbeat that is still doing work: a reader

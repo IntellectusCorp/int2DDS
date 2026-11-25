@@ -887,7 +887,7 @@ impl UserLogic {
                             None
                         };
                         (
-                            stateful_writer.heartbeat_count(),
+                            stateful_writer.next_heartbeat_count(),
                             first_sn,
                             last_sn,
                             false, // final_flag
@@ -912,15 +912,10 @@ impl UserLogic {
                     )
                     .is_ok()
                     {
-                        match self.send_rtps_message_to_locators(locators.iter(), &send_buffer) {
-                            Ok(_) => {
-                                if heartbeat_info.is_some() {
-                                    stateful_writer.increase_heartbeat_count();
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Failed to send DATA_FRAG for requested change: {:?}", e)
-                            }
+                        if let Err(e) =
+                            self.send_rtps_message_to_locators(locators.iter(), &send_buffer)
+                        {
+                            warn!("Failed to send DATA_FRAG for requested change: {:?}", e)
                         }
                     }
                 }
@@ -1096,7 +1091,7 @@ impl UserLogic {
                 // a trigger for the next NACK_FRAG.
                 let heartbeat_info = (piggyback && is_last).then(|| {
                     (
-                        stateful_writer.heartbeat_count(),
+                        stateful_writer.next_heartbeat_count(),
                         first_sn,
                         last_sn,
                         false,
@@ -1109,7 +1104,7 @@ impl UserLogic {
                     )
                 });
 
-                if self.send_data_frag_to_reader_proxy(
+                self.send_data_frag_to_reader_proxy(
                     &change,
                     reader_proxy,
                     writer_entity_id,
@@ -1118,10 +1113,7 @@ impl UserLogic {
                     heartbeat_info,
                     timestamp,
                     &mut send_buffer,
-                ) && heartbeat_info.is_some()
-                {
-                    stateful_writer.increase_heartbeat_count();
-                }
+                );
             }
         }
 
@@ -1323,10 +1315,6 @@ impl UserLogic {
                 ));
             };
 
-            // One heartbeat count for the whole batch. Each reader still sees a
-            // non-decreasing series, which is all HEARTBEAT.count requires.
-            let heartbeat_count = writer.heartbeat_count();
-
             if a_change.is_fragmented() {
                 // The fragment burst goes out once per participant: reader id UNKNOWN
                 // reaches every matched reader behind dst_prefix.
@@ -1373,7 +1361,7 @@ impl UserLogic {
                     // the sample: without it the reader has no trigger to ask for the rest.
                     let heartbeat_info = (is_piggyback_wanted && is_last).then(|| {
                         (
-                            heartbeat_count,
+                            writer.next_heartbeat_count(),
                             first,
                             last,
                             false,
@@ -1400,9 +1388,6 @@ impl UserLogic {
                         && self.send_rtps_message_to_locators(locators.iter(), &send_buffer).is_ok()
                     {
                         is_any_fragment_sent = true;
-                        if heartbeat_info.is_some() {
-                            writer.increase_heartbeat_count();
-                        }
                     }
                 }
 
@@ -1420,7 +1405,7 @@ impl UserLogic {
                 members.iter().any(|(_, plan)| plan.reliable && plan.piggyback);
             let heartbeat_info = is_piggyback_wanted.then(|| {
                 (
-                    heartbeat_count,
+                    writer.next_heartbeat_count(),
                     first,
                     last,
                     false,
@@ -1451,9 +1436,6 @@ impl UserLogic {
             }
 
             if self.send_rtps_message_to_locators(locators.iter(), &send_buffer).is_ok() {
-                if heartbeat_info.is_some() {
-                    writer.increase_heartbeat_count();
-                }
                 for (reader_guid, plan) in &members {
                     if plan.piggyback {
                         readers_with_sent_data.push(*reader_guid);
@@ -1552,7 +1534,7 @@ impl UserLogic {
                                 // the last of the sample, or the reader has no trigger to re-ask.
                                 let heartbeat_info = if reliable && piggyback && is_last {
                                     Some((
-                                        writer.heartbeat_count(),
+                                        writer.next_heartbeat_count(),
                                         first_sn,
                                         last_sn,
                                         false,
@@ -1591,16 +1573,13 @@ impl UserLogic {
                                         .is_ok()
                                     {
                                         data_sent = true;
-                                        if heartbeat_info.is_some() {
-                                            writer.increase_heartbeat_count();
-                                        }
                                     }
                                 }
                             }
                         } else {
                             let heartbeat_info = if reliable && piggyback {
                                 Some((
-                                    writer.heartbeat_count(),
+                                    writer.next_heartbeat_count(),
                                     first_sn,
                                     last_sn,
                                     false,
@@ -1632,9 +1611,6 @@ impl UserLogic {
                                 .is_ok()
                             {
                                 data_sent = true;
-                                if piggyback {
-                                    writer.increase_heartbeat_count();
-                                }
                             }
                         }
                     }
@@ -1950,7 +1926,9 @@ impl UserLogic {
                 .or_insert_with(|| reader_proxy.unicast_locator_list().to_vec());
         }
 
-        // Send heartbeat once per participant
+        // Send heartbeat once per participant, all with this round's count
+        let heartbeat_count =
+            if participant_locators.is_empty() { 0 } else { writer.next_heartbeat_count() };
         for (target_participant_prefix, locators) in participant_locators.iter() {
             let highest_sn = history_cache.highest_sn();
             let first_sn = history_cache.get_seq_num_min().unwrap_or(highest_sn + 1);
@@ -1958,7 +1936,7 @@ impl UserLogic {
             let buffer = MessageCreator::create_heartbeat_message(
                 writer.guid().prefix(),
                 *target_participant_prefix,
-                writer.heartbeat_count(),
+                heartbeat_count,
                 EntityId::UNKNOWN, // This ensures all readers in the participant receive the heartbeat
                 writer.endpoint_id(),
                 first_sn,
@@ -1971,10 +1949,6 @@ impl UserLogic {
             if let Ok(buf) = buffer {
                 self.send_rtps_message_to_locators(locators, &buf)?;
             }
-        }
-
-        if !participant_locators.is_empty() {
-            writer.increase_heartbeat_count();
         }
 
         Ok(())
@@ -2050,7 +2024,7 @@ impl UserLogic {
         let buffer = MessageCreator::create_heartbeat_message(
             writer.guid().prefix(),
             reader_proxy.remote_reader_guid().prefix(),
-            writer.heartbeat_count(),
+            writer.next_heartbeat_count(),
             reader_proxy.remote_group_entity_id(),
             writer.endpoint_id(),
             first_sn,
@@ -2062,7 +2036,6 @@ impl UserLogic {
 
         if let Ok(buf) = buffer {
             self.send_rtps_message_to_locators(reader_proxy.unicast_locator_list(), &buf)?;
-            writer.increase_heartbeat_count();
             if !reader_proxy.is_first_hb_sent() {
                 reader_proxy.set_first_hb_sent();
             }
@@ -4503,14 +4476,21 @@ mod tests {
         /// The riding HEARTBEAT's firstSN and lastSN, if any.
         heartbeat_first_sn: Option<i64>,
         heartbeat_last_sn: Option<i64>,
+        /// The riding HEARTBEAT's count, if any.
+        heartbeat_count: Option<u32>,
         /// readerId of the DATA or DATA_FRAG submessage, if one was found.
         reader_id: Option<[u8; 4]>,
     }
+
+    /// Parks the next HEARTBEAT-bearing send: signals the first channel, then waits on the
+    /// second (bounded) before returning.
+    type HeartbeatGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
     /// A transport that sends nowhere and records what it was asked to send.
     #[derive(Default)]
     struct DatagramRecorder {
         sent: Mutex<Vec<SentDatagram>>,
+        heartbeat_gate: Mutex<Option<HeartbeatGate>>,
     }
 
     impl DatagramRecorder {
@@ -4530,6 +4510,7 @@ mod tests {
                 carries_heartbeat: false,
                 heartbeat_first_sn: None,
                 heartbeat_last_sn: None,
+                heartbeat_count: None,
                 reader_id: None,
             };
             while offset + 4 <= data.len() {
@@ -4546,6 +4527,11 @@ mod tests {
                         };
                         datagram.heartbeat_first_sn = Some(sn_at(body + 8));
                         datagram.heartbeat_last_sn = Some(sn_at(body + 16));
+                    }
+                    if body + 28 <= data.len() {
+                        datagram.heartbeat_count = Some(u32::from_le_bytes(
+                            data[body + 24..body + 28].try_into().unwrap(),
+                        ));
                     }
                 }
                 if (id == SubmessageId::DATA.as_u8() || id == SubmessageId::DATA_FRAG.as_u8())
@@ -4568,10 +4554,33 @@ mod tests {
         }
     }
 
+    impl DatagramRecorder {
+        fn heartbeat_counts(&self) -> Vec<u32> {
+            self.sent.lock().unwrap().iter().filter_map(|d| d.heartbeat_count).collect()
+        }
+
+        /// Arms the gate; returns (entered, release).
+        fn park_next_heartbeat(&self) -> HeartbeatGate {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *self.heartbeat_gate.lock().unwrap() = Some((entered_tx, release_rx));
+            (release_tx, entered_rx)
+        }
+    }
+
     impl TransportPlugin for DatagramRecorder {
         fn send(&self, data: &[u8], target: &SendTarget) -> std::io::Result<()> {
             if let SendTarget::UserData(locator) = target {
                 self.record(data, (*locator).clone());
+                let carries_heartbeat =
+                    self.sent.lock().unwrap().last().is_some_and(|d| d.carries_heartbeat);
+                if carries_heartbeat {
+                    let gate = self.heartbeat_gate.lock().unwrap().take();
+                    if let Some((entered, release)) = gate {
+                        entered.send(()).unwrap();
+                        let _ = release.recv_timeout(std::time::Duration::from_secs(2));
+                    }
+                }
             }
             Ok(())
         }
@@ -5552,6 +5561,91 @@ mod tests {
     }
 
     /// The ACKNACK resend path carries the same heartbeat, so it needs the same firstSN.
+    fn small_change(writer: &Arc<StatefulWriter>, n: i64) -> Arc<CacheChange> {
+        // Below one message, so the change goes out as a single DATA.
+        Arc::new(CacheChange::create_fragmented(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(n),
+            &[0xA5; 64],
+            None,
+            WINDOW_TEST_FRAGS_PER_MSG as usize * WINDOW_TEST_FRAG_SIZE,
+            WINDOW_TEST_FRAG_SIZE,
+        ))
+    }
+
+    #[test]
+    fn batched_piggyback_counts_increase_per_datagram() {
+        // Two readers behind one participant take the batched path.
+        let (_participant, user_logic, recorder, writer, _) =
+            windowed_writer(2, 1, Some(WINDOW_TEST_ADVERTISED));
+        // Only a single-change plan is batched, so each round sends one new change.
+        let mut counts = Vec::new();
+        for n in 1..=3 {
+            writer
+                .writer_cache()
+                .lock()
+                .unwrap()
+                .add_change(small_change(&writer, n), writer.as_ref())
+                .unwrap();
+            let round = first_transmission(&user_logic, &writer, &recorder);
+            assert_eq!(round.len(), 1, "one batched datagram for both readers");
+            counts.extend(round.iter().filter_map(|d| d.heartbeat_count));
+        }
+        assert_eq!(counts, vec![1, 2, 3], "one HEARTBEAT per datagram, each with the next count");
+    }
+
+    #[test]
+    fn concurrent_resend_and_first_send_heartbeats_get_distinct_counts() {
+        let (_participant, user_logic, recorder, writer, _) =
+            windowed_writer(1, 1, Some(WINDOW_TEST_ADVERTISED));
+        // Fragmented, since only a fragmented resend carries a HEARTBEAT.
+        let fragmented = Arc::new(CacheChange::create_fragmented(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(1),
+            &vec![0xA5; 20 * WINDOW_TEST_FRAG_SIZE],
+            None,
+            WINDOW_TEST_FRAGS_PER_MSG as usize * WINDOW_TEST_FRAG_SIZE,
+            WINDOW_TEST_FRAG_SIZE,
+        ));
+        writer.writer_cache().lock().unwrap().add_change(fragmented, writer.as_ref()).unwrap();
+        first_transmission(&user_logic, &writer, &recorder);
+        let reader_guid = {
+            let proxies = writer.reader_proxies();
+            let mut guard = proxies.lock().unwrap();
+            guard[0].requested_changes_set(vec![SequenceNumber::from_i64(1)]);
+            guard[0].remote_reader_guid()
+        };
+
+        // The resend parks on its HEARTBEAT-bearing datagram while a first send goes out.
+        let (release, entered) = recorder.park_next_heartbeat();
+        std::thread::scope(|s| {
+            let resend = s.spawn(|| {
+                user_logic.send_requested_changes(writer.guid().entity_id(), reader_guid).unwrap()
+            });
+            entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            writer
+                .writer_cache()
+                .lock()
+                .unwrap()
+                .add_change(small_change(&writer, 2), writer.as_ref())
+                .unwrap();
+            let cache_lock = writer.writer_cache();
+            let cache = cache_lock.lock().unwrap();
+            user_logic.send_unsent_changes(writer.as_ref(), &cache).unwrap();
+            drop(cache);
+            release.send(()).unwrap();
+            resend.join().unwrap();
+        });
+
+        let counts = recorder.heartbeat_counts();
+        assert_eq!(counts.len(), 2, "one HEARTBEAT each from the resend and the first send");
+        assert_ne!(counts[0], counts[1], "two HEARTBEATs with one count: the reader drops one");
+    }
+
     #[test]
     fn an_acknack_resend_heartbeat_advertises_the_oldest_sample_the_writer_holds() {
         let (_participant, user_logic, recorder, writer, _) =

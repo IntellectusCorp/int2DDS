@@ -74,7 +74,7 @@ pub(crate) struct StatefulWriter {
     data_max_size_serialized: i32,
     matched_readers: Arc<Mutex<Vec<ReaderProxy>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>,
-    // Read and incremented around each HEARTBEAT; the writer cache lock orders the pair.
+    // Each HEARTBEAT takes its count with one fetch_add, so concurrent senders never repeat a count.
     heartbeat_count: AtomicU32,
     #[allow(clippy::type_complexity)]
     callback:
@@ -445,13 +445,11 @@ impl StatefulWriter {
         }
     }
 
-    /// Wraps from `u32::MAX` to 0, which receivers accept as an increase.
-    pub(crate) fn increase_heartbeat_count(&self) {
-        self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn heartbeat_count(&self) -> u32 {
-        self.heartbeat_count.load(Ordering::Relaxed)
+    /// The count for the HEARTBEAT about to be built. One `fetch_add` both reads and advances
+    /// it, so two senders never put the same count on the wire. Wraps from `u32::MAX` to 0,
+    /// which receivers accept as an increase.
+    pub(crate) fn next_heartbeat_count(&self) -> u32 {
+        self.heartbeat_count.fetch_add(1, Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1100,18 +1098,17 @@ mod tests {
     #[test]
     fn heartbeat_count_starts_at_one_and_increments() {
         let writer = heartbeat_test_writer();
-        assert_eq!(writer.heartbeat_count(), 1);
-        writer.increase_heartbeat_count();
-        writer.increase_heartbeat_count();
-        assert_eq!(writer.heartbeat_count(), 3);
+        assert_eq!(writer.next_heartbeat_count(), 1, "the first HEARTBEAT carries count 1");
+        assert_eq!(writer.next_heartbeat_count(), 2);
+        assert_eq!(writer.next_heartbeat_count(), 3);
     }
 
     #[test]
     fn heartbeat_count_wraps_at_u32_max() {
         let writer = heartbeat_test_writer();
         writer.set_heartbeat_count_for_test(u32::MAX);
-        writer.increase_heartbeat_count();
-        assert_eq!(writer.heartbeat_count(), 0);
+        assert_eq!(writer.next_heartbeat_count(), u32::MAX);
+        assert_eq!(writer.next_heartbeat_count(), 0);
         // The receiver treats the wrapped count as newer than u32::MAX.
         let now = std::time::Instant::now();
         assert!(crate::rtps::common::count_filter::should_accept_count(
@@ -1125,22 +1122,19 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_count_concurrent_increments_are_not_lost() {
+    fn next_heartbeat_count_is_unique_under_contention() {
         let writer = Arc::new(heartbeat_test_writer());
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let writer = writer.clone();
                 thread::spawn(move || {
-                    for _ in 0..10_000 {
-                        writer.increase_heartbeat_count();
-                    }
+                    (0..10_000).map(|_| writer.next_heartbeat_count()).collect::<Vec<u32>>()
                 })
             })
             .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-        assert_eq!(writer.heartbeat_count(), 1 + 80_000);
+        let mut all: Vec<u32> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_unstable();
+        assert_eq!(all, (1..=80_000).collect::<Vec<u32>>(), "every count handed out once");
     }
 
     #[test]

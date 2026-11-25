@@ -520,9 +520,11 @@ impl WlpLogic {
             Ok(cache) => (
                 cache.get_seq_num_min().unwrap_or(last_change_sn + 1),
                 cache.get_seq_num_max().unwrap_or(last_change_sn),
-                writer.heartbeat_count(),
+                writer.next_heartbeat_count(),
             ),
-            Err(_) => (SequenceNumber::UNKNOWN, SequenceNumber::UNKNOWN, writer.heartbeat_count()),
+            Err(_) => {
+                (SequenceNumber::UNKNOWN, SequenceNumber::UNKNOWN, writer.next_heartbeat_count())
+            }
         };
 
         let reader_proxies = writer.reader_proxies();
@@ -584,7 +586,6 @@ impl WlpLogic {
             }
         }
 
-        writer.increase_heartbeat_count();
         Ok(())
     }
 
@@ -1551,7 +1552,7 @@ impl UnicastMessageProcessor for WlpLogic {
 
         let wlp_last_change_sn = writer.last_change_sequence_number();
         let heartbeat_info = Some((
-            writer.heartbeat_count(),
+            writer.next_heartbeat_count(),
             cache_guard.get_seq_num_min().unwrap_or(wlp_last_change_sn + 1),
             cache_guard.get_seq_num_max().unwrap_or(wlp_last_change_sn),
             false,
@@ -1620,7 +1621,6 @@ impl UnicastMessageProcessor for WlpLogic {
                     pool.release(send_buffer);
                 }
             }
-            writer.increase_heartbeat_count();
         }
 
         Ok(())
