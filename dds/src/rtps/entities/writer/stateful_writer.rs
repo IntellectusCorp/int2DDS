@@ -754,7 +754,7 @@ impl Writer for StatefulWriter {
             }
         };
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             // Create fragmented cache change for large payload
@@ -801,7 +801,7 @@ impl Writer for StatefulWriter {
 
         let data = data_fn(self.guid, last_change_sequence_number);
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             CacheChange::create_fragmented(

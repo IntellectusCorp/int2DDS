@@ -397,7 +397,7 @@ impl SendWindows {
         credit: Option<Arc<DashMap<GuidPrefix, SendCredit>>>,
     ) -> Self {
         Self {
-            is_enabled: crate::common::env::get_enable_send_window(),
+            is_enabled: crate::common::env::send_window_enabled(),
             own: transport.advertised_receive_buffer_size(),
             state: HashMap::new(),
             credit,
@@ -505,7 +505,7 @@ impl SendWindows {
 
 /// The backstop from `INT2DDS_SEND_CREDIT_BACKSTOP_MS`, or `SEND_CREDIT_BACKSTOP`.
 fn send_credit_backstop() -> Duration {
-    crate::common::env::get_send_credit_backstop_ms_override()
+    crate::common::env::send_credit_backstop_ms()
         .map(|ms| Duration::from_millis(u64::from(ms)))
         .unwrap_or(SEND_CREDIT_BACKSTOP)
 }
@@ -788,7 +788,7 @@ impl UserLogic {
                 let timestamp = Utc::now();
 
                 // Read here, not once per call: most requests carry no fragmented change.
-                let max_message_size = crate::common::env::get_max_message_size();
+                let max_message_size = crate::common::env::send_max_message_size();
                 let total_fragments = a_change.total_fragments();
                 let frags_per_msg: NonZeroU32 =
                     a_change.fragments_per_submessage(max_message_size).into();
@@ -940,7 +940,7 @@ impl UserLogic {
         let stateful_writer = writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
 
         // Read before taking any lock below: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         // LOCK ORDER: acquires `writer_cache` first, then `reader_proxies`.
         let writer_cache = stateful_writer.writer_cache();
@@ -1107,7 +1107,7 @@ impl UserLogic {
         let last_sn = history_cache.get_seq_num_max();
 
         // Read once per call: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         // Shared by the batched and the per-reader path below, so two readers behind one
         // participant draw on that participant's one receive buffer rather than one each.
@@ -1655,7 +1655,7 @@ impl UserLogic {
         let participant = self.get_upgraded_participant()?;
 
         // Read once per call: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         for (reader_locator, changes) in reader_tasks.iter() {
             for change in changes.iter() {
@@ -4756,6 +4756,68 @@ mod tests {
             "the whole {total}-fragment sample went out in one go, so nothing bounded it"
         );
         assert_datagrams_tile(&round, "first transmission");
+    }
+
+    /// Leaves the send-path variables the way the window tests in this binary expect them:
+    /// window on (as `windowed_writer` sets it), default message size, default backstop.
+    fn restore_send_env_after_cache_test() {
+        crate::common::env::set_max_message_size(65_000);
+        crate::common::env::set_enable_send_window(true);
+        unsafe { std::env::remove_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS") };
+        crate::common::env::reset_send_env_cache();
+    }
+
+    /// The DATA_FRAG packing follows the size set through `set_max_message_size`, not a value
+    /// written straight into the process environment afterwards.
+    #[test]
+    fn first_transmission_packs_fragments_by_cached_max_message_size() {
+        let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::common::env::set_max_message_size(13_440);
+        let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
+        stage_fragmented_sample(&writer, 1024 * 1024);
+        unsafe { std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", "65000") };
+
+        let round = first_transmission(&user_logic, &writer, &recorder);
+        restore_send_env_after_cache_test();
+
+        assert!(!round.is_empty(), "nothing was sent");
+        let per_msg = (13_440 / WINDOW_TEST_FRAG_SIZE) as u16;
+        for datagram in &round {
+            assert!(
+                datagram.fragment_count <= per_msg,
+                "a DATA_FRAG carried {} fragments; 13440 / {WINDOW_TEST_FRAG_SIZE} allows {per_msg}",
+                datagram.fragment_count
+            );
+        }
+        assert_datagrams_tile(&round, "cached max message size");
+    }
+
+    /// The window gate and backstop come from the values set through the `set_*` helpers.
+    #[test]
+    fn send_windows_take_gate_and_backstop_from_cache() {
+        let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (participant, user_logic, _recorder, writer, remote_prefix) =
+            windowed_writer(1, 1, Some(300_000));
+        crate::common::env::set_send_credit_backstop_ms(750);
+        unsafe { std::env::set_var("INT2DDS_ENABLE_SEND_WINDOW", "false") };
+
+        let mut windows = SendWindows::new(&NullTransport, user_logic.shared_send_credit(&writer));
+        let plan = fragment_send_plan(&[(1, 300)], fpm(10));
+        let bounded = windows.bound_plan_to_window(
+            &participant,
+            remote_prefix,
+            true,
+            plan.clone(),
+            WINDOW_TEST_FRAG_SIZE,
+            1024 * 1024,
+            1,
+            true,
+        );
+        let backstop = windows.backstop;
+        restore_send_env_after_cache_test();
+
+        assert_ne!(bounded, plan, "the window set on through the setter did not bound the plan");
+        assert_eq!(backstop, Duration::from_millis(750));
     }
 
     #[test]

@@ -185,11 +185,10 @@ mod tests {
         assert_eq!(second, None, "repeating the inline QoS on later fragments is redundant");
     }
 
-    // Env is process-global: serialize every INT2DDS_MAX_MESSAGE_SIZE mutation.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    // Env is process-global: serialize every INT2DDS_MAX_MESSAGE_SIZE mutation with every
+    // other test that changes a send-path variable.
     fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     // get_max_message_size resolves the env var, clamps to 1..=65000, and defaults to 65000.

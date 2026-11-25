@@ -1006,7 +1006,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         unsafe {
             loan.change.data_mut().set_len(actual_size);
         }
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
         loan.change
             .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
 
@@ -1477,7 +1477,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
 
         // 3. Fill the reused buffer
         fill(change.data_mut())?;
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
         change
             .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
 
