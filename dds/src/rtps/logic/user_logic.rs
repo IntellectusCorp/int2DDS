@@ -503,6 +503,31 @@ impl SendWindows {
     }
 }
 
+/// Where a stateless (best-effort) send goes: the three fields of a `ReaderLocator` the send
+/// and the follow-up `highest_sent_change_sn` update use.
+struct StatelessSendTarget {
+    locator: Locator,
+    guid_prefix: GuidPrefix,
+    remote_entity_id: EntityId,
+}
+
+impl StatelessSendTarget {
+    fn of(reader_locator: &ReaderLocator) -> Self {
+        Self {
+            locator: reader_locator.locator(),
+            guid_prefix: reader_locator.guid_prefix(),
+            remote_entity_id: reader_locator.remote_entity_id(),
+        }
+    }
+
+    /// Same key as `ReaderLocator`'s equality: one reader can sit behind several locators.
+    fn matches(&self, reader_locator: &ReaderLocator) -> bool {
+        reader_locator.guid_prefix() == self.guid_prefix
+            && reader_locator.remote_entity_id() == self.remote_entity_id
+            && reader_locator.locator() == self.locator
+    }
+}
+
 /// The backstop from `INT2DDS_SEND_CREDIT_BACKSTOP_MS`, or `SEND_CREDIT_BACKSTOP`.
 fn send_credit_backstop() -> Duration {
     crate::common::env::send_credit_backstop_ms()
@@ -1621,7 +1646,9 @@ impl UserLogic {
         writer: &StatelessWriter,
         cache: &WriterHistoryCache,
     ) -> RtpsResult<()> {
-        let reader_tasks: Vec<(ReaderLocator, Vec<Arc<CacheChange>>)> = {
+        // Plan under the lock with only what the send needs; a ReaderLocator also carries the
+        // reader's whole SubscriptionBuiltinTopicData, which is not worth copying per write.
+        let reader_tasks: Vec<(StatelessSendTarget, Vec<Arc<CacheChange>>)> = {
             let reader_locators = writer.reader_locator();
             let reader_locators_guard = reader_locators.lock().map_err(|e| {
                 RtpsError::new(
@@ -1642,7 +1669,7 @@ impl UserLogic {
                 }
 
                 if !changes_to_send.is_empty() {
-                    tasks.push((reader_locator.clone(), changes_to_send));
+                    tasks.push((StatelessSendTarget::of(reader_locator), changes_to_send));
                 }
             }
             tasks
@@ -1657,25 +1684,63 @@ impl UserLogic {
         // Read once per call: bounds how many fragments ride in one DATA_FRAG.
         let max_message_size = crate::common::env::send_max_message_size();
 
-        for (reader_locator, changes) in reader_tasks.iter() {
-            for change in changes.iter() {
-                // Create DATA or DATA_FRAG message
+        // One buffer for the whole call, handed back on every exit.
+        let mut send_buffer = participant
+            .wire_buffer_pool()
+            .lock()
+            .map_err(|_| {
+                RtpsError::new(RtpsErrorCode::LockError, "Failed to lock wire buffer pool")
+            })?
+            .acquire();
+        let send_result =
+            self.send_stateless_plan(writer, &reader_tasks, max_message_size, &mut send_buffer);
+        if let Ok(mut pool) = participant.wire_buffer_pool().lock() {
+            pool.release(send_buffer);
+        }
+        send_result?;
+
+        {
+            let reader_locators = writer.reader_locator();
+            let mut reader_locators_guard = reader_locators.lock().map_err(|e| {
+                RtpsError::new(
+                    RtpsErrorCode::LockError,
+                    format!("Failed to acquire reader_locators lock for update: {}", e),
+                )
+            })?;
+
+            for (target, changes) in reader_tasks.iter() {
+                if let Some(last_change) = changes.last() {
+                    let last_sn = last_change.sequence_number();
+
+                    // Find and update matching reader_locator
+                    if let Some(reader_locator) =
+                        reader_locators_guard.iter_mut().find(|rl| target.matches(rl))
+                    {
+                        reader_locator.set_highest_sent_change_sn(last_sn);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Puts every planned change on the wire, one target at a time, reusing `send_buffer`.
+    /// A DATA that cannot be built aborts the call before any `highest_sent_change_sn` moves;
+    /// a DATA_FRAG that cannot be built is skipped. Transport errors are logged and skipped.
+    fn send_stateless_plan(
+        &self,
+        writer: &StatelessWriter,
+        tasks: &[(StatelessSendTarget, Vec<Arc<CacheChange>>)],
+        max_message_size: usize,
+        send_buffer: &mut Vec<u8>,
+    ) -> RtpsResult<()> {
+        for (target, changes) in tasks {
+            let destination = Guid::new(target.guid_prefix, EntityId::PARTICIPANT);
+            let locator = std::slice::from_ref(&target.locator);
+            for change in changes {
                 if change.is_fragmented() {
                     let timestamp = Utc::now();
-
-                    // Reuse a single send buffer across every fragment of this change.
-                    let mut send_buffer = participant
-                        .wire_buffer_pool()
-                        .lock()
-                        .map_err(|_| {
-                            RtpsError::new(
-                                RtpsErrorCode::LockError,
-                                "Failed to lock wire buffer pool",
-                            )
-                        })?
-                        .acquire();
-
-                    // Send each fragment as DATA_FRAG submessage immediately
                     let total_fragments = change.total_fragments();
                     let frags_per_msg: NonZeroU32 =
                         change.fragments_per_submessage(max_message_size).into();
@@ -1695,8 +1760,8 @@ impl UserLogic {
 
                         let result = MessageCreator::create_data_frag_msg(
                             change,
-                            Guid::new(reader_locator.guid_prefix(), EntityId::PARTICIPANT),
-                            reader_locator.remote_entity_id(),
+                            destination,
+                            target.remote_entity_id,
                             writer.endpoint_id(),
                             fragment_num,
                             count as u16,
@@ -1705,99 +1770,36 @@ impl UserLogic {
                             fragment_data,
                             None,
                             timestamp,
-                            &mut send_buffer,
+                            send_buffer,
                         );
 
                         if result.is_ok() {
-                            // Send fragmented message immediately
-                            if let Err(e) = self.send_rtps_message_to_locators(
-                                &[reader_locator.locator()],
-                                &send_buffer,
-                            ) {
+                            if let Err(e) = self.send_rtps_message_to_locators(locator, send_buffer)
+                            {
                                 warn!("Failed to send DATA_FRAG message: {:?}", e);
                             }
                         }
                     }
-
-                    participant
-                        .wire_buffer_pool()
-                        .lock()
-                        .map_err(|_| {
-                            RtpsError::new(
-                                RtpsErrorCode::LockError,
-                                "Failed to lock wire buffer pool",
-                            )
-                        })?
-                        .release(send_buffer);
                 } else {
-                    // Send as regular DATA message
-                    let mut send_buffer = participant
-                        .wire_buffer_pool()
-                        .lock()
-                        .map_err(|_| {
-                            RtpsError::new(
-                                RtpsErrorCode::LockError,
-                                "Failed to lock wire buffer pool",
-                            )
-                        })?
-                        .acquire();
                     MessageCreator::create_data_msg(
                         change,
-                        Guid::new(reader_locator.guid_prefix(), EntityId::PARTICIPANT),
-                        reader_locator.remote_entity_id(),
+                        destination,
+                        target.remote_entity_id,
                         writer.endpoint_id(),
                         None, // No heartbeat
                         true, // Use inline QoS (default)
                         None, // No content filter for stateless writer
-                        &mut send_buffer,
+                        send_buffer,
                     )
                     .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
 
-                    if let Err(e) = self
-                        .send_rtps_message_to_locators(&[reader_locator.locator()], &send_buffer)
-                    {
+                    if let Err(e) = self.send_rtps_message_to_locators(locator, send_buffer) {
                         warn!("Failed to send DATA message: {:?}", e);
                         // Continue sending other messages instead of aborting
                     }
-                    participant
-                        .wire_buffer_pool()
-                        .lock()
-                        .map_err(|_| {
-                            RtpsError::new(
-                                RtpsErrorCode::LockError,
-                                "Failed to lock wire buffer pool",
-                            )
-                        })?
-                        .release(send_buffer);
                 }
             }
         }
-
-        {
-            let reader_locators = writer.reader_locator();
-            let mut reader_locators_guard = reader_locators.lock().map_err(|e| {
-                RtpsError::new(
-                    RtpsErrorCode::LockError,
-                    format!("Failed to acquire reader_locators lock for update: {}", e),
-                )
-            })?;
-
-            for (task_reader, changes) in reader_tasks.iter() {
-                if let Some(last_change) = changes.last() {
-                    let last_sn = last_change.sequence_number();
-
-                    // Find and update matching reader_locator
-                    if let Some(reader_locator) = reader_locators_guard.iter_mut().find(|rl| {
-                        rl.guid_prefix() == task_reader.guid_prefix()
-                            && rl.remote_entity_id() == task_reader.remote_entity_id()
-                            && rl.locator() == task_reader.locator()
-                    }) {
-                        reader_locator.set_highest_sent_change_sn(last_sn);
-                    }
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -4474,6 +4476,8 @@ mod tests {
         /// The riding HEARTBEAT's firstSN and lastSN, if any.
         heartbeat_first_sn: Option<i64>,
         heartbeat_last_sn: Option<i64>,
+        /// readerId of the DATA or DATA_FRAG submessage, if one was found.
+        reader_id: Option<[u8; 4]>,
     }
 
     /// A transport that sends nowhere and records what it was asked to send.
@@ -4499,6 +4503,7 @@ mod tests {
                 carries_heartbeat: false,
                 heartbeat_first_sn: None,
                 heartbeat_last_sn: None,
+                reader_id: None,
             };
             while offset + 4 <= data.len() {
                 let id = data[offset];
@@ -4515,7 +4520,13 @@ mod tests {
                         datagram.heartbeat_first_sn = Some(sn_at(body + 8));
                         datagram.heartbeat_last_sn = Some(sn_at(body + 16));
                     }
-                } else if id == SubmessageId::DATA_FRAG.as_u8() && body + 26 <= data.len() {
+                }
+                if (id == SubmessageId::DATA.as_u8() || id == SubmessageId::DATA_FRAG.as_u8())
+                    && body + 8 <= data.len()
+                {
+                    datagram.reader_id = Some(data[body + 4..body + 8].try_into().unwrap());
+                }
+                if id == SubmessageId::DATA_FRAG.as_u8() && body + 26 <= data.len() {
                     datagram.first_fragment =
                         u32::from_le_bytes(data[body + 20..body + 24].try_into().unwrap());
                     datagram.fragment_count =
@@ -4786,6 +4797,316 @@ mod tests {
         cache.add_change(change.clone(), writer.as_ref()).unwrap();
         cache.remove_change(change).unwrap();
         assert!(cache.get_change(SequenceNumber::from_i64(1)).is_none());
+    }
+
+    // ---- Stateless (best-effort) send path ----
+
+    /// Records like `DatagramRecorder`, optionally failing every send, and runs `on_send` once
+    /// before the first send so a test can change state between planning and the update.
+    #[derive(Default)]
+    struct StatelessTestTransport {
+        recorder: DatagramRecorder,
+        fail: bool,
+        on_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl TransportPlugin for StatelessTestTransport {
+        fn send(&self, data: &[u8], target: &SendTarget) -> std::io::Result<()> {
+            if let Some(hook) = self.on_send.lock().unwrap().take() {
+                hook();
+            }
+            if self.fail {
+                return Err(std::io::Error::other("injected send failure"));
+            }
+            self.recorder.send(data, target)
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    fn stateless_locator(i: usize) -> Locator {
+        Locator::from_ip(Ipv4Addr::new(127, 0, 0, (i + 1) as u8), 7411)
+    }
+
+    fn stateless_reader_id(r: usize) -> EntityId {
+        EntityId::new([0x30 + r as u8, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY)
+    }
+
+    /// A best-effort writer with `reader_count` readers behind one remote participant, each on
+    /// `locators_per_reader` locators (one ReaderLocator per locator, as SEDP builds them).
+    fn stateless_writer(
+        reader_count: usize,
+        locators_per_reader: usize,
+        transport: Arc<StatelessTestTransport>,
+    ) -> (Arc<Participant>, UserLogic, Arc<StatelessWriter>) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let plugin: Arc<dyn TransportPlugin> = transport;
+        let user_logic = UserLogic::new(participant.clone(), plugin);
+        participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+        let writer_id = EntityId::new([0x11, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        // `Weak::new()`: the tests drive the send path themselves.
+        let writer = Arc::new(StatelessWriter::new(
+            Guid::new(participant.guid().prefix(), writer_id),
+            Vec::new(),
+            Vec::new(),
+            ReliabilityQosPolicyKind::BestEffort,
+            TopicKind::NoKey,
+            writer_id,
+            true,
+            crate::rtps::common::time::RtpsDuration::new(2, 0),
+            -1,
+            None,
+            PublicationBuiltinTopicData::default(),
+            Weak::new(),
+        ));
+        let remote_prefix: GuidPrefix = [0xE0; 12];
+        for r in 0..reader_count {
+            for l in 0..locators_per_reader {
+                writer.reader_locator_add(ReaderLocator::new(
+                    stateless_locator(l),
+                    None,
+                    false,
+                    remote_prefix,
+                    stateless_reader_id(r),
+                    SubscriptionBuiltinTopicData::default(),
+                ));
+            }
+        }
+        (participant, user_logic, writer)
+    }
+
+    fn stage_stateless_change(
+        writer: &Arc<StatelessWriter>,
+        sn: i64,
+        size: usize,
+        fragmented: bool,
+    ) {
+        let change = if fragmented {
+            CacheChange::create_fragmented(
+                ChangeKind::Alive,
+                writer.guid(),
+                InstanceHandle::NIL,
+                SequenceNumber::from_i64(sn),
+                &vec![0x5A; size],
+                None,
+                WINDOW_TEST_FRAGS_PER_MSG as usize * WINDOW_TEST_FRAG_SIZE,
+                WINDOW_TEST_FRAG_SIZE,
+            )
+        } else {
+            CacheChange::new(
+                ChangeKind::Alive,
+                writer.guid(),
+                InstanceHandle::NIL,
+                SequenceNumber::from_i64(sn),
+                vec![0x5A; size],
+                None,
+            )
+        };
+        writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .add_change(Arc::new(change), writer.as_ref())
+            .unwrap();
+    }
+
+    fn stateless_send(user_logic: &UserLogic, writer: &Arc<StatelessWriter>) {
+        let cache = writer.writer_cache();
+        let cache = cache.lock().unwrap();
+        user_logic.send_unsent_changes(writer.as_ref(), &cache).unwrap();
+    }
+
+    fn highest_sent_by_locator(writer: &StatelessWriter) -> Vec<(Locator, i64)> {
+        writer
+            .reader_locator()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|rl| (rl.locator(), rl.highest_sent_change_sn().to_i64()))
+            .collect()
+    }
+
+    fn pool_state(participant: &Participant) -> (usize, usize) {
+        let pool = participant.wire_buffer_pool().lock().unwrap();
+        (pool.free_len(), pool.acquire_count())
+    }
+
+    #[test]
+    fn stateless_send_updates_highest_sent_sn_on_every_locator_of_a_reader() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (_p, user_logic, writer) = stateless_writer(1, 3, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+        stage_stateless_change(&writer, 2, 64, false);
+
+        stateless_send(&user_logic, &writer);
+
+        for (locator, sn) in highest_sent_by_locator(&writer) {
+            assert_eq!(sn, 2, "{locator} was not advanced to the last sent change");
+        }
+        let sent = transport.recorder.take();
+        for l in 0..3 {
+            let to_l = sent.iter().filter(|d| d.locator == stateless_locator(l)).count();
+            assert_eq!(to_l, 2, "locator {l} got {to_l} datagrams, expected one per change");
+        }
+    }
+
+    #[test]
+    fn stateless_send_unfragmented_change_reaches_every_locator() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (_p, user_logic, writer) = stateless_writer(2, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+
+        stateless_send(&user_logic, &writer);
+
+        let sent = transport.recorder.take();
+        assert_eq!(sent.len(), 4, "one DATA per (reader, locator)");
+        let mut targets: Vec<(Locator, [u8; 4])> = sent
+            .iter()
+            .map(|d| {
+                assert_eq!(d.fragment_count, 0, "an unfragmented change went out as DATA_FRAG");
+                (d.locator.clone(), d.reader_id.expect("no readerId in the DATA"))
+            })
+            .collect();
+        targets.sort_by_key(|(l, id)| (l.to_string(), *id));
+        targets.dedup();
+        assert_eq!(targets.len(), 4, "a (locator, reader) pair was sent twice or missed");
+        for (_, id) in &targets {
+            assert!(
+                (0..2).any(|r| id[..3] == stateless_reader_id(r).entity_key),
+                "DATA addressed to an unknown reader {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateless_send_fragmented_change_reaches_every_locator() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (_p, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 1024 * 1024, true);
+        let total = writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .get_change(SequenceNumber::from_i64(1))
+            .unwrap()
+            .total_fragments();
+
+        stateless_send(&user_logic, &writer);
+
+        let sent = transport.recorder.take();
+        assert_datagrams_tile(&sent, "stateless fragmented");
+        for l in 0..2 {
+            let frags: u32 = sent
+                .iter()
+                .filter(|d| d.locator == stateless_locator(l))
+                .map(|d| d.fragment_count as u32)
+                .sum();
+            assert_eq!(frags, total, "locator {l} did not receive every fragment");
+        }
+        for (locator, sn) in highest_sent_by_locator(&writer) {
+            assert_eq!(sn, 1, "{locator} was not advanced");
+        }
+    }
+
+    #[test]
+    fn stateless_send_skips_locator_already_up_to_date() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (_p, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+        stage_stateless_change(&writer, 2, 64, false);
+        writer.reader_locator().lock().unwrap()[0]
+            .set_highest_sent_change_sn(SequenceNumber::from_i64(1));
+
+        stateless_send(&user_logic, &writer);
+
+        let sent = transport.recorder.take();
+        let to = |l| sent.iter().filter(|d| d.locator == stateless_locator(l)).count();
+        assert_eq!(to(0), 1, "an up-to-date locator was sent an old change again");
+        assert_eq!(to(1), 2);
+    }
+
+    #[test]
+    fn stateless_send_tolerates_locator_removed_before_update() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (_p, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+        let locators = writer.reader_locator();
+        *transport.on_send.lock().unwrap() = Some(Box::new(move || {
+            locators.lock().unwrap().retain(|rl| rl.locator() != stateless_locator(0));
+        }));
+
+        stateless_send(&user_logic, &writer);
+
+        assert_eq!(highest_sent_by_locator(&writer), vec![(stateless_locator(1), 1)]);
+    }
+
+    #[test]
+    fn stateless_send_acquires_one_wire_buffer_per_call() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (participant, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+        stateless_send(&user_logic, &writer); // warm the pool
+        stage_stateless_change(&writer, 2, 64, false);
+        stage_stateless_change(&writer, 3, 1024 * 1024, true);
+        let (free_before, acquired_before) = pool_state(&participant);
+
+        stateless_send(&user_logic, &writer);
+
+        let (free_after, acquired_after) = pool_state(&participant);
+        assert_eq!(acquired_after - acquired_before, 1, "more than one wire buffer per send call");
+        assert_eq!(free_after, free_before, "the send kept or dropped a pooled buffer");
+    }
+
+    #[test]
+    fn stateless_send_returns_buffer_to_pool_when_transport_fails() {
+        let transport = Arc::new(StatelessTestTransport { fail: true, ..Default::default() });
+        let (participant, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        stage_stateless_change(&writer, 1, 64, false);
+        stage_stateless_change(&writer, 2, 1024 * 1024, true);
+        let (free_before, _) = pool_state(&participant);
+
+        stateless_send(&user_logic, &writer);
+
+        assert_eq!(pool_state(&participant).0, free_before.max(1), "a buffer was lost on failure");
+        for (locator, sn) in highest_sent_by_locator(&writer) {
+            assert_eq!(sn, 2, "{locator}: a failed send still counts as sent for best effort");
+        }
+    }
+
+    #[test]
+    fn stateless_send_with_no_pending_changes_does_not_touch_pool() {
+        let transport = Arc::new(StatelessTestTransport::default());
+        let (participant, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+        let before = pool_state(&participant);
+
+        stateless_send(&user_logic, &writer);
+
+        assert_eq!(pool_state(&participant), before);
+        assert!(transport.recorder.take().is_empty());
     }
 
     /// Leaves the send-path variables the way the window tests in this binary expect them:
