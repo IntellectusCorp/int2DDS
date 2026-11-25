@@ -5,7 +5,7 @@ use crate::utils::notify::{callback_handle, notify_user};
 use std::{
     fmt::Debug,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
     thread,
@@ -74,7 +74,8 @@ pub(crate) struct StatefulWriter {
     data_max_size_serialized: i32,
     matched_readers: Arc<Mutex<Vec<ReaderProxy>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>,
-    heartbeat_count: Arc<Mutex<u32>>,
+    // Read and incremented around each HEARTBEAT; the writer cache lock orders the pair.
+    heartbeat_count: AtomicU32,
     #[allow(clippy::type_complexity)]
     callback:
         Arc<Mutex<Option<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>>>>,
@@ -143,7 +144,7 @@ impl StatefulWriter {
                 endpoint_id,
                 removal_hook,
             ))),
-            heartbeat_count: Arc::new(Mutex::new(1)),
+            heartbeat_count: AtomicU32::new(1),
             callback: Arc::new(Mutex::new(callback)),
             all_acked_callback: Arc::new(Mutex::new(None)),
             all_acked_callback_set: Arc::new(AtomicBool::new(false)),
@@ -444,25 +445,18 @@ impl StatefulWriter {
         }
     }
 
+    /// Wraps from `u32::MAX` to 0, which receivers accept as an increase.
     pub(crate) fn increase_heartbeat_count(&self) {
-        match self.heartbeat_count.lock() {
-            Ok(mut heartbeat_count) => {
-                *heartbeat_count = heartbeat_count.wrapping_add(1);
-            }
-            Err(e) => {
-                error!("Failed to acquire heartbeat_count lock: {}", e);
-            }
-        }
+        self.heartbeat_count.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn heartbeat_count(&self) -> u32 {
-        match self.heartbeat_count.lock() {
-            Ok(heartbeat_count) => *heartbeat_count,
-            Err(e) => {
-                error!("Failed to acquire heartbeat_count lock: {}", e);
-                0
-            }
-        }
+        self.heartbeat_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_heartbeat_count_for_test(&self, count: u32) {
+        self.heartbeat_count.store(count, Ordering::Relaxed);
     }
 
     /// Check if all readers have acked the latest change
@@ -1086,6 +1080,68 @@ mod tests {
         topic::qos::TopicQos,
     };
     use std::thread;
+
+    fn heartbeat_test_writer() -> StatefulWriter {
+        let id = EntityId::new([0, 0, 2], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        StatefulWriter::new(
+            Guid::new([0; 12], id),
+            vec![],
+            vec![],
+            ReliabilityQosPolicyKind::Reliable,
+            TopicKind::NoKey,
+            id,
+            65000,
+            None,
+            PublicationBuiltinTopicData::default(),
+            Weak::new(),
+        )
+    }
+
+    #[test]
+    fn heartbeat_count_starts_at_one_and_increments() {
+        let writer = heartbeat_test_writer();
+        assert_eq!(writer.heartbeat_count(), 1);
+        writer.increase_heartbeat_count();
+        writer.increase_heartbeat_count();
+        assert_eq!(writer.heartbeat_count(), 3);
+    }
+
+    #[test]
+    fn heartbeat_count_wraps_at_u32_max() {
+        let writer = heartbeat_test_writer();
+        writer.set_heartbeat_count_for_test(u32::MAX);
+        writer.increase_heartbeat_count();
+        assert_eq!(writer.heartbeat_count(), 0);
+        // The receiver treats the wrapped count as newer than u32::MAX.
+        let now = std::time::Instant::now();
+        assert!(crate::rtps::common::count_filter::should_accept_count(
+            "test",
+            0,
+            Some(u32::MAX),
+            None,
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn heartbeat_count_concurrent_increments_are_not_lost() {
+        let writer = Arc::new(heartbeat_test_writer());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let writer = writer.clone();
+                thread::spawn(move || {
+                    for _ in 0..10_000 {
+                        writer.increase_heartbeat_count();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(writer.heartbeat_count(), 1 + 80_000);
+    }
 
     #[test]
     fn test_wait_for_all_acked_success() {
