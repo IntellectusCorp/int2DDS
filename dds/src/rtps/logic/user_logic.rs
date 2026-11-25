@@ -5109,66 +5109,85 @@ mod tests {
         assert!(transport.recorder.take().is_empty());
     }
 
-    /// Leaves the send-path variables the way the window tests in this binary expect them:
-    /// window on (as `windowed_writer` sets it), default message size, default backstop.
-    fn restore_send_env_after_cache_test() {
-        crate::common::env::set_max_message_size(65_000);
-        crate::common::env::set_enable_send_window(true);
-        unsafe { std::env::remove_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS") };
-        crate::common::env::reset_send_env_cache();
+    /// Runs `f` with `vars` written straight into the process environment, then puts back what
+    /// was there. The cached send-path values are never touched, so window tests running in
+    /// parallel keep seeing the same message size, gate and backstop.
+    fn with_raw_send_env<R>(vars: &[(&str, &str)], f: impl FnOnce() -> R) -> R {
+        let saved: Vec<(String, Option<String>)> =
+            vars.iter().map(|(k, _)| (k.to_string(), std::env::var(k).ok())).collect();
+        for (k, v) in vars {
+            unsafe { std::env::set_var(k, v) };
+        }
+        let result = f();
+        for (k, v) in saved {
+            match v {
+                Some(v) => unsafe { std::env::set_var(&k, v) },
+                None => unsafe { std::env::remove_var(&k) },
+            }
+        }
+        result
     }
 
-    /// The DATA_FRAG packing follows the size set through `set_max_message_size`, not a value
-    /// written straight into the process environment afterwards.
+    /// DATA_FRAG packing follows the cached message size, not a value written straight into the
+    /// process environment afterwards.
     #[test]
     fn first_transmission_packs_fragments_by_cached_max_message_size() {
         let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        crate::common::env::set_max_message_size(13_440);
+        let cached = crate::common::env::send_max_message_size();
+        let per_msg = (cached / WINDOW_TEST_FRAG_SIZE) as u16;
+        assert!(per_msg > 1, "the cached size {cached} must fit several fragments");
         let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
         stage_fragmented_sample(&writer, 1024 * 1024);
-        unsafe { std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", "65000") };
 
-        let round = first_transmission(&user_logic, &writer, &recorder);
-        restore_send_env_after_cache_test();
+        // Read live, this would allow one fragment per DATA_FRAG.
+        let one_fragment = WINDOW_TEST_FRAG_SIZE.to_string();
+        let round = with_raw_send_env(&[("INT2DDS_MAX_MESSAGE_SIZE", &one_fragment)], || {
+            first_transmission(&user_logic, &writer, &recorder)
+        });
 
         assert!(!round.is_empty(), "nothing was sent");
-        let per_msg = (13_440 / WINDOW_TEST_FRAG_SIZE) as u16;
-        for datagram in &round {
-            assert!(
-                datagram.fragment_count <= per_msg,
-                "a DATA_FRAG carried {} fragments; 13440 / {WINDOW_TEST_FRAG_SIZE} allows {per_msg}",
-                datagram.fragment_count
-            );
-        }
+        let widest = round.iter().map(|d| d.fragment_count).max().unwrap();
+        assert!(widest > 1, "packing followed the raw environment value, not the cache");
+        assert!(
+            widest <= per_msg,
+            "{widest} fragments in one DATA_FRAG; {cached} allows {per_msg}"
+        );
         assert_datagrams_tile(&round, "cached max message size");
     }
 
-    /// The window gate and backstop come from the values set through the `set_*` helpers.
+    /// The window gate and backstop come from the cached values, not from values written straight
+    /// into the process environment afterwards.
     #[test]
     fn send_windows_take_gate_and_backstop_from_cache() {
         let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // `windowed_writer` turns the window on through the setter.
         let (participant, user_logic, _recorder, writer, remote_prefix) =
             windowed_writer(1, 1, Some(300_000));
-        crate::common::env::set_send_credit_backstop_ms(750);
-        unsafe { std::env::set_var("INT2DDS_ENABLE_SEND_WINDOW", "false") };
+        let cached_backstop = send_credit_backstop();
 
-        let mut windows = SendWindows::new(&NullTransport, user_logic.shared_send_credit(&writer));
-        let plan = fragment_send_plan(&[(1, 300)], fpm(10));
-        let bounded = windows.bound_plan_to_window(
-            &participant,
-            remote_prefix,
-            true,
-            plan.clone(),
-            WINDOW_TEST_FRAG_SIZE,
-            1024 * 1024,
-            1,
-            true,
+        let (bounded, plan, backstop) = with_raw_send_env(
+            &[("INT2DDS_ENABLE_SEND_WINDOW", "false"), ("INT2DDS_SEND_CREDIT_BACKSTOP_MS", "9999")],
+            || {
+                let mut windows =
+                    SendWindows::new(&NullTransport, user_logic.shared_send_credit(&writer));
+                let plan = fragment_send_plan(&[(1, 300)], fpm(10));
+                let bounded = windows.bound_plan_to_window(
+                    &participant,
+                    remote_prefix,
+                    true,
+                    plan.clone(),
+                    WINDOW_TEST_FRAG_SIZE,
+                    1024 * 1024,
+                    1,
+                    true,
+                );
+                (bounded, plan, windows.backstop)
+            },
         );
-        let backstop = windows.backstop;
-        restore_send_env_after_cache_test();
 
-        assert_ne!(bounded, plan, "the window set on through the setter did not bound the plan");
-        assert_eq!(backstop, Duration::from_millis(750));
+        assert_ne!(bounded, plan, "the gate followed the raw environment value, not the cache");
+        assert_eq!(backstop, cached_backstop, "the backstop followed the raw environment value");
+        assert_ne!(backstop, Duration::from_millis(9999));
     }
 
     #[test]
