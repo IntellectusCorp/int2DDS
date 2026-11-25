@@ -296,6 +296,11 @@ impl CacheChange {
         self.data_payload.is_empty() && self.presentation_info.group_coherent_set.is_some()
     }
 
+    /// Stamps the sequence number on a change whose payload was filled first.
+    pub(crate) fn set_sequence_number(&mut self, sequence_number: SequenceNumber) {
+        self.sequence_number = sequence_number;
+    }
+
     pub(crate) fn sequence_number(&self) -> SequenceNumber {
         self.sequence_number
     }
