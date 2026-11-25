@@ -2658,33 +2658,6 @@ impl UserLogic {
 
 // Utilities
 impl UserLogic {
-    pub(crate) fn on_writer_cache_change_removal(
-        &self,
-        entity_id: EntityId,
-        sequence_number: SequenceNumber,
-    ) -> RtpsResult<()> {
-        let participant = self.get_upgraded_participant()?;
-
-        let writer = participant
-            .find_writer_from_entity_id(entity_id)
-            .ok_or_else(|| RtpsError::new(RtpsErrorCode::RtpsEntityNotFound, None))?;
-        let stateful_writer = match writer.as_any().downcast_ref::<StatefulWriter>() {
-            Some(writer) => writer,
-            None => return Ok(()),
-        };
-        let reader_proxies = stateful_writer.reader_proxies();
-        let mut reader_proxies_guard = reader_proxies.lock().map_err(|e| {
-            RtpsError::new(
-                RtpsErrorCode::LockError,
-                format!("Failed to acquire reader_proxies lock: {}", e),
-            )
-        })?;
-        for reader_proxy in reader_proxies_guard.iter_mut() {
-            reader_proxy.remove_cached_sn_on_cache_change_removal(sequence_number);
-        }
-        Ok(())
-    }
-
     /// Evict old reassembly buffers once over the count cap or byte budget, sparing this sample.
     /// Called only when a DATA_FRAG opens a new buffer: `len` read-locks every shard.
     fn evict_fragment_buffers_if_full(
@@ -4756,6 +4729,63 @@ mod tests {
             "the whole {total}-fragment sample went out in one go, so nothing bounded it"
         );
         assert_datagrams_tile(&round, "first transmission");
+    }
+
+    fn window_test_change(writer: &Arc<StatefulWriter>, sn: i64) -> Arc<CacheChange> {
+        Arc::new(CacheChange::new(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(sn),
+            vec![0xA5; 8],
+            None,
+        ))
+    }
+
+    /// Removing a change from a reliable user writer's cache drops it from every reader
+    /// proxy's pending repair requests right away, with no sending thread involved.
+    #[test]
+    fn evicting_a_change_clears_reader_proxy_requested_sn() {
+        let (_participant, _user_logic, _recorder, writer, _) = windowed_writer(1, 1, None);
+        let changes: Vec<_> = (1..=3).map(|sn| window_test_change(&writer, sn)).collect();
+        {
+            let cache = writer.writer_cache();
+            let mut cache = cache.lock().unwrap();
+            for c in &changes {
+                cache.add_change(c.clone(), writer.as_ref()).unwrap();
+            }
+        }
+        {
+            let proxies = writer.reader_proxies();
+            let mut proxies = proxies.lock().unwrap();
+            let proxy = &mut proxies[0];
+            proxy.requested_changes_set(vec![
+                SequenceNumber::from_i64(2),
+                SequenceNumber::from_i64(3),
+            ]);
+            proxy.requested_fragments_add(SequenceNumber::from_i64(2), 1, 4, vec![2]);
+        }
+
+        writer.writer_cache().lock().unwrap().remove_change(changes[1].clone()).unwrap();
+
+        let proxies = writer.reader_proxies();
+        let mut proxies = proxies.lock().unwrap();
+        assert_eq!(proxies[0].requested_changes(), &[SequenceNumber::from_i64(3)]);
+        assert!(
+            !proxies[0].take_requested_fragments().contains_key(&SequenceNumber::from_i64(2)),
+            "the evicted change still has fragments queued for repair"
+        );
+    }
+
+    #[test]
+    fn evicting_with_no_matched_readers_is_a_noop() {
+        let (_participant, _user_logic, _recorder, writer, _) = windowed_writer(0, 1, None);
+        let change = window_test_change(&writer, 1);
+        let cache = writer.writer_cache();
+        let mut cache = cache.lock().unwrap();
+        cache.add_change(change.clone(), writer.as_ref()).unwrap();
+        cache.remove_change(change).unwrap();
+        assert!(cache.get_change(SequenceNumber::from_i64(1)).is_none());
     }
 
     /// Leaves the send-path variables the way the window tests in this binary expect them:

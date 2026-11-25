@@ -46,8 +46,9 @@ use crate::{
             endpoint::Endpoint,
             entity::Entity,
             history::{
-                cache_change::CacheChange, history_cache::HistoryCache as _,
-                writer_history::WriterHistoryCache,
+                cache_change::CacheChange,
+                history_cache::HistoryCache as _,
+                writer_history::{RemovalHook, WriterHistoryCache},
             },
         },
         messages::submessages::{gap, heartbeat},
@@ -117,6 +118,14 @@ impl StatefulWriter {
             *publication_builtin_topic_data.writer_reliability_extension();
         let is_group_access_scope = publication_builtin_topic_data.presentation().access_scope
             == PresentationQosAccessScopeKind::Group;
+        let matched_readers = Arc::new(Mutex::new(Vec::new()));
+        // Only user writers track repair requests that a removed change must leave; built-in
+        // writers never had this cleanup and their removal paths were not reviewed for it.
+        let removal_hook = if endpoint_id.entity_kind().is_user_defined() {
+            RemovalHook::ReaderProxies(Arc::downgrade(&matched_readers))
+        } else {
+            RemovalHook::None
+        };
 
         Self {
             guid,
@@ -128,8 +137,12 @@ impl StatefulWriter {
             last_change_sequence_number: Arc::new(Mutex::new(SequenceNumber::new(0, 0))),
             periodic_heartbeat_timer_id: TimerId::PeriodicHeartbeat { entity_id: guid.entity_id() },
             data_max_size_serialized,
-            matched_readers: Arc::new(Mutex::new(Vec::new())),
-            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(participant, endpoint_id))),
+            matched_readers,
+            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
+                participant,
+                endpoint_id,
+                removal_hook,
+            ))),
             heartbeat_count: Arc::new(Mutex::new(1)),
             callback: Arc::new(Mutex::new(callback)),
             all_acked_callback: Arc::new(Mutex::new(None)),
