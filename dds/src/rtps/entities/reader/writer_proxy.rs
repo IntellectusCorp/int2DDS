@@ -232,8 +232,12 @@ impl WriterProxy {
             if change.sequence_number <= self.expected_sn {
                 let change = self.buffered_change.pop_first().unwrap();
                 self.buffered_bytes -= change.data_value().len();
+                // A heartbeat or GAP may already have moved the cursor past this change, so
+                // step to just after it rather than once per change: counting every popped
+                // change pushed the cursor past samples not yet received, which were then
+                // marked Received and never delivered.
+                self.expected_sn = max(self.expected_sn, change.sequence_number.next());
                 flushed_changes.push(change);
-                self.increment_expected_sn();
             } else {
                 break;
             }
@@ -1245,6 +1249,43 @@ mod tests {
             Arc::new(Mutex::new(Some(callback))),
         );
         (proxy, lost)
+    }
+
+    /// A heartbeat whose first_sn jumps over buffered samples moves the cursor there first. The
+    /// flush that follows must leave the cursor one past the last sample it released, not one
+    /// step further for every sample popped, or the samples after them are never delivered.
+    #[test]
+    fn a_first_sn_jump_does_not_push_the_cursor_past_buffered_samples() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(5));
+        for seq_num in 6..=20 {
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+        proxy.process_heartbeat(SequenceNumber::from_i64(10), SequenceNumber::from_i64(20));
+
+        let flushed: Vec<i64> =
+            proxy.flush_buffered_changes().iter().map(|c| c.sequence_number.to_i64()).collect();
+
+        assert_eq!(flushed, (6..=20).collect::<Vec<_>>());
+        assert_eq!(proxy.expected_sn(), SequenceNumber::from_i64(21));
+    }
+
+    /// A GAP sets the cursor past its range before flushing, so buffered samples below the new
+    /// cursor are released too; they must not push it further.
+    #[test]
+    fn a_gap_past_buffered_samples_leaves_the_cursor_after_the_last_released() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        for seq_num in 6..=9 {
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+        proxy.set_expected_sn(SequenceNumber::from_i64(8)); // GAP 3..=7
+
+        let flushed: Vec<i64> =
+            proxy.flush_buffered_changes().iter().map(|c| c.sequence_number.to_i64()).collect();
+
+        assert_eq!(flushed, vec![6, 7, 8, 9]);
+        assert_eq!(proxy.expected_sn(), SequenceNumber::from_i64(10));
     }
 
     /// A half-received sample sits in the ledger as `Received`, so giving it up reported

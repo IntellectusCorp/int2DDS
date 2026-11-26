@@ -7676,6 +7676,46 @@ mod tests {
         assert_eq!(guard.get_seq_num_max(), Some(SequenceNumber::from_i64(sn.to_i64() + 4)));
     }
 
+    /// The writer's KEEP_LAST history moved past a hole while later samples sat in the in-order
+    /// buffer. The sample that comes next must still reach the reader.
+    #[test]
+    fn a_sample_after_a_first_sn_jump_is_delivered() {
+        let (participant, mut user_logic, reader, writer_guid, sn, _, _) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let deliver = |user_logic: &UserLogic, n: i64| {
+            let seq_num = SequenceNumber::from_i64(n);
+            let change = CacheChange::new(
+                ChangeKind::Alive,
+                writer_guid,
+                InstanceHandle::NIL,
+                seq_num,
+                vec![n as u8; 8],
+                None,
+            );
+            user_logic
+                .deliver_change_to_reader(change, reader.as_ref(), seq_num, writer_guid, None)
+                .expect("delivery must not error");
+        };
+        // `sn` (1) never arrives; 2..=20 wait behind it.
+        assert_eq!(sn.to_i64(), 1);
+        for n in 2..=20 {
+            deliver(&user_logic, n);
+        }
+        // The writer evicted 1..=9.
+        heartbeat_for(&mut user_logic, writer_guid, reader.guid().entity_id(), 10, 20, 1);
+        deliver(&user_logic, 21);
+
+        let cache = reader.reader_cache();
+        let guard = cache.lock().expect("reader cache lock");
+        assert_eq!(
+            guard.get_seq_num_max(),
+            Some(SequenceNumber::from_i64(21)),
+            "the sample after the jump was silently dropped"
+        );
+        drop(guard);
+        terminate_timers(participant.guid().prefix());
+    }
+
     /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.
     fn nack_frag_sns(payloads: &Mutex<Vec<Vec<u8>>>, local_prefix: GuidPrefix) -> Vec<i64> {
         let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
