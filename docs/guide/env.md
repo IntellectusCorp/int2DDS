@@ -312,6 +312,21 @@ A configured size is always requested. Linux caps a requested size at `net.core.
 `net.core.wmem_max` and then doubles it, so the size it reports is twice the capped request.
 A socket left at the OS default reports the default as is.
 
+The OS caps the size silently. On Linux the default `net.core.rmem_max` / `net.core.wmem_max`
+is 212992 bytes (208 KiB), so a larger request has no effect until the limit is raised. A 1 MB
+sample is sent as about 17 datagrams of 64 KB; they overflow a 208 KiB receive buffer and are
+dropped, which shows up as `RcvbufErrors` in `nstat` or `netstat -su`. For large samples raise
+the limits, and persist them in `/etc/sysctl.d/`:
+
+```bash
+sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+```
+
+On macOS the limit is `kern.ipc.maxsockbuf`. When a size set through these variables is capped,
+int2DDS logs one error per direction (receive, send) for the process; logging must be enabled
+with `INT2DDS_LOG_TYPE` to see it. The default floor is not reported, since a stock kernel caps
+it on every socket.
+
 #### Configuration
 
 ```powershell
