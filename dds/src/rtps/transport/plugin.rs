@@ -86,6 +86,22 @@ pub(crate) trait TransportPlugin: Send + Sync {
     /// The implementation decides *how* (multicast, framed TCP, SHM write, etc.).
     fn send(&self, data: &[u8], target: &SendTarget) -> io::Result<()>;
 
+    /// Whether `send_vectored` sends `target` straight from the parts, without joining them first.
+    /// Callers that would otherwise build the datagram in one buffer check this to skip the copy.
+    fn accepts_vectored(&self, target: &SendTarget) -> bool {
+        false
+    }
+
+    /// Sends one message given as consecutive parts. The default joins them and calls `send`, so a
+    /// transport that cannot send from parts still puts the same bytes on the wire.
+    fn send_vectored(&self, parts: &[io::IoSlice<'_>], target: &SendTarget) -> io::Result<()> {
+        let mut joined = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            joined.extend_from_slice(part);
+        }
+        self.send(&joined, target)
+    }
+
     /// True iff this plugin can route to `locator`.
     ///
     /// `UserLogic` uses this when a peer advertises multiple locator kinds

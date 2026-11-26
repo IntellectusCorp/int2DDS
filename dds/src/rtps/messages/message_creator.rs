@@ -4,6 +4,7 @@
 //! including headers, submessage composition, and serialization for transmission
 //! over the network.
 
+use std::io::IoSlice;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -36,6 +37,23 @@ use crate::rtps::{
     },
 };
 use crate::serialize::pl_cdr::InlineQosParameters;
+
+/// The slices of a DATA_FRAG built by `create_data_frag_msg_parts`, in wire order. The tail is
+/// left out when empty (no padding and no HEARTBEAT).
+pub(crate) fn data_frag_io_slices<'a>(
+    buffer: &'a [u8],
+    payload_offset: usize,
+    payload: &'a [u8],
+) -> SmallVec<[IoSlice<'a>; 3]> {
+    let (head, tail) = buffer.split_at(payload_offset);
+    let mut slices = SmallVec::new();
+    slices.push(IoSlice::new(head));
+    slices.push(IoSlice::new(payload));
+    if !tail.is_empty() {
+        slices.push(IoSlice::new(tail));
+    }
+    slices
+}
 
 #[cfg(test)]
 mod tests {
@@ -122,6 +140,166 @@ mod tests {
             .count();
 
         assert_eq!(count, 1);
+    }
+
+    type HeartbeatInfo =
+        (u32, SequenceNumber, SequenceNumber, bool, bool, Option<heartbeat::GroupInfo>);
+
+    /// Builds one DATA_FRAG both ways and returns `(contiguous, parts concatenated, slice count)`.
+    #[allow(clippy::too_many_arguments)]
+    fn both_ways(
+        cache_change: &CacheChange,
+        fragment_starting_num: u32,
+        fragments_in_submessage: u16,
+        fragment_size: u16,
+        sample_size: u32,
+        fragment_data: &[u8],
+        heartbeat_info: Option<HeartbeatInfo>,
+    ) -> (Vec<u8>, Vec<u8>, usize) {
+        let timestamp = Utc::now();
+        let dst = Guid::new(DST_PREFIX, EntityId::PARTICIPANT);
+        let writer_id = cache_change.writer_guid().entity_id();
+        let mut contiguous = Vec::new();
+        MessageCreator::create_data_frag_msg(
+            cache_change,
+            dst,
+            EntityId::UNKNOWN,
+            writer_id,
+            fragment_starting_num,
+            fragments_in_submessage,
+            fragment_size,
+            sample_size,
+            fragment_data,
+            heartbeat_info,
+            timestamp,
+            &mut contiguous,
+        )
+        .expect("contiguous DATA_FRAG");
+        let mut buffer = Vec::new();
+        let payload_offset = MessageCreator::create_data_frag_msg_parts(
+            cache_change,
+            dst,
+            EntityId::UNKNOWN,
+            writer_id,
+            fragment_starting_num,
+            fragments_in_submessage,
+            fragment_size,
+            sample_size,
+            fragment_data,
+            heartbeat_info,
+            timestamp,
+            &mut buffer,
+        )
+        .expect("DATA_FRAG parts");
+        let slices = data_frag_io_slices(&buffer, payload_offset, fragment_data);
+        let joined: Vec<u8> = slices.iter().flat_map(|slice| slice.iter().copied()).collect();
+        (contiguous, joined, slices.len())
+    }
+
+    fn change_with_payload(len: usize, presentation: bool) -> CacheChange {
+        use crate::common::instance_handle::InstanceHandle;
+        use crate::rtps::entities::history::cache_change::PresentationInfo;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut change = CacheChange::new(
+            ChangeKind::Alive,
+            Guid::new(LOCAL_PREFIX, EntityId::PARTICIPANT),
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(7),
+            payload,
+            None,
+        );
+        if presentation {
+            change.set_presentation_info(PresentationInfo {
+                coherent_set: Some(SequenceNumber::from_i64(7)),
+                group_seq_num: Some(SequenceNumber::from_i64(11)),
+                group_coherent_set: Some(SequenceNumber::from_i64(9)),
+                writer_group_info: None,
+            });
+        }
+        change
+    }
+
+    fn heartbeat(group: bool) -> HeartbeatInfo {
+        let group_info = group.then(|| heartbeat::GroupInfo {
+            current_gsn: SequenceNumber::from_i64(5),
+            first_gsn: SequenceNumber::from_i64(1),
+            last_gsn: SequenceNumber::from_i64(4),
+            writer_set: crate::rtps::common::guid::GroupDigest::new([1, 2, 3, 4]),
+            secure_writer_set: crate::rtps::common::guid::GroupDigest::EMPTY,
+        });
+        (3, SequenceNumber::from_i64(1), SequenceNumber::from_i64(7), false, false, group_info)
+    }
+
+    fn assert_parses(bytes: &[u8], label: &str) {
+        let addr = "127.0.0.1:7400".parse().unwrap();
+        let mut receiver = MessageReceiver::new(DST_PREFIX, &addr);
+        receiver.init(&Bytes::copy_from_slice(bytes)).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(
+            receiver
+                .parse_submessages()
+                .into_iter()
+                .any(|submessage| matches!(submessage, TypedSubmessage::DataFrag(..))),
+            "{label}: no DATA_FRAG parsed"
+        );
+    }
+
+    /// The parts a sender passes to the socket must add up to the datagram the contiguous builder
+    /// writes, byte for byte, in every shape a DATA_FRAG takes.
+    #[test]
+    fn data_frag_parts_concatenate_to_the_contiguous_builder() {
+        // (label, sample len, presentation, fragment start, fragments in submessage, fragment
+        //  size, heartbeat)
+        let fragment = 8u16;
+        type Case = (&'static str, usize, bool, u32, u16, u16, Option<HeartbeatInfo>);
+        let cases: Vec<Case> = vec![
+            ("first, inline QoS", 32, true, 1, 1, fragment, None),
+            ("first, no inline QoS", 32, false, 1, 1, fragment, None),
+            ("middle", 32, false, 2, 1, fragment, None),
+            ("first, inline QoS, heartbeat", 32, true, 1, 1, fragment, Some(heartbeat(false))),
+            ("middle, heartbeat with group info", 32, false, 3, 1, fragment, Some(heartbeat(true))),
+            ("several fragments per submessage", 40, false, 2, 3, fragment, Some(heartbeat(false))),
+        ];
+        for (label, len, presentation, start, count, size, hb) in cases {
+            let change = change_with_payload(len, presentation);
+            let begin = (start as usize - 1) * size as usize;
+            let end = (begin + count as usize * size as usize).min(len);
+            let data = &change.data_value()[begin..end];
+            let (contiguous, joined, _) =
+                both_ways(&change, start, count, size, len as u32, data, hb);
+            assert_eq!(joined, contiguous, "{label}");
+            assert_parses(&joined, label);
+        }
+
+        // A short last fragment of every remainder mod 4, with and without a heartbeat behind it.
+        for rem in 0..4usize {
+            for hb in [None, Some(heartbeat(false))] {
+                let len = 3 * fragment as usize + 4 + rem;
+                let change = change_with_payload(len, false);
+                let data = &change.data_value()[3 * fragment as usize..];
+                let label = format!("last fragment, remainder {rem}, heartbeat {}", hb.is_some());
+                let (contiguous, joined, slices) =
+                    both_ways(&change, 4, 1, fragment, len as u32, data, hb);
+                assert_eq!(joined, contiguous, "{label}");
+                assert_parses(&joined, &label);
+                let tail_empty = hb.is_none() && (4 + rem) % 4 == 0;
+                assert_eq!(slices, if tail_empty { 2 } else { 3 }, "{label}: slice count");
+            }
+        }
+    }
+
+    /// The measured shape: 1 MiB sample, 65000-byte fragments, one per datagram.
+    #[test]
+    fn a_one_mebibyte_sample_in_65000_byte_fragments_splits_without_change() {
+        let len = 1 << 20;
+        let change = change_with_payload(len, false);
+        for (start, hb) in [(1u32, None), (8, None), (17, Some(heartbeat(false)))] {
+            let begin = (start as usize - 1) * 65_000;
+            let end = (begin + 65_000).min(len);
+            let data = &change.data_value()[begin..end];
+            let (contiguous, joined, _) =
+                both_ways(&change, start, 1, 65_000, len as u32, data, hb);
+            assert_eq!(joined, contiguous, "fragment {start}");
+        }
     }
 
     // The inline QoS of a fragmented sample belongs on its first DATA_FRAG submessage only.
@@ -663,8 +841,8 @@ impl MessageCreator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_data_frag_msg(
-        cache_change: &CacheChange,
+    fn data_frag_message<'a>(
+        cache_change: &'a CacheChange,
         remote_guid: Guid,
         reader_entity_id: EntityId,
         writer_entity_id: EntityId,
@@ -672,7 +850,7 @@ impl MessageCreator {
         fragments_in_submessage: u16,
         fragment_size: u16,
         sample_size: u32,
-        fragment_data: &[u8],
+        fragment_data: &'a [u8],
         heartbeat_info: Option<(
             u32,
             SequenceNumber,
@@ -682,8 +860,7 @@ impl MessageCreator {
             Option<heartbeat::GroupInfo>,
         )>,
         timestamp: DateTime<Utc>,
-        send_buffer: &mut Vec<u8>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<RtpsMessage<'a>, Box<dyn std::error::Error>> {
         let mut rtps_message = RtpsMessage::new(Header::new(cache_change.writer_guid().prefix()));
 
         rtps_message
@@ -746,10 +923,107 @@ impl MessageCreator {
             rtps_message.add_submessage(heartbeat_submessage);
         }
 
+        Ok(rtps_message)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_data_frag_msg(
+        cache_change: &CacheChange,
+        remote_guid: Guid,
+        reader_entity_id: EntityId,
+        writer_entity_id: EntityId,
+        fragment_starting_num: u32,
+        fragments_in_submessage: u16,
+        fragment_size: u16,
+        sample_size: u32,
+        fragment_data: &[u8],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        timestamp: DateTime<Utc>,
+        send_buffer: &mut Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rtps_message = Self::data_frag_message(
+            cache_change,
+            remote_guid,
+            reader_entity_id,
+            writer_entity_id,
+            fragment_starting_num,
+            fragments_in_submessage,
+            fragment_size,
+            sample_size,
+            fragment_data,
+            heartbeat_info,
+            timestamp,
+        )?;
+
         // Serialize directly into the reusable Vec via its `Write` impl.
         send_buffer.clear();
         rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;
         Ok(())
+    }
+
+    /// Writes the same datagram as `create_data_frag_msg` except the fragment payload, and
+    /// returns where the payload belongs: the datagram is `send_buffer[..offset]`, then
+    /// `fragment_data`, then `send_buffer[offset..]` (padding and any piggybacked HEARTBEAT).
+    /// The payload is never copied, so a sender can pass it by reference to the socket.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_data_frag_msg_parts(
+        cache_change: &CacheChange,
+        remote_guid: Guid,
+        reader_entity_id: EntityId,
+        writer_entity_id: EntityId,
+        fragment_starting_num: u32,
+        fragments_in_submessage: u16,
+        fragment_size: u16,
+        sample_size: u32,
+        fragment_data: &[u8],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        timestamp: DateTime<Utc>,
+        send_buffer: &mut Vec<u8>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let rtps_message = Self::data_frag_message(
+            cache_change,
+            remote_guid,
+            reader_entity_id,
+            writer_entity_id,
+            fragment_starting_num,
+            fragments_in_submessage,
+            fragment_size,
+            sample_size,
+            fragment_data,
+            heartbeat_info,
+            timestamp,
+        )?;
+
+        let ctx = Endianness::LittleEndian;
+        send_buffer.clear();
+        rtps_message.header.write_to_stream_with_ctx(ctx, &mut *send_buffer)?;
+        let mut payload_offset = None;
+        for submessage in &rtps_message.submessages {
+            match &submessage.body {
+                SubmessageBody::DataFrag(data_frag) => {
+                    submessage.header.write_to_stream_with_ctx(ctx, &mut *send_buffer)?;
+                    data_frag.head().write_to_stream_with_ctx(ctx, &mut *send_buffer)?;
+                    payload_offset = Some(send_buffer.len());
+                    send_buffer.resize(send_buffer.len() + data_frag.padding_len(), 0);
+                }
+                _ => submessage.write_to_stream_with_ctx(ctx, &mut *send_buffer)?,
+            }
+        }
+        payload_offset.ok_or_else(|| "DATA_FRAG message without a DATA_FRAG submessage".into())
     }
 
     pub(crate) fn create_gap_msg_consecutive(

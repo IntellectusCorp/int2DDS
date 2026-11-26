@@ -41,7 +41,7 @@ use crate::rtps::logic::common::{
 };
 use crate::rtps::logic::message_processor::unicast_message_processor::UnicastMessageProcessor;
 use crate::rtps::messages::header::Header;
-use crate::rtps::messages::message_creator::{AckNackRequest, MessageCreator};
+use crate::rtps::messages::message_creator::{data_frag_io_slices, AckNackRequest, MessageCreator};
 use crate::rtps::messages::submessage_header::SubmessageHeader;
 use crate::rtps::messages::submessages::ack_nack::AckNack;
 use crate::rtps::messages::submessages::data::Data;
@@ -955,27 +955,20 @@ impl UserLogic {
                         )
                     });
 
-                    if MessageCreator::create_data_frag_msg(
+                    if let Err(e) = self.send_data_frag_to_locators(
+                        locators.iter(),
                         &a_change,
                         remote_reader_guid,
                         group_id,
                         writer.endpoint_id(),
                         fragment_num,
                         count as u16,
-                        a_change.fragment_size() as u16,
-                        a_change.data_value().len() as u32,
                         fragment_data,
                         heartbeat_info,
                         timestamp,
                         &mut send_buffer,
-                    )
-                    .is_ok()
-                    {
-                        if let Err(e) =
-                            self.send_rtps_message_to_locators(locators.iter(), &send_buffer)
-                        {
-                            warn!("Failed to send DATA_FRAG for requested change: {:?}", e)
-                        }
+                    ) {
+                        warn!("Failed to send DATA_FRAG for requested change: {:?}", e)
                     }
                 }
             } else if MessageCreator::create_data_msg(
@@ -1429,22 +1422,21 @@ impl UserLogic {
                         )
                     });
 
-                    if MessageCreator::create_data_frag_msg(
-                        &a_change,
-                        Guid::new(dst_prefix, EntityId::UNKNOWN),
-                        EntityId::UNKNOWN,
-                        writer.endpoint_id(),
-                        fragment_num,
-                        count as u16,
-                        a_change.fragment_size() as u16,
-                        a_change.data_value().len() as u32,
-                        fragment_data,
-                        heartbeat_info,
-                        timestamp,
-                        &mut send_buffer,
-                    )
-                    .is_ok()
-                        && self.send_rtps_message_to_locators(locators.iter(), &send_buffer).is_ok()
+                    if self
+                        .send_data_frag_to_locators(
+                            locators.iter(),
+                            &a_change,
+                            Guid::new(dst_prefix, EntityId::UNKNOWN),
+                            EntityId::UNKNOWN,
+                            writer.endpoint_id(),
+                            fragment_num,
+                            count as u16,
+                            fragment_data,
+                            heartbeat_info,
+                            timestamp,
+                            &mut send_buffer,
+                        )
+                        .is_ok()
                     {
                         is_any_fragment_sent = true;
                     }
@@ -1608,31 +1600,23 @@ impl UserLogic {
                                     None
                                 };
 
-                                if MessageCreator::create_data_frag_msg(
-                                    &a_change,
-                                    reader_guid,
-                                    group_id,
-                                    writer.endpoint_id(),
-                                    fragment_num,
-                                    count as u16,
-                                    a_change.fragment_size() as u16,
-                                    a_change.data_value().len() as u32,
-                                    fragment_data,
-                                    heartbeat_info,
-                                    timestamp,
-                                    &mut send_buffer,
-                                )
-                                .is_ok()
+                                if self
+                                    .send_data_frag_to_locators(
+                                        locators.iter(),
+                                        &a_change,
+                                        reader_guid,
+                                        group_id,
+                                        writer.endpoint_id(),
+                                        fragment_num,
+                                        count as u16,
+                                        fragment_data,
+                                        heartbeat_info,
+                                        timestamp,
+                                        &mut send_buffer,
+                                    )
+                                    .is_ok()
                                 {
-                                    if self
-                                        .send_rtps_message_to_locators(
-                                            locators.iter(),
-                                            &send_buffer,
-                                        )
-                                        .is_ok()
-                                    {
-                                        data_sent = true;
-                                    }
+                                    data_sent = true;
                                 }
                             }
                         } else {
@@ -1832,26 +1816,20 @@ impl UserLogic {
                             continue;
                         };
 
-                        let result = MessageCreator::create_data_frag_msg(
+                        if let Err(e) = self.send_data_frag_to_locators(
+                            locator,
                             change,
                             destination,
                             target.remote_entity_id,
                             writer.endpoint_id(),
                             fragment_num,
                             count as u16,
-                            change.fragment_size() as u16,
-                            change.data_value().len() as u32,
                             fragment_data,
                             None,
                             timestamp,
                             send_buffer,
-                        );
-
-                        if result.is_ok() {
-                            if let Err(e) = self.send_rtps_message_to_locators(locator, send_buffer)
-                            {
-                                warn!("Failed to send DATA_FRAG message: {:?}", e);
-                            }
+                        ) {
+                            warn!("Failed to send DATA_FRAG message: {:?}", e);
                         }
                     }
                 } else {
@@ -1899,29 +1877,21 @@ impl UserLogic {
         if let Some(fragment_data) =
             change.get_fragment_range_data(fragment_num, fragments_in_submessage)
         {
-            let result = MessageCreator::create_data_frag_msg(
-                change,
-                reader_proxy.remote_reader_guid(),
-                reader_proxy.remote_group_entity_id(),
-                writer_id,
-                fragment_num,
-                fragments_in_submessage,
-                change.fragment_size() as u16,
-                change.data_value().len() as u32,
-                fragment_data,
-                heartbeat_info,
-                timestamp,
-                send_buffer,
-            );
-
-            if result.is_ok() {
-                return self
-                    .send_rtps_message_to_locators(
-                        reader_proxy.unicast_locator_list(),
-                        send_buffer.as_slice(),
-                    )
-                    .is_ok();
-            }
+            return self
+                .send_data_frag_to_locators(
+                    reader_proxy.unicast_locator_list(),
+                    change,
+                    reader_proxy.remote_reader_guid(),
+                    reader_proxy.remote_group_entity_id(),
+                    writer_id,
+                    fragment_num,
+                    fragments_in_submessage,
+                    fragment_data,
+                    heartbeat_info,
+                    timestamp,
+                    send_buffer,
+                )
+                .is_ok();
         }
         false
     }
@@ -2962,11 +2932,99 @@ impl UserLogic {
         T: IntoIterator<Item = &'a Locator>,
     {
         let locators = self.locators_to_send_to(locators);
+        self.send_to_selected_locators(&locators, |target| self.transport.send(buffer, target))
+    }
 
+    /// Builds one DATA_FRAG of `change` and sends it to `locators`. When every locator chosen
+    /// takes a message in parts, the fragment payload goes to the socket by reference instead of
+    /// being copied into `send_buffer` first; otherwise the datagram is built whole as before.
+    /// Either way the bytes on the wire are the same.
+    #[allow(clippy::too_many_arguments)]
+    fn send_data_frag_to_locators<'a, T>(
+        &self,
+        locators: T,
+        change: &CacheChange,
+        remote_guid: Guid,
+        reader_entity_id: EntityId,
+        writer_entity_id: EntityId,
+        fragment_num: u32,
+        fragments_in_submessage: u16,
+        fragment_data: &[u8],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        timestamp: DateTime<Utc>,
+        send_buffer: &mut Vec<u8>,
+    ) -> RtpsResult<()>
+    where
+        T: IntoIterator<Item = &'a Locator>,
+    {
+        let locators = self.locators_to_send_to(locators);
+        let fragment_size = change.fragment_size() as u16;
+        let sample_size = change.data_value().len() as u32;
+        let build_error = |e: Box<dyn std::error::Error>| {
+            RtpsError::new(RtpsErrorCode::Io, format!("Failed to build DATA_FRAG: {e}"))
+        };
+        let vectored = !locators.is_empty()
+            && locators.iter().all(|l| self.transport.accepts_vectored(&SendTarget::UserData(l)));
+        if vectored {
+            let payload_offset = MessageCreator::create_data_frag_msg_parts(
+                change,
+                remote_guid,
+                reader_entity_id,
+                writer_entity_id,
+                fragment_num,
+                fragments_in_submessage,
+                fragment_size,
+                sample_size,
+                fragment_data,
+                heartbeat_info,
+                timestamp,
+                send_buffer,
+            )
+            .map_err(build_error)?;
+            let parts = data_frag_io_slices(send_buffer, payload_offset, fragment_data);
+            self.send_to_selected_locators(&locators, |target| {
+                self.transport.send_vectored(&parts, target)
+            })
+        } else {
+            MessageCreator::create_data_frag_msg(
+                change,
+                remote_guid,
+                reader_entity_id,
+                writer_entity_id,
+                fragment_num,
+                fragments_in_submessage,
+                fragment_size,
+                sample_size,
+                fragment_data,
+                heartbeat_info,
+                timestamp,
+                send_buffer,
+            )
+            .map_err(build_error)?;
+            self.send_to_selected_locators(&locators, |target| {
+                self.transport.send(send_buffer, target)
+            })
+        }
+    }
+
+    /// Sends one message to each of `locators` (already chosen by `locators_to_send_to`) through
+    /// `send`. Succeeds when at least one locator took it.
+    fn send_to_selected_locators(
+        &self,
+        locators: &[&Locator],
+        send: impl Fn(&SendTarget) -> std::io::Result<()>,
+    ) -> RtpsResult<()> {
         let mut is_sent = false;
         let mut last_error = None;
-        for locator in locators {
-            match self.transport.send(buffer, &SendTarget::UserData(locator)) {
+        for &locator in locators {
+            match send(&SendTarget::UserData(locator)) {
                 Ok(_) => is_sent = true,
                 Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                     // `io::Error` is `Display`, so the macro formats it lazily; binding a
@@ -4567,11 +4625,31 @@ mod tests {
     struct DatagramRecorder {
         sent: Mutex<Vec<SentDatagram>>,
         heartbeat_gate: Mutex<Option<HeartbeatGate>>,
+        /// Off by default, so every existing test keeps the contiguous path.
+        vectored: std::sync::atomic::AtomicBool,
+        /// A locator `accepts_vectored` turns down even in vectored mode.
+        refuse_vectored: Mutex<Option<Locator>>,
+        /// Every datagram's bytes as sent, whichever path it took.
+        raw: Mutex<Vec<Vec<u8>>>,
+        /// How many parts each `send_vectored` call carried.
+        vectored_calls: Mutex<Vec<usize>>,
     }
 
     impl DatagramRecorder {
         fn take(&self) -> Vec<SentDatagram> {
             std::mem::take(&mut self.sent.lock().unwrap())
+        }
+
+        fn set_vectored(&self, on: bool) {
+            self.vectored.store(on, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn take_raw(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut self.raw.lock().unwrap())
+        }
+
+        fn take_vectored_calls(&self) -> Vec<usize> {
+            std::mem::take(&mut self.vectored_calls.lock().unwrap())
         }
 
         /// Walks the submessages of one datagram, reading the DATA_FRAG range out of the first
@@ -4645,8 +4723,29 @@ mod tests {
     }
 
     impl TransportPlugin for DatagramRecorder {
+        fn accepts_vectored(&self, target: &SendTarget) -> bool {
+            match target {
+                SendTarget::UserData(locator) => {
+                    self.vectored.load(std::sync::atomic::Ordering::Relaxed)
+                        && self.refuse_vectored.lock().unwrap().as_ref() != Some(*locator)
+                }
+                _ => false,
+            }
+        }
+
+        fn send_vectored(
+            &self,
+            parts: &[std::io::IoSlice<'_>],
+            target: &SendTarget,
+        ) -> std::io::Result<()> {
+            self.vectored_calls.lock().unwrap().push(parts.len());
+            let joined: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
+            self.send(&joined, target)
+        }
+
         fn send(&self, data: &[u8], target: &SendTarget) -> std::io::Result<()> {
             if let SendTarget::UserData(locator) = target {
+                self.raw.lock().unwrap().push(data.to_vec());
                 self.record(data, (*locator).clone());
                 let carries_heartbeat =
                     self.sent.lock().unwrap().last().is_some_and(|d| d.carries_heartbeat);
@@ -4923,6 +5022,24 @@ mod tests {
     }
 
     impl TransportPlugin for StatelessTestTransport {
+        fn accepts_vectored(&self, target: &SendTarget) -> bool {
+            self.recorder.accepts_vectored(target)
+        }
+
+        fn send_vectored(
+            &self,
+            parts: &[std::io::IoSlice<'_>],
+            target: &SendTarget,
+        ) -> std::io::Result<()> {
+            if let Some(hook) = self.on_send.lock().unwrap().take() {
+                hook();
+            }
+            if self.fail {
+                return Err(std::io::Error::other("injected send failure"));
+            }
+            self.recorder.send_vectored(parts, target)
+        }
+
         fn send(&self, data: &[u8], target: &SendTarget) -> std::io::Result<()> {
             if let Some(hook) = self.on_send.lock().unwrap().take() {
                 hook();
@@ -5142,6 +5259,138 @@ mod tests {
         for (locator, sn) in highest_sent_by_locator(&writer) {
             assert_eq!(sn, 1, "{locator} was not advanced");
         }
+    }
+
+    /// What one scenario put on the wire: every datagram's bytes, the DATA_FRAG datagrams among
+    /// them, and the part counts of the `send_vectored` calls.
+    struct WireRun {
+        raw: Vec<Vec<u8>>,
+        data_frags: usize,
+        vectored_calls: Vec<usize>,
+    }
+
+    /// `sent` is what the recorder recorded, when a helper such as `first_transmission` already
+    /// took it.
+    fn wire_run(recorder: &DatagramRecorder, sent: Option<Vec<SentDatagram>>) -> WireRun {
+        let sent = sent.unwrap_or_else(|| recorder.take());
+        WireRun {
+            raw: recorder.take_raw().iter().map(|d| comparable(d)).collect(),
+            data_frags: sent.iter().filter(|d| d.fragment_count > 0).count(),
+            vectored_calls: recorder.take_vectored_calls(),
+        }
+    }
+
+    /// `datagram` with the two fields that differ between otherwise identical runs zeroed: the
+    /// sender's random GUID prefix in the RTPS header and every INFO_TS timestamp.
+    fn comparable(datagram: &[u8]) -> Vec<u8> {
+        let mut bytes = datagram.to_vec();
+        bytes[8..20].fill(0);
+        let mut offset = 20;
+        while offset + 4 <= bytes.len() {
+            let id = bytes[offset];
+            let body_len = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+            let body = offset + 4;
+            if id == SubmessageId::INFO_TS.as_u8() && body + body_len <= bytes.len() {
+                bytes[body..body + body_len].fill(0);
+            }
+            offset = body + body_len;
+        }
+        bytes
+    }
+
+    /// Runs `scenario` on the contiguous path and on the vectored path and checks the wire bytes
+    /// match and every DATA_FRAG went out in parts.
+    fn assert_vectored_matches_contiguous(label: &str, scenario: impl Fn(bool) -> WireRun) {
+        let contiguous = scenario(false);
+        let vectored = scenario(true);
+        assert!(contiguous.data_frags > 0, "{label}: the scenario sent no DATA_FRAG");
+        assert!(contiguous.vectored_calls.is_empty(), "{label}: vectored while switched off");
+        assert_eq!(vectored.raw, contiguous.raw, "{label}: the wire bytes differ");
+        assert_eq!(
+            vectored.vectored_calls.len(),
+            contiguous.data_frags,
+            "{label}: not every DATA_FRAG went out in parts"
+        );
+        assert!(
+            vectored.vectored_calls.iter().all(|parts| (2..=3).contains(parts)),
+            "{label}: part counts {:?}",
+            vectored.vectored_calls
+        );
+    }
+
+    fn windowed_first_send(readers: usize, vectored: bool) -> WireRun {
+        let (_p, user_logic, recorder, writer, _) = windowed_writer(readers, 1, None);
+        recorder.set_vectored(vectored);
+        stage_fragmented_sample(&writer, 256 * 1024);
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+        wire_run(&recorder, Some(sent))
+    }
+
+    #[test]
+    fn first_send_of_a_fragmented_sample_goes_out_in_parts() {
+        let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        assert_vectored_matches_contiguous("per-reader", |v| windowed_first_send(1, v));
+        assert_vectored_matches_contiguous("batched", |v| windowed_first_send(2, v));
+    }
+
+    #[test]
+    fn requested_change_and_fragment_resends_go_out_in_parts() {
+        let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let resend = |fragments: bool, vectored: bool| {
+            let (_p, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
+            let (sn, total) = stage_fragmented_sample(&writer, 256 * 1024);
+            first_transmission(&user_logic, &writer, &recorder);
+            recorder.take_raw();
+            recorder.take_vectored_calls();
+            recorder.set_vectored(vectored);
+            let reader_guid = {
+                let proxies = writer.reader_proxies();
+                let mut guard = proxies.lock().unwrap();
+                if fragments {
+                    guard[0].requested_fragments_add(sn, 1, total, vec![2, 3, total]);
+                } else {
+                    guard[0].requested_changes_set(vec![sn]);
+                }
+                guard[0].remote_reader_guid()
+            };
+            let id = writer.guid().entity_id();
+            if fragments {
+                user_logic.send_requested_fragments(id, reader_guid).unwrap();
+            } else {
+                user_logic.send_requested_changes(id, reader_guid).unwrap();
+            }
+            wire_run(&recorder, None)
+        };
+        assert_vectored_matches_contiguous("requested change", |v| resend(false, v));
+        assert_vectored_matches_contiguous("NACK_FRAG", |v| resend(true, v));
+    }
+
+    #[test]
+    fn stateless_fragmented_send_goes_out_in_parts() {
+        assert_vectored_matches_contiguous("stateless", |vectored| {
+            let transport = Arc::new(StatelessTestTransport::default());
+            transport.recorder.set_vectored(vectored);
+            let (_p, user_logic, writer) = stateless_writer(1, 2, transport.clone());
+            stage_stateless_change(&writer, 1, 256 * 1024, true);
+            stateless_send(&user_logic, &writer);
+            wire_run(&transport.recorder, None)
+        });
+    }
+
+    /// One send reaches several locators. If any of them cannot take parts, the datagram is built
+    /// in one buffer as before, for all of them.
+    #[test]
+    fn a_mix_of_vectored_and_plain_locators_uses_the_contiguous_path() {
+        let _env = crate::common::env::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_p, user_logic, recorder, writer, _) = windowed_writer(1, 2, None);
+        recorder.set_vectored(true);
+        *recorder.refuse_vectored.lock().unwrap() =
+            Some(Locator::from_ip(Ipv4Addr::new(127, 0, 0, 2), 7411));
+        stage_fragmented_sample(&writer, 256 * 1024);
+        first_transmission(&user_logic, &writer, &recorder);
+
+        assert!(recorder.take_vectored_calls().is_empty(), "a refusing locator was sent parts");
+        assert!(!recorder.take_raw().is_empty(), "nothing was sent");
     }
 
     #[test]
@@ -7080,6 +7329,27 @@ mod tests {
         let (participant, user_logic, reader, writer_guid, sn, sends, _) =
             reader_recording_nack_frags(qos);
         (participant, user_logic, reader, writer_guid, sn, sends)
+    }
+
+    /// A transport without a vectored path gets the parts joined into one `send`, so recorders
+    /// and the TCP/SHM plugins see exactly the datagram they always did.
+    #[test]
+    fn the_default_send_vectored_sends_the_concatenation() {
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let transport = RecordingTransport { sends, payloads: payloads.clone() };
+        let locator = Locator::from_ip_v4_addr_and_port(&Ipv4Addr::LOCALHOST, 17000);
+        let target = SendTarget::UserData(&locator);
+        assert!(!transport.accepts_vectored(&target), "vectored is opt-in");
+
+        let parts = [
+            std::io::IoSlice::new(b"head-"),
+            std::io::IoSlice::new(b"payload"),
+            std::io::IoSlice::new(b"-tail"),
+        ];
+        transport.send_vectored(&parts, &target).expect("default send_vectored");
+
+        assert_eq!(payloads.lock().unwrap().as_slice(), &[b"head-payload-tail".to_vec()]);
     }
 
     /// `reader_with_nack_frag_qos`, also keeping every sent datagram's bytes.
