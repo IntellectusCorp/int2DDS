@@ -45,6 +45,9 @@ pub(crate) struct TimerHandler {
     timer_thread_join_handle: Option<thread::JoinHandle<()>>,
     message_queue: Arc<Mutex<Vec<TimerMessage>>>,
     waker: Option<Arc<Waker>>,
+    /// How many times each id was asked for, so tests can see redundant arming.
+    #[cfg(test)]
+    add_requests: Mutex<HashMap<TimerId, usize>>,
 }
 
 impl TimerHandler {
@@ -55,7 +58,15 @@ impl TimerHandler {
             timer_thread_join_handle: None,
             message_queue: Arc::new(Mutex::new(Vec::new())),
             waker: None,
+            #[cfg(test)]
+            add_requests: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How many `add_timer` calls named `timer_id` so far.
+    #[cfg(test)]
+    pub(crate) fn add_requests(&self, timer_id: TimerId) -> usize {
+        self.add_requests.lock().unwrap().get(&timer_id).copied().unwrap_or(0)
     }
 
     pub(crate) fn get_instance(guid_prefix: GuidPrefix) -> Arc<Mutex<TimerHandler>> {
@@ -154,6 +165,10 @@ impl TimerHandler {
     ) where
         F: Fn() + Send + Sync + 'static,
     {
+        #[cfg(test)]
+        {
+            *self.add_requests.lock().unwrap().entry(timer_id).or_insert(0) += 1;
+        }
         let callback_arc = Arc::new(callback);
         self.push_message_and_wake(TimerMessage::AddTimer(
             timer_id,

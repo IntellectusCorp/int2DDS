@@ -48,6 +48,9 @@ pub(crate) struct WriterProxy {
     nackfrag_due_at: Option<Instant>,
     // Highest heartbeat `last_sn` seen while a NACK_FRAG request was pending; widens what it asks.
     nackfrag_last_sn: SequenceNumber,
+    // When the armed delayed ACKNACK is due; cleared when it is prepared. Only touched under the
+    // `writer_proxies` lock.
+    acknack_due_at: Option<Instant>,
     publication_builtin_topic_data: PublicationBuiltinTopicData,
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -90,6 +93,7 @@ impl WriterProxy {
             buffered_bytes: 0,
             nackfrag_due_at: None,
             nackfrag_last_sn: SequenceNumber::ZERO,
+            acknack_due_at: None,
             publication_builtin_topic_data,
             status_callback,
         }
@@ -109,6 +113,14 @@ impl WriterProxy {
 
     pub(crate) fn set_nackfrag_due_at(&mut self, due_at: Option<Instant>) {
         self.nackfrag_due_at = due_at;
+    }
+
+    pub(crate) fn acknack_due_at(&self) -> Option<Instant> {
+        self.acknack_due_at
+    }
+
+    pub(crate) fn set_acknack_due_at(&mut self, due_at: Option<Instant>) {
+        self.acknack_due_at = due_at;
     }
 
     pub(crate) fn nackfrag_last_sn(&self) -> SequenceNumber {

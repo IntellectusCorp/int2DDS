@@ -262,6 +262,21 @@ fn nackfrag_needs_arming(
     now >= due_at + response_delay.max(NACKFRAG_LATE_GRACE)
 }
 
+/// Whether a HEARTBEAT on the delayed ACKNACK path must arm the ACKNACK timer. A HEARTBEAT rides
+/// every reliable DATA, and arming an already armed timer costs a callback allocation and a
+/// timer-thread wakeup only for the timer task to discard it. Armed means `due_at` is set and
+/// not long past: the timer fires after `due_at`, and preparing the ACKNACK clears it. A deadline
+/// long past means the timer went away without firing, so it is armed again.
+fn acknack_needs_arming(due_at: Option<Instant>, now: Instant, delay: Duration) -> bool {
+    match due_at {
+        None => true,
+        Some(due_at) => now >= due_at + delay.max(ACKNACK_LATE_GRACE),
+    }
+}
+
+/// How long past its deadline an armed ACKNACK timer is still taken to be coming.
+const ACKNACK_LATE_GRACE: Duration = Duration::from_millis(10);
+
 /// How long past its deadline an armed NACK_FRAG timer is still taken to be coming.
 const NACKFRAG_LATE_GRACE: Duration = Duration::from_millis(5);
 
@@ -2251,6 +2266,12 @@ impl UserLogic {
                 RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, "WriterProxy not found")
             })?;
 
+        // The armed ACKNACK is being prepared, so the next heartbeat arms the next one. Cleared
+        // before either early return below. A preemptive reply is a separate timer.
+        if !reply.is_preemptive {
+            writer_proxy.set_acknack_due_at(None);
+        }
+
         let (missing_changes, bitmap_base) = if reply.is_preemptive {
             // A preemptive ACKNACK only asks a writer that has told this reader nothing
             // yet to start talking; once it has, there is nothing to send.
@@ -3441,8 +3462,9 @@ impl UnicastMessageProcessor for UserLogic {
                         final_flag,
                         false,
                     );
-                } else {
-                    // Schedule delayed ACKNACK via SendingHandler
+                } else if acknack_needs_arming(writer_proxy.acknack_due_at(), now, delay_duration) {
+                    // Schedule delayed ACKNACK via SendingHandler. Skipped while one is armed: it
+                    // reads the ledger when prepared, so this heartbeat's state still reaches it.
                     let remote_writer_guid = writer_proxy.remote_writer_guid();
                     let reader_entity_id = stateful_reader.guid().entity_id();
                     let participant_guid = participant.guid();
@@ -3452,6 +3474,7 @@ impl UnicastMessageProcessor for UserLogic {
                     if let Ok(locked_timer_handler) =
                         TimerHandler::get_instance(participant.guid().prefix()).lock()
                     {
+                        writer_proxy.set_acknack_due_at(Some(now + delay_duration));
                         locked_timer_handler.add_timer(
                             timer_id,
                             delay_duration,
@@ -7714,6 +7737,121 @@ mod tests {
         );
         drop(guard);
         terminate_timers(participant.guid().prefix());
+    }
+
+    #[test]
+    fn acknack_arming_follows_the_pending_deadline() {
+        let now = Instant::now();
+        let delay = Duration::from_millis(80);
+        assert!(acknack_needs_arming(None, now, delay), "nothing armed");
+        assert!(!acknack_needs_arming(Some(now + 40 * MS), now, delay), "pending");
+        assert!(!acknack_needs_arming(Some(now - 5 * MS), now, delay), "late but still coming");
+        assert!(acknack_needs_arming(Some(now - 81 * MS), now, delay), "long gone");
+        // The grace is at least ACKNACK_LATE_GRACE even for a short delay.
+        assert!(!acknack_needs_arming(Some(now - 5 * MS), now, MS), "short delay, within grace");
+        assert!(acknack_needs_arming(Some(now - 11 * MS), now, MS), "short delay, past grace");
+    }
+
+    fn acknack_timer_adds(prefix: GuidPrefix, reader_id: EntityId, writer_guid: Guid) -> usize {
+        TimerHandler::get_instance(prefix).lock().unwrap().add_requests(TimerId::Acknack {
+            reader_entity_id: reader_id,
+            remote_writer_guid: writer_guid,
+        })
+    }
+
+    fn fire_acknack(
+        user_logic: &UserLogic,
+        reader_id: EntityId,
+        writer_guid: Guid,
+        preemptive: bool,
+    ) {
+        user_logic
+            .send_acknacks(&[PendingAckNack {
+                reader_id,
+                remote_writer_guid: writer_guid,
+                final_flag: false,
+                is_preemptive: preemptive,
+            }])
+            .expect("send_acknacks");
+    }
+
+    /// A HEARTBEAT rides every reliable DATA. With the ACKNACK already armed, each one used to
+    /// allocate a callback and wake the timer thread only for the timer to discard it.
+    #[test]
+    fn heartbeats_inside_the_response_delay_arm_one_acknack_timer() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, _) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        for count in 1..=50u32 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, count as i64, count);
+        }
+        assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 1);
+        terminate_timers(prefix);
+    }
+
+    /// Once the armed ACKNACK has been prepared, the next HEARTBEAT arms the next one.
+    #[test]
+    fn a_fired_acknack_lets_the_next_heartbeat_re_arm() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        fire_acknack(&user_logic, reader_id, writer_guid, false);
+        assert_eq!(acknacks(&payloads, prefix).len(), 1);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+        assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 2);
+        terminate_timers(prefix);
+    }
+
+    /// The ACKNACK reads the ledger when it is prepared, so heartbeats that did not re-arm still
+    /// shape what it asks for.
+    #[test]
+    fn the_acknack_reflects_heartbeats_skipped_while_pending() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 3, 2);
+        assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 1);
+        fire_acknack(&user_logic, reader_id, writer_guid, false);
+        assert_eq!(acknacks(&payloads, prefix), vec![(1, vec![1, 2, 3])]);
+        terminate_timers(prefix);
+    }
+
+    /// A preemptive ACKNACK is a different timer; preparing one must not clear the pending one.
+    #[test]
+    fn a_preemptive_reply_leaves_the_pending_acknack_armed() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, _) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        fire_acknack(&user_logic, reader_id, writer_guid, true);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+        assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 1, "re-armed");
+        terminate_timers(prefix);
+    }
+
+    /// With no response delay every HEARTBEAT is answered inline and no timer is involved.
+    #[test]
+    fn zero_delay_acknacks_inline_per_heartbeat_without_a_timer() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            heartbeat_response_delay: DcpsDuration::from_millis(0),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        for count in 1..=5u32 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, count as i64, count);
+        }
+        assert_eq!(acknacks(&payloads, prefix).len(), 5);
+        assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 0);
+        terminate_timers(prefix);
     }
 
     /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.
