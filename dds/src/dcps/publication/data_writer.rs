@@ -1496,11 +1496,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             // Other writers of a GROUP publisher must not wait while this one waits on its cache.
             drop(allocation);
 
-            let mut cache = crate::common::lock_stats::lock_write_path(
-                &self.datawriter_cache,
-                crate::common::lock_stats::WriteLock::DataWriterCache,
-            )
-            .map_err(|e| DdsError::Error(e.to_string()))?;
+            let mut cache =
+                self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
             drop(coherent_start);
             cache.add_change_with_cleanup(Arc::new(change), false)?;
             seq_num

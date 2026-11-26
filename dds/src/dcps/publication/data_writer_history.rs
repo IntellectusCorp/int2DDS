@@ -769,10 +769,7 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
             .upgrade()
         {
             let rtps_writer_cache = rtps_writer.writer_cache();
-            let cache_binding = crate::common::lock_stats::lock_write_path(
-                &rtps_writer_cache,
-                crate::common::lock_stats::WriteLock::WriterCache,
-            );
+            let cache_binding = rtps_writer_cache.lock();
             if let Ok(mut cache_guard) = cache_binding {
                 let res = cache_guard.add_change(a_change, &*rtps_writer);
                 if res.is_ok() {
@@ -1038,34 +1035,6 @@ mod tests {
             .unwrap();
 
         (domain_participant, writer)
-    }
-
-    #[cfg(feature = "lock-stats")]
-    #[test]
-    fn write_path_counts_wait_when_writer_cache_is_held() {
-        use crate::common::lock_stats;
-
-        let (participant, writer) = create_datawriter(DataWriterQos::default());
-        let cache = writer.get_rtps_writer().unwrap().writer_cache();
-        let before = lock_stats::snapshot();
-
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let holder = thread::spawn(move || {
-            let _guard = cache.lock().unwrap();
-            held_tx.send(()).unwrap();
-            thread::sleep(std::time::Duration::from_millis(20));
-        });
-        held_rx.recv().unwrap();
-        writer.write_serialized(&[0, 1, 0, 0, 7, 0, 0, 0], None).unwrap();
-        holder.join().unwrap();
-
-        let after = lock_stats::snapshot();
-        assert!(after.writer_cache_waits > before.writer_cache_waits, "the wait was not counted");
-        let waited = after.writer_cache_wait_ns - before.writer_cache_wait_ns;
-        assert!(waited >= 15_000_000, "the wait time was not counted: {waited} ns");
-
-        participant.delete_contained_entities().unwrap();
-        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
     }
 
     #[test]
