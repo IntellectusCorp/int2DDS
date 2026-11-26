@@ -290,6 +290,47 @@ impl WriterProxy {
         due
     }
 
+    /// Samples up to `last_sn` the writer must resend whole: still `Missing` with no fragment
+    /// ever received, so NACK_FRAG cannot name them. A sample holding any fragment is left to
+    /// NACK_FRAG -- an ACKNACK naming it makes the writer resend it from fragment 1. Each one
+    /// returned is marked asked at `now` and skipped again until `interval` has passed.
+    pub(crate) fn take_whole_missing_due(
+        &mut self,
+        last_sn: SequenceNumber,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> Vec<SequenceNumber> {
+        let mut due = Vec::new();
+        // Nothing below `expected_sn` can still be delivered, so asking for it buys nothing.
+        // With everything up to `last_sn` delivered the range would run backwards and panic.
+        if last_sn < self.expected_sn {
+            return due;
+        }
+        for (seq_num, change) in self.changes_from_writer.range_mut(self.expected_sn..=last_sn) {
+            if change.status != ChangeFromWriterStatusKind::Missing
+                || change.fragment_info.is_some()
+            {
+                continue;
+            }
+            if change.last_acknack.is_some_and(|at| now.duration_since(at) < interval) {
+                continue;
+            }
+            change.last_acknack = Some(now);
+            due.push(*seq_num);
+        }
+        due
+    }
+
+    /// Whether any sample up to `last_sn` is still wholly lost, asked for or not.
+    pub(crate) fn has_whole_missing(&self, last_sn: SequenceNumber) -> bool {
+        if last_sn < self.expected_sn {
+            return false;
+        }
+        self.changes_from_writer.range(self.expected_sn..=last_sn).any(|(_, change)| {
+            change.status == ChangeFromWriterStatusKind::Missing && change.fragment_info.is_none()
+        })
+    }
+
     /// Records how far the writer says it has fragmented `seq_num`, which is all the reader has
     /// when every DATA_FRAG of the sample was lost. A total the DATA_FRAGs settled wins.
     pub(crate) fn seed_fragment_total(&mut self, seq_num: SequenceNumber, last_fragment_num: u32) {
@@ -298,6 +339,7 @@ impl WriterProxy {
             status: ChangeFromWriterStatusKind::Received,
             is_relevant: true,
             fragment_info: None,
+            last_acknack: None,
         });
         if change.fragment_info.is_none() {
             change.fragment_info = Some(FragmentInfo {
@@ -409,6 +451,7 @@ impl WriterProxy {
             status: ChangeFromWriterStatusKind::Received,
             is_relevant: false,
             fragment_info: None,
+            last_acknack: None,
         });
 
         change.status = ChangeFromWriterStatusKind::Received;
@@ -477,6 +520,7 @@ impl WriterProxy {
                 status: ChangeFromWriterStatusKind::Missing,
                 is_relevant: true,
                 fragment_info: None,
+                last_acknack: None,
             });
             if change.status == ChangeFromWriterStatusKind::Unknown {
                 change.status = ChangeFromWriterStatusKind::Missing;
@@ -524,6 +568,7 @@ impl WriterProxy {
                 status: ChangeFromWriterStatusKind::Received,
                 is_relevant: true,
                 fragment_info,
+                last_acknack: None,
             })
             .status = ChangeFromWriterStatusKind::Received;
     }
@@ -606,6 +651,7 @@ impl WriterProxy {
                 is_complete: false,
                 last_nack: None,
             }),
+            last_acknack: None,
         });
 
         // A HEARTBEAT or HEARTBEAT_FRAG may have created this change with no
@@ -677,6 +723,9 @@ pub(crate) struct ChangeFromWriter {
     pub(crate) status: ChangeFromWriterStatusKind,
     pub(crate) is_relevant: bool,
     pub(crate) fragment_info: Option<FragmentInfo>,
+    /// When an ACKNACK last asked for this sample as wholly lost, so one riding every NACK_FRAG
+    /// round does not ask the writer for a whole resend that is already on the wire.
+    pub(crate) last_acknack: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -751,6 +800,7 @@ mod tests {
     };
     use bytes::Bytes;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
 
     fn empty_writer_proxy() -> WriterProxy {
         let pub_data = PublicationBuiltinTopicData::default();
@@ -960,6 +1010,81 @@ mod tests {
         assert!(proxy.still_missing_fragments(sn));
         assert_eq!(proxy.first_incomplete_fragmented_sn(sn, sn), Some(sn));
         assert_eq!(proxy.get_ascending_missing_fn_list(sn), vec![2, 3, 4]);
+        // Still `Missing` by status, so the plain ACKNACK list names it and the writer would
+        // resend it whole. This is why a wholly-lost request filters on `fragment_info` too.
+        assert_eq!(proxy.missing_changes_for_heartbeat(sn, sn), vec![sn]);
+    }
+
+    fn whole_missing(proxy: &mut WriterProxy, last: i64, now: Instant) -> Vec<i64> {
+        proxy
+            .take_whole_missing_due(SequenceNumber::from_i64(last), now, Duration::from_millis(100))
+            .into_iter()
+            .map(|sn| sn.to_i64())
+            .collect()
+    }
+
+    #[test]
+    fn take_whole_missing_due_names_a_heartbeat_seeded_sample_with_no_fragments() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), vec![1, 2]);
+    }
+
+    #[test]
+    fn take_whole_missing_due_skips_a_sample_with_any_fragment() {
+        let mut proxy = empty_writer_proxy();
+        let (sn1, sn2, sn3) =
+            (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2), SequenceNumber::from_i64(3));
+        // sn 1: heartbeat first, then one fragment. sn 2: one fragment and no heartbeat entry.
+        proxy.process_heartbeat(sn1, sn1);
+        proxy.mark_frag_received(sn1, 4, 1..2);
+        proxy.mark_frag_received(sn2, 4, 1..2);
+        // sn 3: heartbeat-seeded, a fragment came, then the buffer was forgotten.
+        proxy.process_heartbeat(sn1, sn3);
+        proxy.mark_frag_received(sn3, 4, 1..2);
+        proxy.forget_fragments(sn3);
+        assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn take_whole_missing_due_skips_received_and_irrelevant_samples() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        proxy.mark_change_received(SequenceNumber::from_i64(1), None);
+        proxy.irrelevant_change_set(SequenceNumber::from_i64(2));
+        assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), vec![3]);
+    }
+
+    /// Once everything up to `last_sn` is delivered the cursor sits past it. A range from the
+    /// cursor to `last_sn` is then backwards, which panics in `BTreeMap::range`.
+    #[test]
+    fn whole_missing_queries_with_the_cursor_past_last_sn_find_nothing() {
+        let mut proxy = empty_writer_proxy();
+        // An empty ledger hides the panic: `range` on an empty map returns before checking.
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), Vec::<i64>::new());
+        assert!(!proxy.has_whole_missing(SequenceNumber::from_i64(2)));
+    }
+
+    #[test]
+    fn take_whole_missing_due_stops_at_last_sn() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), vec![1, 2]);
+    }
+
+    #[test]
+    fn take_whole_missing_due_asks_once_per_interval() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1));
+        let now = Instant::now();
+        assert_eq!(whole_missing(&mut proxy, 1, now), vec![1]);
+        assert_eq!(
+            whole_missing(&mut proxy, 1, now + Duration::from_millis(50)),
+            Vec::<i64>::new()
+        );
+        assert_eq!(whole_missing(&mut proxy, 1, now + Duration::from_millis(100)), vec![1]);
     }
 
     #[test]

@@ -131,8 +131,8 @@ impl NackFragRequest {
                 // Recomputed rather than carried: fragments may have arrived since this was
                 // scheduled, and re-requesting them would pull the whole sample down again.
                 let mut missing_fragments = proxy.get_ascending_missing_fn_list(sn);
-                // The incomplete fragmented sample is recovered by NACK_FRAG alone: an ACKNACK
-                // that also nacks it would make the writer resend it whole from fragment 1.
+                // The incomplete fragmented sample is recovered by NACK_FRAG alone; the ACKNACK
+                // below leaves it out, or the writer would resend it whole from fragment 1.
                 let first_nackfrag_count = proxy.nackfrag_count().wrapping_add(1);
                 match MessageCreator::create_multiple_nackfrag_msgs(
                     self.participant.guid(),
@@ -152,8 +152,30 @@ impl NackFragRequest {
                     Err(e) => warn!("[UserLogic] Failed to create NACK_FRAG: {:?}", e),
                 }
             }
+            // NACK_FRAG names only samples holding a fragment. One whose every DATA_FRAG was
+            // lost is asked for here instead, by an ACKNACK naming nothing else: the partial
+            // samples stay out of it, or the writer would resend them from fragment 1. The base
+            // comes from the ledger, which never passes a partial sample, so none is acknowledged.
+            let whole_missing = proxy.take_whole_missing_due(last_sn, now, self.retry_delay);
+            if !whole_missing.is_empty() {
+                proxy.increase_acknack_count();
+                match MessageCreator::create_acknack_message(
+                    self.participant.guid(),
+                    proxy.remote_writer_guid(),
+                    self.reader_guid.entity_id(),
+                    proxy.remote_writer_guid().entity_id(),
+                    whole_missing,
+                    proxy.acknack_count(),
+                    proxy.calculate_bitmap_base(),
+                    false,
+                ) {
+                    Ok(message) => messages.push(message),
+                    Err(e) => warn!("[UserLogic] Failed to create ACKNACK: {:?}", e),
+                }
+            }
             let outstanding =
-                proxy.first_incomplete_fragmented_sn(SequenceNumber::ZERO, last_sn).is_some();
+                proxy.first_incomplete_fragmented_sn(SequenceNumber::ZERO, last_sn).is_some()
+                    || proxy.has_whole_missing(last_sn);
             // What the next heartbeat compares against: the retry this fire is about to arm, or
             // nothing once the chain ends.
             proxy.set_nackfrag_due_at(
@@ -178,7 +200,7 @@ impl NackFragRequest {
                     Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                         warn!("[UserLogic] {} locator found but no {} sender available", e, e);
                     }
-                    Err(e) => warn!("[UserLogic] Failed to send NACK_FRAG: {:?}", e),
+                    Err(e) => warn!("[UserLogic] Failed to send NACK_FRAG/ACKNACK: {:?}", e),
                 }
             }
         }
@@ -7642,6 +7664,219 @@ mod tests {
             vec![2],
             "the next hole was not asked for"
         );
+        terminate_timers(prefix);
+    }
+
+    /// Every ACKNACK in `payloads` as `(readerSNState.base, requested sequence numbers)`, in send
+    /// order.
+    fn acknacks(payloads: &Mutex<Vec<Vec<u8>>>, local_prefix: GuidPrefix) -> Vec<(i64, Vec<i64>)> {
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut found = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(local_prefix, &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::AckNack(acknack) =
+                    &submessage.body
+                {
+                    let state = &acknack.reader_sn_state;
+                    found.push((
+                        state.bitmap_base().to_i64(),
+                        state.extract_numbers().iter().map(|sn| sn.to_i64()).collect(),
+                    ));
+                }
+            }
+        }
+        found
+    }
+
+    /// Polls until `payloads` holds at least `n` ACKNACKs or `within` passes.
+    fn acknacks_within(
+        payloads: &Mutex<Vec<Vec<u8>>>,
+        prefix: GuidPrefix,
+        n: usize,
+        within: Duration,
+    ) -> Vec<(i64, Vec<i64>)> {
+        let deadline = Instant::now() + within;
+        loop {
+            let found = acknacks(payloads, prefix);
+            if found.len() >= n || Instant::now() >= deadline {
+                return found;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn whole_loss_qos(retry_ms: i64, max_retries: u32) -> ReaderReliabilityExtensionQosPolicy {
+        ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(1),
+            nack_frag_retry_delay: DcpsDuration::from_millis(retry_ms),
+            nack_frag_max_retries: max_retries,
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        }
+    }
+
+    /// NACK_FRAG can only name a sample that holds a fragment. One whose every DATA_FRAG was lost
+    /// sits next to it and needs an ACKNACK, which this path never sent.
+    #[test]
+    fn a_whole_lost_sample_is_acknacked_beside_a_fragment_hole() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(whole_loss_qos(30_000, 10));
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 1);
+
+        assert_eq!(
+            acknacks_within(&payloads, prefix, 1, Duration::from_millis(500)),
+            vec![(1, vec![2])],
+            "the wholly lost sample was not asked for"
+        );
+        assert_eq!(nack_frag_sns(&payloads, prefix), vec![1]);
+        terminate_timers(prefix);
+    }
+
+    /// A heartbeat that names a sample before its first DATA_FRAG leaves it `Missing` once a
+    /// fragment arrives. Naming it in the ACKNACK would make the writer resend it from fragment 1.
+    #[test]
+    fn a_heartbeat_seeded_partial_sample_is_not_acknacked_whole() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            heartbeat_response_delay: DcpsDuration::from_millis(0),
+            ..whole_loss_qos(30_000, 10)
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 1);
+        assert_eq!(acknacks(&payloads, prefix), vec![(1, vec![1, 2])], "plain ACKNACK first");
+
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+
+        let found = acknacks_within(&payloads, prefix, 2, Duration::from_millis(500));
+        assert_eq!(found.len(), 2, "no ACKNACK for the wholly lost sample");
+        let (base, requested) = &found[1];
+        assert_eq!(requested, &vec![2], "the partial sample was nacked whole");
+        assert!(*base <= 1, "base {base} acknowledged the partial sample");
+        assert_eq!(nack_frag_sns(&payloads, prefix), vec![1]);
+        terminate_timers(prefix);
+    }
+
+    /// `base - 1` is a positive acknowledgement, and the writer drops what it covers. A sample
+    /// short of fragments must stay at or above the base.
+    #[test]
+    fn a_partial_sample_is_never_acknowledged() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(whole_loss_qos(30_000, 10));
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        let sn1 = SequenceNumber::from_i64(1);
+        for fragment in 1..=4 {
+            feed_fragment(
+                &mut user_logic,
+                prefix,
+                writer_guid,
+                sn1,
+                reader_id,
+                fragment,
+                1,
+                vec![1; 4],
+            );
+        }
+        let sn2 = SequenceNumber::from_i64(2);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn2, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 3, 1);
+
+        assert_eq!(
+            acknacks_within(&payloads, prefix, 1, Duration::from_millis(500)),
+            vec![(2, vec![3])],
+            "expected base 2 (sn 1 delivered, sn 2 short) and a request for sn 3 only"
+        );
+        terminate_timers(prefix);
+    }
+
+    /// A heartbeat rides every sample, and a whole resend is a full sample. Asking again before
+    /// the retry delay would pull the same sample down once per heartbeat.
+    #[test]
+    fn a_whole_lost_sample_is_acknacked_once_per_retry_delay() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(whole_loss_qos(30_000, 10));
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        for count in 1..=5 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, count);
+            thread::sleep(Duration::from_millis(10));
+        }
+        acknacks_within(&payloads, prefix, 1, Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(30));
+
+        let asking_for_2 =
+            acknacks(&payloads, prefix).into_iter().filter(|(_, sns)| sns.contains(&2)).count();
+        assert_eq!(asking_for_2, 1, "sn 2 was asked for more than once inside the retry delay");
+        terminate_timers(prefix);
+    }
+
+    /// Nothing wholly lost means no ACKNACK on this path: the NACK_FRAG goes out alone, as it
+    /// did before.
+    #[test]
+    fn no_acknack_rides_a_nack_frag_when_nothing_is_wholly_lost() {
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(whole_loss_qos(30_000, 10));
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+
+        assert_eq!(nack_frags_within(&payloads, prefix, 1, Duration::from_millis(500)), vec![1]);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            acknacks(&payloads, prefix).is_empty(),
+            "an ACKNACK rode along with nothing to ask"
+        );
+        terminate_timers(prefix);
+    }
+
+    /// The writer may never see the first ACKNACK. The retry chain asks again, within its budget.
+    #[test]
+    fn a_whole_lost_sample_is_re_asked_by_the_retry_chain() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(whole_loss_qos(40, 2));
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        let armed_at = Instant::now();
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 1);
+
+        assert_eq!(acknacks_within(&payloads, prefix, 1, Duration::from_millis(500)).len(), 1);
+        // sn 1's repair lands, so only the wholly lost sn 2 keeps the chain going.
+        for fragment in 2..=4 {
+            feed_fragment(
+                &mut user_logic,
+                prefix,
+                writer_guid,
+                sn1,
+                reader_id,
+                fragment,
+                1,
+                vec![1; 4],
+            );
+        }
+        let found = acknacks_within(&payloads, prefix, 2, Duration::from_millis(500));
+        assert_eq!(found.len(), 2, "the retry chain did not ask for sn 2 again");
+        assert!(
+            armed_at.elapsed() >= Duration::from_millis(40),
+            "the second ACKNACK came before the retry delay"
+        );
+        assert!(found.iter().all(|(_, sns)| sns == &vec![2]));
+        // One first request plus two retries, then the budget is spent.
+        acknacks_within(&payloads, prefix, 4, Duration::from_millis(300));
+        assert_eq!(acknacks(&payloads, prefix).len(), 3, "the chain outlived its budget");
         terminate_timers(prefix);
     }
 
