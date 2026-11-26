@@ -237,6 +237,34 @@ fn schedule_nackfrag(request: NackFragRequest, delay: Duration) {
     });
 }
 
+/// Whether a heartbeat on the fragment-hole branch must arm the NACK_FRAG timer, given when the
+/// armed one is due (`due_at`) and whether the ledger holds a request due now (`request_due`).
+///
+/// * Nothing armed: arm.
+/// * A first request due within the response window: join it. Also when it is only just overdue:
+///   the timer fires after `due_at` (the timer thread stamps its own start, rounds its poll up to
+///   a whole millisecond and may be running other callbacks), and re-arming in that gap pushed the
+///   request a whole delay out again. Past that grace the timer is gone, so arm.
+/// * A retry, due beyond the window: bring it forward only when a request is due now. Otherwise
+///   every heartbeat would run the request once per response delay with nothing new to ask.
+fn nackfrag_needs_arming(
+    due_at: Option<Instant>,
+    now: Instant,
+    response_delay: Duration,
+    request_due: bool,
+) -> bool {
+    let Some(due_at) = due_at else {
+        return true;
+    };
+    if due_at > now + response_delay {
+        return request_due;
+    }
+    now >= due_at + response_delay.max(NACKFRAG_LATE_GRACE)
+}
+
+/// How long past its deadline an armed NACK_FRAG timer is still taken to be coming.
+const NACKFRAG_LATE_GRACE: Duration = Duration::from_millis(5);
+
 /// Maximal runs of consecutive fragment numbers, as `(start, count)`.
 ///
 /// A repair request is sparse, but one DATA_FRAG submessage carries only consecutive
@@ -3384,18 +3412,23 @@ impl UnicastMessageProcessor for UserLogic {
                     // they only widen what the pending request asks for. Re-arming on each one
                     // pushed the request back by the whole delay, so with a heartbeat per sample
                     // (one every millisecond at 1000 Hz against the 5 ms default) it never fired.
-                    // A pending retry is due later than the window, so a new heartbeat still
-                    // replaces it with a prompt request; a past deadline means the timer is gone.
+                    // See `nackfrag_needs_arming` for when a pending timer is replaced.
                     let response_delay =
                         stateful_reader.nack_frag_response_delay().to_std_duration();
                     let now = Instant::now();
                     let target = now + response_delay;
                     writer_proxy.raise_nackfrag_last_sn(heartbeat.last_sn);
-                    let joins_pending = matches!(
-                        writer_proxy.nackfrag_due_at(),
-                        Some(due_at) if due_at > now && due_at <= target
+                    let request_due = writer_proxy.has_request_due(
+                        writer_proxy.nackfrag_last_sn(),
+                        now,
+                        request.retry_delay,
                     );
-                    if !joins_pending {
+                    if nackfrag_needs_arming(
+                        writer_proxy.nackfrag_due_at(),
+                        now,
+                        response_delay,
+                        request_due,
+                    ) {
                         if let Ok(handler) =
                             TimerHandler::get_instance(participant.guid().prefix()).lock()
                         {
@@ -7503,6 +7536,51 @@ mod tests {
             "the sample was asked for more than once"
         );
         terminate_timers(prefix);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_heartbeat_with_no_timer_armed_arms_one() {
+        let now = Instant::now();
+        assert!(nackfrag_needs_arming(None, now, 5 * MS, false));
+    }
+
+    #[test]
+    fn a_heartbeat_inside_the_response_window_joins_it() {
+        let now = Instant::now();
+        assert!(!nackfrag_needs_arming(Some(now + 3 * MS), now, 5 * MS, true));
+    }
+
+    /// The timer fires after `due_at`: the timer thread stamps its own start, rounds the poll up
+    /// to a whole millisecond, and may be busy with other callbacks. A heartbeat in that gap
+    /// re-armed the request five more milliseconds out, the starvation this was meant to end.
+    #[test]
+    fn a_heartbeat_just_past_the_deadline_still_joins_the_request() {
+        let now = Instant::now();
+        assert!(!nackfrag_needs_arming(Some(now - MS), now, 5 * MS, true));
+        assert!(!nackfrag_needs_arming(Some(now - 4 * MS), now, 5 * MS, true));
+    }
+
+    /// Long past the deadline the timer is gone (removed from outside), so the next heartbeat arms
+    /// a new one.
+    #[test]
+    fn a_heartbeat_long_past_the_deadline_re_arms() {
+        let now = Instant::now();
+        assert!(nackfrag_needs_arming(Some(now - 6 * MS), now, 5 * MS, false));
+        // The grace is at least 5 ms even when the response delay is zero.
+        assert!(!nackfrag_needs_arming(Some(now - 4 * MS), now, Duration::ZERO, false));
+        assert!(nackfrag_needs_arming(Some(now - 6 * MS), now, Duration::ZERO, false));
+    }
+
+    /// A retry waits `retry_delay`, far past the response window. Pulling it forward on every
+    /// heartbeat ran the request every response delay while nothing had changed.
+    #[test]
+    fn a_pending_retry_is_brought_forward_only_when_a_request_is_due() {
+        let now = Instant::now();
+        let retry_due = Some(now + 200 * MS);
+        assert!(!nackfrag_needs_arming(retry_due, now, 5 * MS, false));
+        assert!(nackfrag_needs_arming(retry_due, now, 5 * MS, true));
     }
 
     /// A heartbeat inside the pending window joins it: the request keeps its first deadline and

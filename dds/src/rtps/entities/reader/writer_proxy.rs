@@ -274,20 +274,62 @@ impl WriterProxy {
     ) -> Vec<SequenceNumber> {
         let mut due = Vec::new();
         for (seq_num, change) in self.changes_from_writer.range_mut(..=last_sn) {
-            let Some(info) = change.fragment_info.as_mut().filter(|info| !info.is_complete) else {
-                continue;
-            };
-            let held = info.received_fragments.len();
-            if info
-                .last_nack
-                .is_some_and(|(at, then)| then == held && now.duration_since(at) < interval)
-            {
+            if !Self::nackfrag_is_due(change, now, interval) {
                 continue;
             }
-            info.last_nack = Some((now, held));
+            if let Some(info) = change.fragment_info.as_mut() {
+                info.last_nack = Some((now, info.received_fragments.len()));
+            }
             due.push(*seq_num);
         }
         due
+    }
+
+    /// An incomplete fragmented change not asked for within `interval`, or whose fragment count
+    /// moved since it was (part of the repair landed and the rest is owed).
+    fn nackfrag_is_due(
+        change: &ChangeFromWriter,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        let Some(info) = change.fragment_info.as_ref().filter(|info| !info.is_complete) else {
+            return false;
+        };
+        let held = info.received_fragments.len();
+        !info.last_nack.is_some_and(|(at, then)| then == held && now.duration_since(at) < interval)
+    }
+
+    /// A change still `Missing` with no fragment ever received, not asked for within `interval`.
+    fn whole_missing_is_due(
+        change: &ChangeFromWriter,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        change.status == ChangeFromWriterStatusKind::Missing
+            && change.fragment_info.is_none()
+            && change.last_acknack.is_none_or(|at| now.duration_since(at) >= interval)
+    }
+
+    /// Whether `take_nackfrag_due` or `take_whole_missing_due` would return anything now, without
+    /// marking it asked. A heartbeat brings a pending retry forward only when this holds.
+    pub(crate) fn has_request_due(
+        &self,
+        last_sn: SequenceNumber,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        if self
+            .changes_from_writer
+            .range(..=last_sn)
+            .any(|(_, change)| Self::nackfrag_is_due(change, now, interval))
+        {
+            return true;
+        }
+        last_sn >= self.expected_sn
+            && self
+                .changes_from_writer
+                .range(self.expected_sn..=last_sn)
+                .any(|(_, change)| Self::whole_missing_is_due(change, now, interval))
     }
 
     /// Samples up to `last_sn` the writer must resend whole: still `Missing` with no fragment
@@ -307,12 +349,7 @@ impl WriterProxy {
             return due;
         }
         for (seq_num, change) in self.changes_from_writer.range_mut(self.expected_sn..=last_sn) {
-            if change.status != ChangeFromWriterStatusKind::Missing
-                || change.fragment_info.is_some()
-            {
-                continue;
-            }
-            if change.last_acknack.is_some_and(|at| now.duration_since(at) < interval) {
+            if !Self::whole_missing_is_due(change, now, interval) {
                 continue;
             }
             change.last_acknack = Some(now);
@@ -1053,6 +1090,44 @@ mod tests {
         proxy.mark_change_received(SequenceNumber::from_i64(1), None);
         proxy.irrelevant_change_set(SequenceNumber::from_i64(2));
         assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), vec![3]);
+    }
+
+    fn request_due(proxy: &WriterProxy, last: i64, now: Instant) -> bool {
+        proxy.has_request_due(SequenceNumber::from_i64(last), now, Duration::from_millis(100))
+    }
+
+    /// `has_request_due` answers exactly what the two takes would return, without marking.
+    #[test]
+    fn a_request_is_due_for_an_unasked_hole_and_not_again_until_it_changes() {
+        let mut proxy = empty_writer_proxy();
+        let sn1 = SequenceNumber::from_i64(1);
+        proxy.mark_frag_received(sn1, 4, 1..2);
+        let now = Instant::now();
+        assert!(request_due(&proxy, 1, now), "a fragment hole nobody asked about");
+        proxy.take_nackfrag_due(sn1, now, Duration::from_millis(100));
+        assert!(!request_due(&proxy, 1, now), "asked, nothing changed");
+        proxy.mark_frag_received(sn1, 4, 2..3);
+        assert!(request_due(&proxy, 1, now), "the repair landed in part, so the rest is due");
+    }
+
+    #[test]
+    fn a_request_is_due_for_a_wholly_lost_sample_until_asked() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1));
+        let now = Instant::now();
+        assert!(request_due(&proxy, 1, now));
+        whole_missing(&mut proxy, 1, now);
+        assert!(!request_due(&proxy, 1, now + Duration::from_millis(50)));
+        assert!(request_due(&proxy, 1, now + Duration::from_millis(100)), "the interval passed");
+    }
+
+    #[test]
+    fn no_request_is_due_past_last_sn_or_below_the_cursor() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        assert!(!request_due(&proxy, 0, Instant::now()));
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        assert!(!request_due(&proxy, 2, Instant::now()), "and the backwards range must not panic");
     }
 
     /// Once everything up to `last_sn` is delivered the cursor sits past it. A range from the
