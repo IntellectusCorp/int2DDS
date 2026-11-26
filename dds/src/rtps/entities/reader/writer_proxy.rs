@@ -43,6 +43,11 @@ pub(crate) struct WriterProxy {
     buffered_change: BTreeSet<CacheChange>, // Changes that reader has not processed yet
     // Payload bytes `buffered_change` holds, tracked so the bound below stays O(1) per change.
     buffered_bytes: usize,
+    // When the armed NACK_FRAG timer is due, so a heartbeat inside the response delay joins the
+    // pending request instead of pushing it back. Only touched under the `writer_proxies` lock.
+    nackfrag_due_at: Option<Instant>,
+    // Highest heartbeat `last_sn` seen while a NACK_FRAG request was pending; widens what it asks.
+    nackfrag_last_sn: SequenceNumber,
     publication_builtin_topic_data: PublicationBuiltinTopicData,
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -83,6 +88,8 @@ impl WriterProxy {
             last_heartbeat_at: None,
             buffered_change: BTreeSet::new(),
             buffered_bytes: 0,
+            nackfrag_due_at: None,
+            nackfrag_last_sn: SequenceNumber::ZERO,
             publication_builtin_topic_data,
             status_callback,
         }
@@ -94,6 +101,25 @@ impl WriterProxy {
 
     pub(crate) fn acknack_count(&self) -> u32 {
         self.acknack_count
+    }
+
+    pub(crate) fn nackfrag_due_at(&self) -> Option<Instant> {
+        self.nackfrag_due_at
+    }
+
+    pub(crate) fn set_nackfrag_due_at(&mut self, due_at: Option<Instant>) {
+        self.nackfrag_due_at = due_at;
+    }
+
+    pub(crate) fn nackfrag_last_sn(&self) -> SequenceNumber {
+        self.nackfrag_last_sn
+    }
+
+    /// Raises the NACK_FRAG request bound to `last_sn`; never lowers it.
+    pub(crate) fn raise_nackfrag_last_sn(&mut self, last_sn: SequenceNumber) {
+        if last_sn > self.nackfrag_last_sn {
+            self.nackfrag_last_sn = last_sn;
+        }
     }
 
     pub(crate) fn increase_nackfrag_count(&mut self) {

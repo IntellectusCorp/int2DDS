@@ -119,9 +119,13 @@ impl NackFragRequest {
                 return false;
             };
 
+            // Heartbeats that arrived while this was pending widened the bound without
+            // re-arming the timer, so they are read here rather than carried in `self`.
+            let last_sn = self.last_sn.max(proxy.nackfrag_last_sn());
+            let now = Instant::now();
             // Not only the oldest: under sustained loss that is the sample the writer drops
             // next, and the newer ones would become oldest only once they too are out of reach.
-            let due = proxy.take_nackfrag_due(self.last_sn, Instant::now(), self.retry_delay);
+            let due = proxy.take_nackfrag_due(last_sn, now, self.retry_delay);
             let mut messages = Vec::new();
             for sn in due {
                 // Recomputed rather than carried: fragments may have arrived since this was
@@ -149,7 +153,12 @@ impl NackFragRequest {
                 }
             }
             let outstanding =
-                proxy.first_incomplete_fragmented_sn(SequenceNumber::ZERO, self.last_sn).is_some();
+                proxy.first_incomplete_fragmented_sn(SequenceNumber::ZERO, last_sn).is_some();
+            // What the next heartbeat compares against: the retry this fire is about to arm, or
+            // nothing once the chain ends.
+            proxy.set_nackfrag_due_at(
+                (outstanding && self.retries_left > 0).then(|| now + self.retry_delay),
+            );
 
             // Same SHM > TCP > UDP priority filter as send_rtps_message_to_locators, with
             // can_handle guarding the local-side reachability.
@@ -3349,18 +3358,30 @@ impl UnicastMessageProcessor for UserLogic {
                         retry_delay: stateful_reader.nack_frag_retry_delay().to_std_duration(),
                     };
 
-                    // Re-armed on every accepted heartbeat, which also cancels the retry the
-                    // previous round left pending.
-                    if let Ok(handler) =
-                        TimerHandler::get_instance(participant.guid().prefix()).lock()
-                    {
-                        handler.remove_timer(request.timer_id());
-                    }
-                    // Zero by default: a windowed send carries one heartbeat per window, so this
-                    // runs once per round and has no burst left to debounce.
+                    // The first heartbeat opens a response-delay window and later ones join it:
+                    // they only widen what the pending request asks for. Re-arming on each one
+                    // pushed the request back by the whole delay, so with a heartbeat per sample
+                    // (one every millisecond at 1000 Hz against the 5 ms default) it never fired.
+                    // A pending retry is due later than the window, so a new heartbeat still
+                    // replaces it with a prompt request; a past deadline means the timer is gone.
                     let response_delay =
                         stateful_reader.nack_frag_response_delay().to_std_duration();
-                    schedule_nackfrag(request, response_delay);
+                    let now = Instant::now();
+                    let target = now + response_delay;
+                    writer_proxy.raise_nackfrag_last_sn(heartbeat.last_sn);
+                    let joins_pending = matches!(
+                        writer_proxy.nackfrag_due_at(),
+                        Some(due_at) if due_at > now && due_at <= target
+                    );
+                    if !joins_pending {
+                        if let Ok(handler) =
+                            TimerHandler::get_instance(participant.guid().prefix()).lock()
+                        {
+                            handler.remove_timer(request.timer_id());
+                        }
+                        schedule_nackfrag(request, response_delay);
+                        writer_proxy.set_nackfrag_due_at(Some(target));
+                    }
                 }
             }
 
@@ -7342,7 +7363,7 @@ mod tests {
     #[test]
     fn a_lost_window_heartbeat_is_recovered_by_the_retry_chain() {
         let qos = ReaderReliabilityExtensionQosPolicy {
-            // Default response delay, i.e. zero: the first request answers the one heartbeat that
+            // Default response delay (5 ms): the first request answers the one heartbeat that
             // did arrive. A short retry so the test does not sit through the 200ms default.
             // `DEFAULT` and not `default()`, which reads process-global env that sibling tests
             // in this binary set and clear around themselves.
@@ -7396,6 +7417,232 @@ mod tests {
         if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
             handler.terminate();
         }
+    }
+
+    fn terminate_timers(prefix: GuidPrefix) {
+        if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
+            handler.terminate();
+        }
+    }
+
+    /// Polls until `payloads` holds at least `n` NACK_FRAGs or `within` passes.
+    fn nack_frags_within(
+        payloads: &Mutex<Vec<Vec<u8>>>,
+        prefix: GuidPrefix,
+        n: usize,
+        within: Duration,
+    ) -> Vec<i64> {
+        let deadline = Instant::now() + within;
+        loop {
+            let sns = nack_frag_sns(payloads, prefix);
+            if sns.len() >= n || Instant::now() >= deadline {
+                return sns;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A stream of fragmented samples carries one heartbeat per sample, so heartbeats come far
+    /// more often than the response delay. Each one used to push the request back by the whole
+    /// delay, and the request never went out while the stream lasted.
+    #[test]
+    fn steady_heartbeats_faster_than_the_response_delay_still_get_a_nack_frag() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(20),
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+
+        let started = Instant::now();
+        let mut first_seen: Option<Duration> = None;
+        let mut count = 0;
+        while started.elapsed() < Duration::from_millis(300) {
+            count += 1;
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, count);
+            if first_seen.is_none() && !nack_frag_sns(&payloads, prefix).is_empty() {
+                first_seen = Some(started.elapsed());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let first_seen = first_seen.expect("no NACK_FRAG while heartbeats kept arriving");
+        assert!(
+            first_seen < Duration::from_millis(100),
+            "the first NACK_FRAG came {first_seen:?} after the first heartbeat"
+        );
+        assert_eq!(
+            nack_frag_sns(&payloads, prefix),
+            vec![1],
+            "the sample was asked for more than once"
+        );
+        terminate_timers(prefix);
+    }
+
+    /// A heartbeat inside the pending window joins it: the request keeps its first deadline and
+    /// also asks for the sample the later heartbeat announced.
+    #[test]
+    fn a_later_heartbeat_widens_the_pending_request_without_delaying_it() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(50),
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+
+        let t0 = Instant::now();
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        thread::sleep(Duration::from_millis(40).saturating_sub(t0.elapsed()));
+        let sn2 = SequenceNumber::from_i64(2);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn2, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+
+        let asked = nack_frags_within(&payloads, prefix, 1, Duration::from_millis(500));
+        let first_at = t0.elapsed();
+        assert!(!asked.is_empty(), "no NACK_FRAG at all");
+        assert!(
+            first_at < Duration::from_millis(80),
+            "the later heartbeat pushed the request back to {first_at:?}"
+        );
+        let mut asked = nack_frags_within(&payloads, prefix, 2, Duration::from_millis(100));
+        asked.sort_unstable();
+        assert_eq!(asked, vec![1, 2], "the pending request did not take in the later sample");
+        terminate_timers(prefix);
+    }
+
+    /// A retry waits `retry_delay`, far past a response delay. A heartbeat announcing a new hole
+    /// must not wait behind it.
+    #[test]
+    fn a_heartbeat_brings_forward_a_pending_retry_for_a_new_hole() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(5),
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        assert_eq!(nack_frags_within(&payloads, prefix, 1, Duration::from_millis(500)), vec![1]);
+
+        let sn2 = SequenceNumber::from_i64(2);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn2, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+        let asked = nack_frags_within(&payloads, prefix, 2, Duration::from_millis(100));
+        assert_eq!(asked, vec![1, 2], "the new hole waited behind the pending retry");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(nack_frag_sns(&payloads, prefix), vec![1, 2], "sn 1 was asked for again");
+        terminate_timers(prefix);
+    }
+
+    /// Once the retry budget is spent the deadline is cleared, so the next heartbeat arms a fresh
+    /// request instead of waiting on a timer that no longer exists.
+    #[test]
+    fn a_finished_chain_is_re_armed_by_the_next_heartbeat() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(5),
+            nack_frag_retry_delay: DcpsDuration::from_millis(20),
+            nack_frag_max_retries: 1,
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+
+        assert_eq!(nack_frags_within(&payloads, prefix, 2, Duration::from_millis(500)).len(), 2);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(nack_frag_sns(&payloads, prefix).len(), 2, "the chain outlived its budget");
+
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 2);
+        assert_eq!(
+            nack_frags_within(&payloads, prefix, 3, Duration::from_millis(100)).len(),
+            3,
+            "a heartbeat after the chain ended did not ask again"
+        );
+        terminate_timers(prefix);
+    }
+
+    /// A timer removed from outside (for example with its reader's other timers) leaves a
+    /// deadline behind. Once that deadline has passed it must not stop the next heartbeat.
+    #[test]
+    fn a_stale_deadline_does_not_block_re_arming() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(20),
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
+            handler.remove_timer(TimerId::NackFrag {
+                reader_entity_id: reader_id,
+                remote_writer_guid: writer_guid,
+            });
+        }
+        thread::sleep(Duration::from_millis(60));
+        assert!(nack_frag_sns(&payloads, prefix).is_empty(), "the removed timer still fired");
+
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 2);
+        assert_eq!(
+            nack_frags_within(&payloads, prefix, 1, Duration::from_millis(100)),
+            vec![1],
+            "the stale deadline kept the next heartbeat from arming a request"
+        );
+        terminate_timers(prefix);
+    }
+
+    /// A hole that fills inside the response delay sends nothing and ends the chain; the next
+    /// hole is still asked for.
+    #[test]
+    fn a_hole_filled_before_the_delay_sends_nothing_and_ends_the_chain() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_response_delay: DcpsDuration::from_millis(50),
+            nack_frag_retry_delay: DcpsDuration::from_millis(40),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+
+        let sn1 = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 2, 1, vec![2; 4]);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 3, 1, vec![3; 4]);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn1, reader_id, 4, 1, vec![4; 4]);
+        thread::sleep(Duration::from_millis(200));
+        assert!(nack_frag_sns(&payloads, prefix).is_empty(), "asked for a hole that had filled");
+
+        let sn2 = SequenceNumber::from_i64(2);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn2, reader_id, 1, 1, vec![1; 4]);
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 2);
+        assert_eq!(
+            nack_frags_within(&payloads, prefix, 1, Duration::from_millis(150)),
+            vec![2],
+            "the next hole was not asked for"
+        );
+        terminate_timers(prefix);
     }
 
     //-------------------------------------------------------------------------------------
