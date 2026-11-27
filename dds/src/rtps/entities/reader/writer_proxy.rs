@@ -51,6 +51,12 @@ pub(crate) struct WriterProxy {
     // When the armed delayed ACKNACK is due; cleared when it is prepared. Only touched under the
     // `writer_proxies` lock.
     acknack_due_at: Option<Instant>,
+    // How many entries are fragmented and still short of fragments, so a HEARTBEAT with none
+    // outstanding skips scanning its range. Kept in step at every ledger update.
+    incomplete_fragmented: usize,
+    /// How often the ACKNACK base was computed, so tests can see work done per heartbeat.
+    #[cfg(test)]
+    base_computations: std::cell::Cell<usize>,
     publication_builtin_topic_data: PublicationBuiltinTopicData,
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -94,6 +100,9 @@ impl WriterProxy {
             nackfrag_due_at: None,
             nackfrag_last_sn: SequenceNumber::ZERO,
             acknack_due_at: None,
+            incomplete_fragmented: 0,
+            #[cfg(test)]
+            base_computations: std::cell::Cell::new(0),
             publication_builtin_topic_data,
             status_callback,
         }
@@ -192,7 +201,22 @@ impl WriterProxy {
     }
 
     pub(crate) fn add_new_changes_from_writer(&mut self, change_from_writer: ChangeFromWriter) {
-        self.changes_from_writer.insert(change_from_writer.sequence_number, change_from_writer);
+        let incomplete = Self::is_incomplete_fragmented(&change_from_writer);
+        if let Some(old) =
+            self.changes_from_writer.insert(change_from_writer.sequence_number, change_from_writer)
+        {
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&old) as usize;
+        }
+        self.incomplete_fragmented += incomplete as usize;
+    }
+
+    fn is_incomplete_fragmented(change: &ChangeFromWriter) -> bool {
+        change.fragment_info.as_ref().is_some_and(|info| !info.is_complete)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recount_incomplete_fragmented(&self) -> usize {
+        self.changes_from_writer.values().filter(|c| Self::is_incomplete_fragmented(c)).count()
     }
 
     pub(crate) fn add_buffered_change(&mut self, change: CacheChange) {
@@ -279,7 +303,7 @@ impl WriterProxy {
         first_sn: SequenceNumber,
         last_sn: SequenceNumber,
     ) -> bool {
-        if last_sn < first_sn {
+        if last_sn < first_sn || self.incomplete_fragmented == 0 {
             return false;
         }
 
@@ -409,6 +433,7 @@ impl WriterProxy {
                 is_complete: false,
                 last_nack: None,
             });
+            self.incomplete_fragmented += 1;
         }
     }
 
@@ -535,11 +560,10 @@ impl WriterProxy {
     /// Advances past `first_available_seq_num` and forgets what is below it, reporting nothing.
     fn drop_changes_below(&mut self, first_available_seq_num: SequenceNumber) {
         self.expected_sn = max(self.expected_sn, first_available_seq_num);
-        let keys: Vec<SequenceNumber> =
-            self.changes_from_writer.range(..first_available_seq_num).map(|(k, _)| *k).collect();
-        for key in keys {
-            self.changes_from_writer.remove(&key);
-        }
+        let kept = self.changes_from_writer.split_off(&first_available_seq_num);
+        let dropped = std::mem::replace(&mut self.changes_from_writer, kept);
+        self.incomplete_fragmented -=
+            dropped.values().filter(|c| Self::is_incomplete_fragmented(c)).count();
     }
 
     /// Fold a heartbeat into the ledger and answer with everything an ACKNACK for it needs:
@@ -555,14 +579,26 @@ impl WriterProxy {
         first_sn: SequenceNumber,
         last_sn: SequenceNumber,
     ) -> (SequenceNumber, Vec<SequenceNumber>) {
+        let first_sn = self.fold_heartbeat(first_sn, last_sn);
+        (self.calculate_bitmap_base(), self.missing_changes_for_heartbeat(first_sn, last_sn))
+    }
+
+    /// The ledger half of `process_heartbeat`: drops what the writer no longer holds and records
+    /// every announced sequence number. Returns the first one recorded, which is where an ACKNACK
+    /// for this heartbeat starts. A caller that only schedules its ACKNACK skips the base and
+    /// missing list, which the scheduled one rebuilds from the ledger when it is prepared.
+    pub(crate) fn fold_heartbeat(
+        &mut self,
+        first_sn: SequenceNumber,
+        last_sn: SequenceNumber,
+    ) -> SequenceNumber {
         self.lost_changes_update(first_sn);
 
         // Nothing below `expected_sn` can still be delivered -- `deliver_change_to_reader` drops
         // it -- so reopening it here would only buy a retransmission the reader throws away.
         let first_sn = max(first_sn, self.expected_sn);
         self.update_changes_for_heartbeat_range(first_sn, last_sn);
-
-        (self.calculate_bitmap_base(), self.missing_changes_for_heartbeat(first_sn, last_sn))
+        first_sn
     }
 
     fn update_changes_for_heartbeat_range(
@@ -622,20 +658,27 @@ impl WriterProxy {
         seq_num: SequenceNumber,
         fragment_info: Option<FragmentInfo>,
     ) {
-        self.changes_from_writer
-            .entry(seq_num)
-            .or_insert_with(|| ChangeFromWriter {
-                sequence_number: seq_num,
-                status: ChangeFromWriterStatusKind::Received,
-                is_relevant: true,
-                fragment_info,
-                last_acknack: None,
-            })
-            .status = ChangeFromWriterStatusKind::Received;
+        match self.changes_from_writer.entry(seq_num) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().status = ChangeFromWriterStatusKind::Received;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let change = entry.insert(ChangeFromWriter {
+                    sequence_number: seq_num,
+                    status: ChangeFromWriterStatusKind::Received,
+                    is_relevant: true,
+                    fragment_info,
+                    last_acknack: None,
+                });
+                self.incomplete_fragmented += Self::is_incomplete_fragmented(change) as usize;
+            }
+        }
     }
 
     pub(crate) fn remove_change_from_writer_by_sn(&mut self, seq_num: SequenceNumber) {
-        self.changes_from_writer.remove(&seq_num);
+        if let Some(removed) = self.changes_from_writer.remove(&seq_num) {
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
+        }
     }
 
     /// The `readerSNState.base` an ACKNACK for this writer must carry: the lowest sequence
@@ -645,7 +688,14 @@ impl WriterProxy {
     /// and a writer acts on that by dropping those changes. So this is derived from the receive
     /// ledger and nothing else -- never from `expected_sn`, which is a delivery cursor that
     /// several paths advance for reasons unrelated to what arrived.
+    #[cfg(test)]
+    pub(crate) fn base_computations(&self) -> usize {
+        self.base_computations.get()
+    }
+
     pub(crate) fn calculate_bitmap_base(&self) -> SequenceNumber {
+        #[cfg(test)]
+        self.base_computations.set(self.base_computations.get() + 1);
         // Walk forward from the oldest sequence number still on record and stop at the first one
         // that is not settled. Three things can stop the walk, and all of them mean "not
         // received":
@@ -702,6 +752,8 @@ impl WriterProxy {
         total_fragments: u32,
         received: impl IntoIterator<Item = u32>,
     ) {
+        let was_incomplete =
+            self.changes_from_writer.get(&seq_num).is_some_and(Self::is_incomplete_fragmented);
         let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
             sequence_number: seq_num,
             status: ChangeFromWriterStatusKind::Received,
@@ -737,6 +789,12 @@ impl WriterProxy {
         }
 
         info.is_complete = info.received_fragments.len() == info.total_fragments as usize;
+        let is_incomplete = !info.is_complete;
+        if is_incomplete && !was_incomplete {
+            self.incomplete_fragmented += 1;
+        } else if was_incomplete && !is_incomplete {
+            self.incomplete_fragmented -= 1;
+        }
     }
 
     /// Undo `mark_frag_received` for one change. Called whenever the buffer backing it is gone
@@ -750,6 +808,9 @@ impl WriterProxy {
             .and_then(|change| change.fragment_info.as_mut())
         {
             info.received_fragments.clear();
+            if info.is_complete {
+                self.incomplete_fragmented += 1;
+            }
             info.is_complete = false;
         }
     }
@@ -1261,6 +1322,175 @@ mod tests {
             Arc::new(Mutex::new(Some(callback))),
         );
         (proxy, lost)
+    }
+
+    // ---- Reference copies of the ledger code before it stopped re-walking per HEARTBEAT. ----
+    // The randomized test below drives one proxy through these and another through the real
+    // methods and demands the same ledger after every step.
+
+    fn drop_changes_below_reference(proxy: &mut WriterProxy, first: SequenceNumber) {
+        proxy.expected_sn = max(proxy.expected_sn, first);
+        let keys: Vec<SequenceNumber> =
+            proxy.changes_from_writer.range(..first).map(|(k, _)| *k).collect();
+        for key in keys {
+            proxy.changes_from_writer.remove(&key);
+        }
+    }
+
+    fn process_heartbeat_reference(
+        proxy: &mut WriterProxy,
+        first: SequenceNumber,
+        last: SequenceNumber,
+    ) -> (SequenceNumber, Vec<SequenceNumber>) {
+        proxy.expected_sn = max(proxy.expected_sn, first);
+        for (_, change) in proxy.changes_from_writer.range(..first) {
+            if change.status == ChangeFromWriterStatusKind::Missing {
+                proxy.on_sample_lost();
+            }
+        }
+        drop_changes_below_reference(proxy, first);
+        let first = max(first, proxy.expected_sn);
+        proxy.update_changes_for_heartbeat_range(first, last);
+        (proxy.calculate_bitmap_base(), proxy.missing_changes_for_heartbeat(first, last))
+    }
+
+    fn has_fragmented_changes_reference(
+        proxy: &WriterProxy,
+        first: SequenceNumber,
+        last: SequenceNumber,
+    ) -> bool {
+        last >= first
+            && proxy.changes_from_writer.range(first..=last).any(|(_, change)| {
+                change.fragment_info.as_ref().map(|info| !info.is_complete).unwrap_or(false)
+            })
+    }
+
+    fn give_up_reference(proxy: &mut WriterProxy, limit: usize) -> Vec<CacheChange> {
+        if proxy.buffered_bytes < limit {
+            return Vec::new();
+        }
+        let Some(first_buffered) = proxy.buffered_change.first().map(|c| c.sequence_number) else {
+            return Vec::new();
+        };
+        if proxy.expected_sn != SequenceNumber::UNKNOWN {
+            proxy.report_abandoned_samples(first_buffered);
+        }
+        drop_changes_below_reference(proxy, first_buffered);
+        proxy.flush_buffered_changes()
+    }
+
+    /// The ledger the real methods keep must equal the one the reference copies keep, across
+    /// sliding, jumping, regressing and empty heartbeats mixed with every other ledger update.
+    #[test]
+    fn ledger_matches_the_reference_across_random_operations() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        for seed in 0..8u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (mut real, real_lost) = counting_writer_proxy();
+            let (mut reference, reference_lost) = counting_writer_proxy();
+            let sn = SequenceNumber::from_i64;
+            let mut high = 1i64;
+            for step in 0..2_000 {
+                let label = format!("seed {seed} step {step}");
+                match rng.random_range(0..10) {
+                    0..=2 => {
+                        // HEARTBEAT: mostly sliding, sometimes jumping, regressing or empty.
+                        high += rng.random_range(0..4);
+                        let first = (high - rng.random_range(0..40)).max(1)
+                            + if rng.random_bool(0.1) { rng.random_range(0..30) } else { 0 };
+                        let last = if rng.random_bool(0.05) { first - 1 } else { high };
+                        let eff_first = real.fold_heartbeat(sn(first), sn(last));
+                        let (base, missing) =
+                            process_heartbeat_reference(&mut reference, sn(first), sn(last));
+                        assert_eq!(real.calculate_bitmap_base(), base, "{label}: base");
+                        assert_eq!(
+                            real.missing_changes_for_heartbeat(eff_first, sn(last)),
+                            missing,
+                            "{label}: missing"
+                        );
+                        assert_eq!(
+                            real.has_fragmented_changes(sn(first), sn(last)),
+                            has_fragmented_changes_reference(&reference, sn(first), sn(last)),
+                            "{label}: has_fragmented_changes"
+                        );
+                        // As the receive path does right after every heartbeat.
+                        let a: Vec<i64> = real
+                            .flush_buffered_changes()
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        let b: Vec<i64> = reference
+                            .flush_buffered_changes()
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        assert_eq!(a, b, "{label}: flush");
+                    }
+                    3 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.mark_change_received(n, None);
+                        reference.mark_change_received(n, None);
+                    }
+                    4 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        let total = rng.random_range(1..6u32);
+                        let fragment = rng.random_range(1..=total);
+                        real.mark_frag_received(n, total, [fragment]);
+                        reference.mark_frag_received(n, total, [fragment]);
+                    }
+                    5 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        let total = rng.random_range(1..6u32);
+                        real.seed_fragment_total(n, total);
+                        reference.seed_fragment_total(n, total);
+                    }
+                    6 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.forget_fragments(n);
+                        reference.forget_fragments(n);
+                    }
+                    7 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.irrelevant_change_set(n);
+                        reference.irrelevant_change_set(n);
+                    }
+                    8 => {
+                        // The receive path buffers only what is past the cursor.
+                        let n = rng.random_range(1..=high + 2).max(real.expected_sn.to_i64() + 1);
+                        real.add_buffered_change(buffered_change(n));
+                        reference.add_buffered_change(buffered_change(n));
+                        let limit = rng.random_range(1..4) * 16;
+                        let a: Vec<i64> = real
+                            .give_up_oldest_hole_if_full(limit)
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        let b: Vec<i64> = give_up_reference(&mut reference, limit)
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        assert_eq!(a, b, "{label}: give up");
+                    }
+                    _ => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.remove_change_from_writer_by_sn(n);
+                        reference.remove_change_from_writer_by_sn(n);
+                    }
+                }
+                assert_eq!(real.changes_from_writer, reference.changes_from_writer, "{label}");
+                assert_eq!(real.expected_sn, reference.expected_sn, "{label}: cursor");
+                assert_eq!(
+                    real_lost.load(std::sync::atomic::Ordering::Relaxed),
+                    reference_lost.load(std::sync::atomic::Ordering::Relaxed),
+                    "{label}: SAMPLE_LOST count"
+                );
+                assert_eq!(
+                    real.incomplete_fragmented,
+                    real.recount_incomplete_fragmented(),
+                    "{label}: incomplete fragment counter"
+                );
+            }
+        }
     }
 
     /// A heartbeat whose first_sn jumps over buffered samples moves the cursor there first. The

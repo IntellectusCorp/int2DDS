@@ -3425,8 +3425,9 @@ impl UnicastMessageProcessor for UserLogic {
             writer_proxy.set_last_heartbeat_count(heartbeat.count);
             writer_proxy.set_last_heartbeat_at(now);
 
-            let (bitmap_base, missing_changes) =
-                writer_proxy.process_heartbeat(heartbeat.first_sn, heartbeat.last_sn);
+            // Only the ledger is folded here; an ACKNACK's base and missing list are built where
+            // one is sent at once, since a scheduled one rebuilds them when it is prepared.
+            let ack_first_sn = writer_proxy.fold_heartbeat(heartbeat.first_sn, heartbeat.last_sn);
 
             // This is the first HB for reader
             if writer_proxy.expected_sn() == SequenceNumber::UNKNOWN {
@@ -3454,6 +3455,9 @@ impl UnicastMessageProcessor for UserLogic {
                     // floor with no way to ever re-request it -- silent loss on a RELIABLE
                     // reader. A failed ACKNACK only costs one ACKNACK; the next heartbeat
                     // retries it.
+                    let bitmap_base = writer_proxy.calculate_bitmap_base();
+                    let missing_changes =
+                        writer_proxy.missing_changes_for_heartbeat(ack_first_sn, heartbeat.last_sn);
                     acknack_result = self.send_acknack_to_writer_proxy_inner(
                         writer_proxy,
                         stateful_reader,
@@ -7818,6 +7822,45 @@ mod tests {
         assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 1);
         fire_acknack(&user_logic, reader_id, writer_guid, false);
         assert_eq!(acknacks(&payloads, prefix), vec![(1, vec![1, 2, 3])]);
+        terminate_timers(prefix);
+    }
+
+    fn base_computations(reader: &StatefulReader, writer_guid: Guid) -> usize {
+        let proxies = reader.writer_proxies();
+        let guard = proxies.lock().unwrap();
+        guard.iter().find(|p| p.remote_writer_guid() == writer_guid).unwrap().base_computations()
+    }
+
+    /// A scheduled ACKNACK rebuilds its base and missing list when it is prepared, so computing
+    /// them for every heartbeat that only schedules it was wasted work.
+    #[test]
+    fn a_delayed_heartbeat_does_not_compute_the_acknack_base() {
+        let (participant, mut user_logic, reader, writer_guid, _, _, _) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let reader_id = reader.guid().entity_id();
+        for count in 1..=100u32 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, count as i64, count);
+        }
+        assert_eq!(base_computations(&reader, writer_guid), 0);
+        terminate_timers(participant.guid().prefix());
+    }
+
+    /// An ACKNACK sent at once still carries the base it always did.
+    #[test]
+    fn an_immediate_acknack_computes_its_base_once_per_heartbeat() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            heartbeat_response_delay: DcpsDuration::from_millis(0),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        for count in 1..=3u32 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, count as i64, count);
+        }
+        assert_eq!(base_computations(&reader, writer_guid), 3);
+        assert_eq!(acknacks(&payloads, prefix).last(), Some(&(1, vec![1, 2, 3])));
         terminate_timers(prefix);
     }
 
