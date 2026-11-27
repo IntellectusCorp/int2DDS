@@ -15,6 +15,7 @@ pub(crate) const KIND_INVALID_INPUT: i32 = 1;
 pub(crate) const KIND_ADDR_IN_USE: i32 = 2;
 pub(crate) const KIND_CONNECTION_ABORTED: i32 = 3;
 pub(crate) const KIND_UNSUPPORTED: i32 = 4;
+pub(crate) const KIND_NOT_CONNECTED: i32 = 5;
 
 pub(crate) const STREAM_DISCOVERY: i32 = 0;
 pub(crate) const STREAM_CONTROL: i32 = 1;
@@ -77,6 +78,7 @@ pub(crate) struct Config {
     pub connect_timeout_ms: u64,
     pub dial_retry_interval_ms: OptU64,
     pub send_queue_bytes: u64,
+    pub accept_connections: bool,
 }
 
 #[repr(C)]
@@ -177,6 +179,16 @@ pub(crate) struct Waker {
 
 pub(crate) type LogFn = unsafe extern "C" fn(i32, *const c_char, usize, *const c_char, usize);
 
+/// The shape `send_stream` and `reply_stream` share: one framed message to a peer.
+pub(crate) type StreamCall = unsafe extern "C" fn(
+    *mut Engine,
+    *const SockAddr,
+    *const StreamKey,
+    *const u8,
+    usize,
+    *mut Error,
+) -> i32;
+
 /// The library's QUIC entry points, resolved once at load.
 #[derive(Clone, Copy)]
 pub(crate) struct QuicEntries {
@@ -193,14 +205,8 @@ pub(crate) struct QuicEntries {
     pub waker: unsafe extern "C" fn(*mut Engine) -> *mut Waker,
     pub wake: unsafe extern "C" fn(*const Waker),
     pub waker_release: unsafe extern "C" fn(*mut Waker),
-    pub send_stream: unsafe extern "C" fn(
-        *mut Engine,
-        *const SockAddr,
-        *const StreamKey,
-        *const u8,
-        usize,
-        *mut Error,
-    ) -> i32,
+    pub send_stream: StreamCall,
+    pub reply_stream: StreamCall,
     pub disconnect_peer: unsafe extern "C" fn(*mut Engine, *const SockAddr),
     pub replace_credentials:
         unsafe extern "C" fn(*mut Engine, *const Credentials, *mut Error) -> i32,

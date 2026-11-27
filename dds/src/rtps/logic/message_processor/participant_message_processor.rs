@@ -27,8 +27,8 @@ use crate::{
             entity_id::EntityId,
             guid::Guid,
             locator::{
-                same_host_locators, Locator, LOCATOR_KIND_TCP_V4, LOCATOR_KIND_TCP_V6,
-                LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
+                observed_quic_locators, same_host_locators, Locator, LOCATOR_KIND_TCP_V4,
+                LOCATOR_KIND_TCP_V6, LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
             },
             rtps_error_code::RtpsResult,
             sequence::SequenceNumber,
@@ -69,6 +69,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         }
 
         self.redirect_same_host_locators(&mut spdp_discovered_participant_data, from_addr)?;
+        self.redirect_observed_quic_locators(&mut spdp_discovered_participant_data)?;
 
         let participant = self.get_upgraded_participant()?;
 
@@ -195,6 +196,32 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         spdp_discovered_participant_data.set_metatraffic_unicast_locator_list(metatraffic);
         spdp_discovered_participant_data.set_default_unicast_locator_list(default);
 
+        Ok(())
+    }
+
+    /// Give a peer heard over QUIC without a QUIC listener a reply locator in
+    /// both unicast lists, so it is answered over the connection it opened.
+    fn redirect_observed_quic_locators(
+        &self,
+        spdp_discovered_participant_data: &mut SPDPDiscoveredParticipantData,
+    ) -> RtpsResult<()> {
+        let participant = self.get_upgraded_participant()?;
+        let remote_prefix = spdp_discovered_participant_data.participant_guid().prefix();
+        let Some(source) = participant.quic_source(remote_prefix) else {
+            return Ok(());
+        };
+
+        let metatraffic = observed_quic_locators(
+            spdp_discovered_participant_data.metatraffic_unicast_locator_list(),
+            source,
+        );
+        let default = observed_quic_locators(
+            spdp_discovered_participant_data.default_unicast_locator_list(),
+            source,
+        );
+
+        spdp_discovered_participant_data.set_metatraffic_unicast_locator_list(metatraffic);
+        spdp_discovered_participant_data.set_default_unicast_locator_list(default);
         Ok(())
     }
 

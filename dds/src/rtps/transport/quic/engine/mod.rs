@@ -41,6 +41,8 @@ pub(crate) struct EngineSettings {
     pub connect_timeout: Duration,
     pub dial_retry_interval: Option<Duration>,
     pub send_queue_bytes: usize,
+    /// `false` for a participant without a listener: incoming handshakes are refused.
+    pub accept_connections: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +284,7 @@ impl QuicEngine {
             connect_timeout_ms: settings.connect_timeout.as_millis() as u64,
             dial_retry_interval_ms: millis(settings.dial_retry_interval),
             send_queue_bytes: settings.send_queue_bytes as u64,
+            accept_connections: settings.accept_connections,
         };
         let credentials = CCredentials::new(&credentials);
         let host = host_callbacks(host);
@@ -313,6 +316,27 @@ impl QuicEngine {
         key: StreamKey,
         data: &[u8],
     ) -> io::Result<()> {
+        self.stream_call(self.raw.entries.send_stream, addr, key, data)
+    }
+
+    /// Never dials: answers over the connection the peer at `addr` opened,
+    /// failing with `NotConnected` while there is none.
+    pub(crate) fn reply_stream(
+        &self,
+        addr: SocketAddr,
+        key: StreamKey,
+        data: &[u8],
+    ) -> io::Result<()> {
+        self.stream_call(self.raw.entries.reply_stream, addr, key, data)
+    }
+
+    fn stream_call(
+        &self,
+        entry: abi::StreamCall,
+        addr: SocketAddr,
+        key: StreamKey,
+        data: &[u8],
+    ) -> io::Result<()> {
         let key = match key {
             StreamKey::Discovery => {
                 abi::StreamKey { kind: abi::STREAM_DISCOVERY, writer_id: [0; 4] }
@@ -322,14 +346,7 @@ impl QuicEngine {
         };
         let mut error = no_error();
         let rc = unsafe {
-            (self.raw.entries.send_stream)(
-                self.raw.ptr.as_ptr(),
-                &c_addr(addr),
-                &key,
-                data.as_ptr(),
-                data.len(),
-                &mut error,
-            )
+            entry(self.raw.ptr.as_ptr(), &c_addr(addr), &key, data.as_ptr(), data.len(), &mut error)
         };
         outcome(rc, &error)
     }
@@ -441,6 +458,7 @@ fn failure(rc: i32, error: &abi::Error) -> io::Error {
                 abi::KIND_ADDR_IN_USE => io::ErrorKind::AddrInUse,
                 abi::KIND_CONNECTION_ABORTED => io::ErrorKind::ConnectionAborted,
                 abi::KIND_UNSUPPORTED => io::ErrorKind::Unsupported,
+                abi::KIND_NOT_CONNECTED => io::ErrorKind::NotConnected,
                 _ => io::ErrorKind::Other,
             };
             io::Error::new(kind, read_message(&error.message))
