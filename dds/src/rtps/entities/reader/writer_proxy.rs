@@ -560,10 +560,15 @@ impl WriterProxy {
     /// Advances past `first_available_seq_num` and forgets what is below it, reporting nothing.
     fn drop_changes_below(&mut self, first_available_seq_num: SequenceNumber) {
         self.expected_sn = max(self.expected_sn, first_available_seq_num);
-        let kept = self.changes_from_writer.split_off(&first_available_seq_num);
-        let dropped = std::mem::replace(&mut self.changes_from_writer, kept);
-        self.incomplete_fragmented -=
-            dropped.values().filter(|c| Self::is_incomplete_fragmented(c)).count();
+        // Pops from the front instead of `split_off`, which allocates new tree nodes on every
+        // call -- and this runs on every heartbeat, usually with nothing or one entry to drop.
+        while let Some(entry) = self.changes_from_writer.first_entry() {
+            if *entry.key() >= first_available_seq_num {
+                break;
+            }
+            let removed = entry.remove();
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
+        }
     }
 
     /// Fold a heartbeat into the ledger and answer with everything an ACKNACK for it needs:

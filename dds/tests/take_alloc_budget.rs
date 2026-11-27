@@ -11,7 +11,9 @@ use int2dds::dcps::{
     core::time::Duration,
     domain::{domain_participant_factory::DomainParticipantFactory, qos::DomainParticipantQos},
     infrastructure::{
-        qos_policy::{HistoryQosPolicy, HistoryQosPolicyKind},
+        qos_policy::{
+            HistoryQosPolicy, HistoryQosPolicyKind, ReliabilityQosPolicy, ReliabilityQosPolicyKind,
+        },
         status::StatusMask,
     },
     publication::qos::{DataWriterQos, PublisherQos},
@@ -85,13 +87,26 @@ fn a_one_sample_take_allocates_at_most_three_times() {
     let reader = create_nokey_datareader(
         &participant,
         SubscriberQos::default(),
-        DataReaderQos { history, ..Default::default() },
+        DataReaderQos {
+            history,
+            // Reliable so a late sample cannot leave a counted take one short.
+            reliability: ReliabilityQosPolicy {
+                kind: ReliabilityQosPolicyKind::Reliable,
+                max_blocking_time: Duration { sec: 0, nanosec: 100_000_000 },
+            },
+            ..Default::default()
+        },
     );
     wait_for_reader_status(&reader, StatusMask::SUBSCRIPTION_MATCHED, Duration::from_seconds(2))
         .unwrap();
 
     let take = |expected: usize| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Every sample is acknowledged by the reliable reader before the counted take, so it
+        // sees exactly `expected` of them however late they arrive. Waiting with `read` would
+        // mark them read and make the take pay for read-state bookkeeping a listener's take
+        // never does.
+        writer.wait_for_acknowledgments(Duration::from_seconds(5)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let (samples, allocations) = counted(|| {
                 reader.take(
@@ -132,7 +147,6 @@ fn a_one_sample_take_allocates_at_most_three_times() {
             )
             .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let ten = take(10);
     // Only the snapshot and result vectors may grow; nothing per sample.
     assert!(ten <= one + 4, "ten samples allocated {ten} times against {one} for one");
