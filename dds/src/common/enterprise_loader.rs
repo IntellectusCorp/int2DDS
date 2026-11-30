@@ -269,6 +269,8 @@ fn resolve_entries(library: Library, path: &Path) -> Result<Enterprise, String> 
                 waker_release: entry!(_, b"int2dds_ee_quic_waker_release"),
                 send_stream: entry!(_, b"int2dds_ee_quic_send_stream"),
                 reply_stream: entry!(_, b"int2dds_ee_quic_reply_stream"),
+                route: entry!(_, b"int2dds_ee_quic_route"),
+                is_introduced: entry!(_, b"int2dds_ee_quic_is_introduced"),
                 disconnect_peer: entry!(_, b"int2dds_ee_quic_disconnect_peer"),
                 replace_credentials: entry!(_, b"int2dds_ee_quic_replace_credentials"),
                 recheck_peers: entry!(_, b"int2dds_ee_quic_recheck_peers"),

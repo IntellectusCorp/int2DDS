@@ -3,7 +3,7 @@
 //! This module defines `Locator` for identifying network endpoints in RTPS communication.
 //! Supports UDP and TCP transports with IPv4/IPv6 addressing, and shared memory. Locators specify both the
 //! transport type and network address for sending and receiving RTPS messages.
-use crate::dcps::topic::type_support::DdsType;
+use crate::{dcps::topic::type_support::DdsType, rtps::common::guid::GuidPrefix};
 
 use std::{
     collections::HashSet,
@@ -27,6 +27,7 @@ pub const LOCATOR_KIND_TCP_V6: i32 = 8; // LOCATOR_KIND_TCPv6 (RTPS standard)
 pub const LOCATOR_KIND_SHM: i32 = 16; // LOCATOR_KIND_SHM (Shared Memory)
 pub const LOCATOR_KIND_QUIC_V4: i32 = 32; // vendor-specific QUIC over IPv4
 pub const LOCATOR_KIND_QUIC_V4_REPLY: i32 = -32; // core-internal, never on the wire: answered over the peer's own connection
+pub const LOCATOR_KIND_QUIC_V4_ROUTED: i32 = -33; // core-internal, never on the wire: sent where the engine routes its owner
 pub const LOCATOR_PORT_INVALID: u32 = 0;
 
 pub const LOCATOR_ADDRESS_INVALID: [u8; 16] = [0; 16];
@@ -199,6 +200,16 @@ impl Locator {
         Self::new(LOCATOR_KIND_QUIC_V4_REPLY, port, address)
     }
 
+    /// Create a QUIC locator of a Bridge-introduced peer: `owner` in the first
+    /// 12 address bytes and the announced address after them, so the engine can
+    /// route it while `to_ip_v4_addr` and `port` still read what was announced.
+    pub fn from_quic_v4_routed(owner: GuidPrefix, ip_addr: Ipv4Addr, port: u32) -> Self {
+        let mut address = [0u8; 16];
+        address[0..12].copy_from_slice(&owner);
+        address[12..16].copy_from_slice(&ip_addr.octets());
+        Self::new(LOCATOR_KIND_QUIC_V4_ROUTED, port, address)
+    }
+
     /// Create a TCP locator from IPv6 address and port
     ///
     /// # Arguments
@@ -256,14 +267,27 @@ impl Locator {
     /// Check if this locator is a QUIC locator
     ///
     /// # Returns
-    /// `true` if kind is QUIC_V4 or QUIC_V4_REPLY, `false` otherwise
+    /// `true` if kind is QUIC_V4, QUIC_V4_REPLY or QUIC_V4_ROUTED, `false` otherwise
     pub fn is_quic(&self) -> bool {
-        self.kind == LOCATOR_KIND_QUIC_V4 || self.kind == LOCATOR_KIND_QUIC_V4_REPLY
+        matches!(
+            self.kind,
+            LOCATOR_KIND_QUIC_V4 | LOCATOR_KIND_QUIC_V4_REPLY | LOCATOR_KIND_QUIC_V4_ROUTED
+        )
     }
 
     /// Whether this QUIC locator is answered over the peer's connection rather than dialed.
     pub fn is_quic_reply(&self) -> bool {
         self.kind == LOCATOR_KIND_QUIC_V4_REPLY
+    }
+
+    /// Whether this QUIC locator is sent where the engine routes its owner.
+    pub fn is_quic_routed(&self) -> bool {
+        self.kind == LOCATOR_KIND_QUIC_V4_ROUTED
+    }
+
+    /// The participant a routed locator belongs to; `None` for any other kind.
+    pub fn routed_owner(&self) -> Option<GuidPrefix> {
+        self.is_quic_routed().then(|| self.address[..12].try_into().expect("12 bytes"))
     }
 
     /// Whether this locator names a transport address at all, as opposed to
@@ -283,6 +307,8 @@ impl Locator {
             "TCP"
         } else if self.is_quic_reply() {
             "QUIC-REPLY"
+        } else if self.is_quic_routed() {
+            "QUIC-ROUTED"
         } else if self.is_quic() {
             "QUIC"
         } else if self.is_udp() {
@@ -404,6 +430,40 @@ pub(crate) fn observed_quic_locators(locators: &[Locator], source: SocketAddr) -
     let mut redirected = locators.to_vec();
     redirected.push(Locator::from_quic_v4_reply(*source.ip(), u32::from(source.port())));
     redirected
+}
+
+/// Tag the QUIC locators of a Bridge-introduced peer with their owner. Those
+/// that `route` sends to an address already reached are dropped, since they
+/// would only send twice; other kinds stay where they were.
+pub(crate) fn routed_quic_locators(
+    owner: GuidPrefix,
+    locators: &[Locator],
+    route: impl Fn(SocketAddr) -> Option<SocketAddr>,
+) -> Vec<Locator> {
+    let mut routed_locators = Vec::new();
+    let mut seen: Vec<SocketAddr> = Vec::new();
+
+    for locator in locators {
+        let quic_routed = if locator.kind() == LOCATOR_KIND_QUIC_V4 {
+            Locator::from_quic_v4_routed(owner, locator.to_ip_v4_addr(), locator.port())
+        } else if locator.is_quic_routed() {
+            locator.clone()
+        } else {
+            routed_locators.push(locator.clone());
+            continue;
+        };
+
+        let announced = SocketAddr::from((quic_routed.to_ip_v4_addr(), quic_routed.port() as u16));
+        match route(announced) {
+            Some(addr) if seen.contains(&addr) => {}
+            Some(addr) => {
+                seen.push(addr);
+                routed_locators.push(quic_routed);
+            }
+            None => routed_locators.push(quic_routed),
+        }
+    }
+    routed_locators
 }
 
 impl std::fmt::Display for Locator {
@@ -726,5 +786,113 @@ mod tests {
         let source: SocketAddr = "[2001:db8::5]:40001".parse().unwrap();
 
         assert_eq!(observed_quic_locators(&announced, source), announced);
+    }
+
+    const OWNER: crate::rtps::common::guid::GuidPrefix = [0x01, 0x19, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1];
+    const B_PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+
+    fn b_lan() -> Locator {
+        Locator::from_quic_v4(Ipv4Addr::new(10, 0, 2, 2), 7410)
+    }
+
+    fn b_second_nic() -> Locator {
+        Locator::from_quic_v4(Ipv4Addr::new(172, 16, 0, 5), 7410)
+    }
+
+    fn routed(locator: &Locator) -> Locator {
+        Locator::from_quic_v4_routed(OWNER, locator.to_ip_v4_addr(), locator.port())
+    }
+
+    fn across_nats(_: SocketAddr) -> Option<SocketAddr> {
+        Some(SocketAddr::from((B_PUBLIC, 7410)))
+    }
+
+    fn same_nat(announced: SocketAddr) -> Option<SocketAddr> {
+        Some(announced)
+    }
+
+    #[test]
+    fn a_routed_locator_carries_its_owner_and_the_announced_address() {
+        let routed = Locator::from_quic_v4_routed(OWNER, Ipv4Addr::new(10, 0, 2, 2), 7410);
+
+        assert!(routed.is_quic());
+        assert!(routed.is_quic_routed());
+        assert!(!routed.is_quic_reply());
+        assert_eq!(routed.routed_owner(), Some(OWNER));
+        assert_eq!(routed.to_ip_v4_addr(), Ipv4Addr::new(10, 0, 2, 2));
+        assert_eq!(routed.port(), 7410);
+        assert_eq!(routed.kind_name(), "QUIC-ROUTED");
+        assert_ne!(routed, b_lan());
+    }
+
+    #[test]
+    fn only_a_routed_locator_has_an_owner() {
+        assert_eq!(b_lan().routed_owner(), None);
+        assert_eq!(reply_to_nat_mapping().routed_owner(), None);
+        assert!(!b_lan().is_quic_routed());
+        assert!(!reply_to_nat_mapping().is_quic_routed());
+    }
+
+    /// Behind another NAT every announced locator leads to the same public
+    /// mapping, so one locator is kept and the rest would only send twice.
+    #[test]
+    fn locators_that_route_to_one_address_collapse_to_the_first() {
+        let announced = vec![b_lan(), b_second_nic()];
+
+        assert_eq!(routed_quic_locators(OWNER, &announced, across_nats), vec![routed(&b_lan())]);
+    }
+
+    #[test]
+    fn locators_that_route_apart_are_all_kept() {
+        let announced = vec![b_lan(), b_second_nic()];
+
+        assert_eq!(
+            routed_quic_locators(OWNER, &announced, same_nat),
+            vec![routed(&b_lan()), routed(&b_second_nic())]
+        );
+    }
+
+    #[test]
+    fn locators_of_other_kinds_stay_where_they_were() {
+        let udp = Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(10, 0, 2, 2), 7400);
+        let tcp = Locator::from_tcp_v4(Ipv4Addr::new(10, 0, 2, 2), 7420);
+        let announced = vec![udp.clone(), b_lan(), tcp.clone(), b_second_nic()];
+
+        assert_eq!(
+            routed_quic_locators(OWNER, &announced, across_nats),
+            vec![udp, routed(&b_lan()), tcp]
+        );
+    }
+
+    #[test]
+    fn a_reply_locator_is_left_alone() {
+        let announced = vec![reply_to_nat_mapping()];
+
+        assert_eq!(routed_quic_locators(OWNER, &announced, across_nats), announced);
+    }
+
+    #[test]
+    fn routing_routed_locators_again_changes_nothing() {
+        let announced = vec![b_lan(), b_second_nic()];
+        let once = routed_quic_locators(OWNER, &announced, across_nats);
+
+        assert_eq!(routed_quic_locators(OWNER, &once, across_nats), once);
+    }
+
+    /// No route yet says nothing about where they lead, so none is dropped;
+    /// sending to them is skipped until the peer is introduced again.
+    #[test]
+    fn locators_without_a_route_are_kept_and_not_collapsed() {
+        let announced = vec![b_lan(), b_second_nic()];
+
+        assert_eq!(
+            routed_quic_locators(OWNER, &announced, |_| None),
+            vec![routed(&b_lan()), routed(&b_second_nic())]
+        );
+    }
+
+    #[test]
+    fn an_empty_list_stays_empty() {
+        assert!(routed_quic_locators(OWNER, &[], across_nats).is_empty());
     }
 }

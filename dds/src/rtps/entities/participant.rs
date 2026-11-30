@@ -574,6 +574,24 @@ impl Participant {
         self.remote_quic_source.get(&remote_prefix).map(|entry| *entry)
     }
 
+    /// The locators `owner` announced, as the transport reaches them; as
+    /// announced until `init_logics` hands this participant its transport.
+    pub(crate) fn routed_locators(
+        &self,
+        owner: GuidPrefix,
+        locators: Vec<Locator>,
+    ) -> Vec<Locator> {
+        match self.transport.get() {
+            Some(transport) => transport.routed_locators(owner, locators),
+            None => locators,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transport_for_tests(&self, transport: Arc<dyn TransportPlugin>) {
+        let _ = self.transport.set(transport);
+    }
+
     /// Record the certificate identity this participant's GUID prefix is bound to.
     pub(crate) fn set_identity(&self, identity: [u8; IDENTITY_LEN]) {
         let _ = self.identity.set(identity);

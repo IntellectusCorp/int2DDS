@@ -1369,7 +1369,8 @@ impl SedpLogic {
     /// does, and no source address reaches this path. It does not have to:
     /// co-location was proven once from the participant's own announcement and
     /// holds for every endpoint behind it. The QUIC source seen from the
-    /// participant stands in the same way for a peer without a QUIC listener.
+    /// participant stands in the same way for a peer without a QUIC listener,
+    /// and the transport routes the locators of a peer the Bridge introduced.
     fn endpoint_unicast_locators(
         &self,
         announced: Vec<Locator>,
@@ -1394,10 +1395,11 @@ impl SedpLogic {
             announced
         };
 
-        match participant.quic_source(remote_prefix) {
+        let observed = match participant.quic_source(remote_prefix) {
             Some(source) => observed_quic_locators(&locators, source),
             None => locators,
-        }
+        };
+        participant.routed_locators(remote_prefix, observed)
     }
 
     fn handle_empty_locator_lists(
@@ -5457,7 +5459,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, nat_source());
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
@@ -5477,7 +5479,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, nat_source());
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply_to_nat_source()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![reply_to_nat_source()]);
@@ -5491,7 +5493,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, loopback_source);
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         let reply = vec![Locator::from_quic_v4_reply(Ipv4Addr::LOCALHOST, 40001)];
         assert_eq!(data.metatraffic_unicast_locator_list(), &reply);
@@ -5503,7 +5505,7 @@ mod tests {
         let (_participant, sedp_logic) = logic_for_reversal();
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         assert!(data.metatraffic_unicast_locator_list().is_empty());
         assert!(data.default_unicast_locator_list().is_empty());
@@ -5514,7 +5516,7 @@ mod tests {
         let (_participant, sedp_logic) = logic_for_reversal();
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
@@ -5528,7 +5530,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, loopback_source);
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.redirect_observed_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
     }
@@ -5602,6 +5604,189 @@ mod tests {
         assert_eq!(
             sedp_logic.endpoint_unicast_locators(announced, BEHIND_NAT),
             vec![Locator::from_quic_v4(Ipv4Addr::LOCALHOST, 7410)]
+        );
+    }
+
+    const INTRODUCED: [u8; 12] = [8u8; 12];
+
+    fn second_nic_quic_locator() -> Locator {
+        Locator::from_quic_v4(Ipv4Addr::new(172, 16, 0, 5), 7410)
+    }
+
+    fn routed_from(owner: GuidPrefix, locator: &Locator) -> Locator {
+        Locator::from_quic_v4_routed(owner, locator.to_ip_v4_addr(), locator.port())
+    }
+
+    /// Stands in for the QUIC transport: the Bridge introduced `INTRODUCED`,
+    /// which sits behind another NAT, so every locator it announced leads to
+    /// one public mapping.
+    struct RoutingTransport;
+
+    impl TransportPlugin for RoutingTransport {
+        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+        fn routed_locators(&self, owner: GuidPrefix, locators: Vec<Locator>) -> Vec<Locator> {
+            if owner != INTRODUCED {
+                return locators;
+            }
+            let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 7410);
+            crate::rtps::common::locator::routed_quic_locators(owner, &locators, |_| Some(public))
+        }
+    }
+
+    fn logic_with_a_bridge() -> (Arc<Participant>, SedpLogic) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport: Arc<dyn TransportPlugin> = Arc::new(RoutingTransport);
+        participant.set_transport_for_tests(transport.clone());
+        let sedp_logic = SedpLogic::new(participant.clone(), transport);
+        (participant, sedp_logic)
+    }
+
+    fn announced_by(prefix: GuidPrefix, locators: &[Locator]) -> SPDPDiscoveredParticipantData {
+        let mut data =
+            SPDPDiscoveredParticipantData::new(0, prefix, Participant::init_builtin_endpoints());
+        for locator in locators {
+            data.add_metatraffic_unicast_locator(locator.clone());
+            data.add_default_unicast_locator(locator.clone());
+        }
+        data
+    }
+
+    #[test]
+    fn a_transport_without_routes_leaves_locators_as_announced() {
+        let transport = CountingTransport::default();
+
+        assert_eq!(
+            transport.routed_locators(INTRODUCED, vec![private_quic_locator()]),
+            vec![private_quic_locator()]
+        );
+    }
+
+    #[test]
+    fn a_participant_without_a_transport_leaves_locators_as_announced() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+
+        assert_eq!(
+            participant.routed_locators(INTRODUCED, vec![private_quic_locator()]),
+            vec![private_quic_locator()]
+        );
+    }
+
+    /// Both unicast lists of an introduced peer are handed to the transport,
+    /// which here collapses two NICs behind one NAT into one routed locator.
+    #[test]
+    fn the_spdp_of_an_introduced_peer_is_routed_by_the_transport() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+        let mut data =
+            announced_by(INTRODUCED, &[private_quic_locator(), second_nic_quic_locator()]);
+
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+
+        let routed = vec![routed_from(INTRODUCED, &private_quic_locator())];
+        assert_eq!(data.metatraffic_unicast_locator_list(), &routed);
+        assert_eq!(data.default_unicast_locator_list(), &routed);
+    }
+
+    /// Routing does not wait on the QUIC source: the Bridge's introduction is
+    /// the evidence, not where the last message came from.
+    #[test]
+    fn the_spdp_of_an_introduced_peer_is_routed_before_it_is_heard_over_quic() {
+        let (_participant, sedp_logic) = logic_with_a_bridge();
+        let mut data = announced_by(INTRODUCED, &[private_quic_locator()]);
+
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+
+        assert_eq!(
+            data.metatraffic_unicast_locator_list(),
+            &vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_spdp_of_a_peer_nobody_introduced_is_kept_as_announced() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+        let mut data = announced_from_a_private_address();
+
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
+    }
+
+    /// An introduced peer without a listener is still answered over the
+    /// connection it opened: the reply locator is left to the reply path.
+    #[test]
+    fn the_spdp_of_an_introduced_dial_only_peer_keeps_its_reply_locator() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+        let mut data = announced_by(INTRODUCED, &[]);
+
+        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply_to_nat_source()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![reply_to_nat_source()]);
+    }
+
+    #[test]
+    fn the_endpoints_of_an_introduced_peer_are_routed_by_the_transport() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(
+                vec![private_quic_locator(), second_nic_quic_locator()],
+                INTRODUCED,
+            ),
+            vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_an_introduced_peer_are_routed_before_it_is_heard_over_quic() {
+        let (_participant, sedp_logic) = logic_with_a_bridge();
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], INTRODUCED),
+            vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_peer_nobody_introduced_are_left_as_announced() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], BEHIND_NAT),
+            vec![private_quic_locator()]
         );
     }
 

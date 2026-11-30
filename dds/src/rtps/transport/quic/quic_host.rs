@@ -3,12 +3,15 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use log::log;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{AlertDescription, CertificateError, Error, OtherError};
 
+use crate::rtps::common::guid::GuidPrefix;
+use crate::rtps::transport::peer_candidates::AnnounceTargets;
 use crate::rtps::transport::quic::engine::{
     ClosedConnection, Credentials, PeerRejection, PeerSide, PrivateKeyKind, QuicHost,
     RejectionKind, IDENTITY_LEN,
@@ -25,11 +28,19 @@ const CRYPTO_ERROR_BASE: u64 = 0x100;
 
 pub(crate) struct CoreQuicHost {
     policy: Arc<TlsPolicyHandle>,
+    announce_targets: Arc<Mutex<AnnounceTargets>>,
 }
 
 impl CoreQuicHost {
-    pub(crate) fn new(policy: Arc<TlsPolicyHandle>) -> Self {
-        Self { policy }
+    pub(crate) fn new(
+        policy: Arc<TlsPolicyHandle>,
+        announce_targets: Arc<Mutex<AnnounceTargets>>,
+    ) -> Self {
+        Self { policy, announce_targets }
+    }
+
+    fn announce_targets(&self) -> MutexGuard<'_, AnnounceTargets> {
+        self.announce_targets.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// `None` for a dialed peer whose server name is not a valid one.
@@ -114,6 +125,22 @@ impl QuicHost for CoreQuicHost {
             ),
         }
         true
+    }
+
+    /// Announced to from the next round on, over the connection being dialed.
+    fn peer_introduced(&self, _: &GuidPrefix, targets: &[SocketAddr]) {
+        let mut announce_targets = self.announce_targets();
+        for &target in targets {
+            announce_targets.confirm(target);
+        }
+    }
+
+    fn peer_left(&self, _: &GuidPrefix, targets: &[SocketAddr]) {
+        let now = Instant::now();
+        let mut announce_targets = self.announce_targets();
+        for &target in targets {
+            announce_targets.revoke(target, now);
+        }
     }
 }
 

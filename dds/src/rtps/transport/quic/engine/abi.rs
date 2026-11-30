@@ -136,6 +136,9 @@ pub(crate) struct Host {
     pub take_forged_peers: Option<unsafe extern "C" fn(*mut c_void, AddrVisitor, *mut c_void)>,
     pub identity_of: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8)>,
     pub report_tls_close: Option<unsafe extern "C" fn(*mut c_void, *const Closed) -> bool>,
+    pub peer_introduced:
+        Option<unsafe extern "C" fn(*mut c_void, *const u8, *const SockAddr, usize)>,
+    pub peer_left: Option<unsafe extern "C" fn(*mut c_void, *const u8, *const SockAddr, usize)>,
     pub release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -207,6 +210,8 @@ pub(crate) struct QuicEntries {
     pub waker_release: unsafe extern "C" fn(*mut Waker),
     pub send_stream: StreamCall,
     pub reply_stream: StreamCall,
+    pub route: unsafe extern "C" fn(*mut Engine, *const u8, *const SockAddr, *mut SockAddr) -> bool,
+    pub is_introduced: unsafe extern "C" fn(*mut Engine, *const u8) -> bool,
     pub disconnect_peer: unsafe extern "C" fn(*mut Engine, *const SockAddr),
     pub replace_credentials:
         unsafe extern "C" fn(*mut Engine, *const Credentials, *mut Error) -> i32,

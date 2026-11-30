@@ -15,6 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::common::enterprise_loader;
+use crate::rtps::common::guid::GuidPrefix;
 
 pub(crate) use abi::IDENTITY_LEN;
 
@@ -140,6 +141,13 @@ pub(crate) trait QuicHost: Send + Sync {
 
     /// Returns whether the close was a TLS refusal, which the host has reported.
     fn report_tls_close(&self, closed: &ClosedConnection<'_>) -> bool;
+
+    /// The Bridge introduced `prefix`; the engine is dialing it at `targets`.
+    /// Called with no engine lock held, and must not call back into the engine.
+    fn peer_introduced(&self, prefix: &GuidPrefix, targets: &[SocketAddr]);
+
+    /// The Bridge reported `prefix` gone; it was reached at `targets`.
+    fn peer_left(&self, prefix: &GuidPrefix, targets: &[SocketAddr]);
 }
 
 /// What a received message carries, told by the stream it arrived on.
@@ -328,6 +336,31 @@ impl QuicEngine {
         data: &[u8],
     ) -> io::Result<()> {
         self.stream_call(self.raw.entries.reply_stream, addr, key, data)
+    }
+
+    /// Where a send to `announced`, a locator the participant `prefix`
+    /// announced, goes; `None` unless the Bridge introduced it.
+    pub(crate) fn route(&self, prefix: &GuidPrefix, announced: SocketAddr) -> Option<SocketAddr> {
+        // Family 0 reads back as no address should the library report a route without writing one.
+        let mut out = abi::SockAddr { family: 0, port: 0, addr: [0; 16] };
+        let routed = unsafe {
+            (self.raw.entries.route)(
+                self.raw.ptr.as_ptr(),
+                prefix.as_ptr(),
+                &c_addr(announced),
+                &mut out,
+            )
+        };
+
+        if routed {
+            socket_addr(&out)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_introduced(&self, prefix: &GuidPrefix) -> bool {
+        unsafe { (self.raw.entries.is_introduced)(self.raw.ptr.as_ptr(), prefix.as_ptr()) }
     }
 
     fn stream_call(
@@ -578,6 +611,8 @@ fn host_callbacks(host: Arc<dyn QuicHost>) -> abi::Host {
         take_forged_peers: Some(take_forged_peers),
         identity_of: Some(identity_of),
         report_tls_close: Some(report_tls_close),
+        peer_introduced: Some(peer_introduced),
+        peer_left: Some(peer_left),
         release: Some(release_host),
     }
 }
@@ -676,6 +711,31 @@ unsafe extern "C" fn report_tls_close(ctx: *mut c_void, closed: *const abi::Clos
     })
 }
 
+unsafe fn targets_of(targets: *const abi::SockAddr, len: usize) -> Vec<SocketAddr> {
+    match targets.is_null() {
+        true => Vec::new(),
+        false => std::slice::from_raw_parts(targets, len).iter().filter_map(socket_addr).collect(),
+    }
+}
+
+unsafe extern "C" fn peer_introduced(
+    ctx: *mut c_void,
+    prefix: *const u8,
+    targets: *const abi::SockAddr,
+    targets_len: usize,
+) {
+    host(ctx).peer_introduced(&*prefix.cast::<GuidPrefix>(), &targets_of(targets, targets_len));
+}
+
+unsafe extern "C" fn peer_left(
+    ctx: *mut c_void,
+    prefix: *const u8,
+    targets: *const abi::SockAddr,
+    targets_len: usize,
+) {
+    host(ctx).peer_left(&*prefix.cast::<GuidPrefix>(), &targets_of(targets, targets_len));
+}
+
 unsafe extern "C" fn release_host(ctx: *mut c_void) {
     drop(Box::from_raw(ctx.cast::<Arc<dyn QuicHost>>()));
 }
@@ -731,5 +791,84 @@ mod tests {
         assert_eq!(RejectionKind::Revoked as i32, 4);
         assert_eq!(RejectionKind::Other as i32, 15);
         assert_eq!(RejectionKind::General as i32, 16);
+    }
+
+    const B: GuidPrefix = [0x01, 0x19, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1];
+
+    type Calls = std::sync::Mutex<Vec<(GuidPrefix, Vec<SocketAddr>)>>;
+
+    #[derive(Default)]
+    struct RecordingHost {
+        introduced: Calls,
+        left: Calls,
+    }
+
+    impl QuicHost for RecordingHost {
+        fn verify_peer(
+            &self,
+            _: PeerSide,
+            _: &[&[u8]],
+            _: Option<&str>,
+        ) -> Result<(), PeerRejection> {
+            Ok(())
+        }
+        fn recheck_peer(&self, _: SocketAddr, _: PeerSide, _: &[&[u8]], _: Option<&str>) -> bool {
+            true
+        }
+        fn policy_generation(&self) -> u64 {
+            0
+        }
+        fn take_forged_peers(&self) -> Vec<SocketAddr> {
+            Vec::new()
+        }
+        fn identity_of(&self, _: &[u8]) -> [u8; IDENTITY_LEN] {
+            [0; IDENTITY_LEN]
+        }
+        fn report_tls_close(&self, _: &ClosedConnection<'_>) -> bool {
+            false
+        }
+        fn peer_introduced(&self, prefix: &GuidPrefix, targets: &[SocketAddr]) {
+            self.introduced.lock().unwrap().push((*prefix, targets.to_vec()));
+        }
+        fn peer_left(&self, prefix: &GuidPrefix, targets: &[SocketAddr]) {
+            self.left.lock().unwrap().push((*prefix, targets.to_vec()));
+        }
+    }
+
+    fn targets() -> Vec<SocketAddr> {
+        vec!["203.0.113.1:7410".parse().unwrap(), "10.0.2.2:7410".parse().unwrap()]
+    }
+
+    /// The library calls back through the table the core handed it; the
+    /// callback must reach the host with the prefix and addresses intact.
+    #[test]
+    fn the_bridge_callbacks_reach_the_host_through_the_abi() {
+        let host = Arc::new(RecordingHost::default());
+        let callbacks = host_callbacks(host.clone());
+        let c_targets: Vec<abi::SockAddr> = targets().into_iter().map(c_addr).collect();
+
+        unsafe {
+            let introduced = callbacks.peer_introduced.expect("set");
+            introduced(callbacks.ctx, B.as_ptr(), c_targets.as_ptr(), c_targets.len());
+            let left = callbacks.peer_left.expect("set");
+            left(callbacks.ctx, B.as_ptr(), c_targets.as_ptr(), c_targets.len());
+            callbacks.release.expect("set")(callbacks.ctx);
+        }
+
+        assert_eq!(*host.introduced.lock().unwrap(), vec![(B, targets())]);
+        assert_eq!(*host.left.lock().unwrap(), vec![(B, targets())]);
+    }
+
+    #[test]
+    fn an_introduction_without_addresses_reaches_the_host() {
+        let host = Arc::new(RecordingHost::default());
+        let callbacks = host_callbacks(host.clone());
+
+        unsafe {
+            callbacks.peer_introduced.expect("set")(callbacks.ctx, B.as_ptr(), ptr::null(), 0);
+            callbacks.release.expect("set")(callbacks.ctx);
+        }
+
+        assert_eq!(*host.introduced.lock().unwrap(), vec![(B, Vec::new())]);
     }
 }

@@ -13,7 +13,8 @@ use std::time::Instant;
 use log::{debug, info};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::rtps::common::locator::{is_same_host, Locator};
+use crate::rtps::common::guid::GuidPrefix;
+use crate::rtps::common::locator::{is_same_host, routed_quic_locators, Locator};
 use crate::rtps::messages::submessage_id::SubmessageId;
 use crate::rtps::messages::traffic_class::first_endpoint_submessage;
 use crate::rtps::transport::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
@@ -46,7 +47,7 @@ pub(crate) struct QuicTransportPlugin {
 
     /// Where announcements go, and how that list settles as peers answer or
     /// fail to.
-    announce_targets: Mutex<AnnounceTargets>,
+    announce_targets: Arc<Mutex<AnnounceTargets>>,
 
     /// Addresses already named by `report_unreachable_peer`, so one
     /// misconfigured peer is reported once instead of every announcement.
@@ -127,7 +128,7 @@ impl QuicTransportPlugin {
 
         let port_manager = quic_config.port_manager;
         let dial_gate = DialGate::new(&peers, None, Self::domain_block(domain_id, &port_manager));
-        let announce_targets = Mutex::new(AnnounceTargets::new(
+        let announce_targets = Arc::new(Mutex::new(AnnounceTargets::new(
             candidates(
                 &peers,
                 |index| port_manager.calculate_quic_physical_port(domain_id, index).ok(),
@@ -135,7 +136,7 @@ impl QuicTransportPlugin {
             ),
             Some(PEER_PRUNE_DELAY),
             Instant::now(),
-        ));
+        )));
 
         let Some(tls_config) = tls_config else {
             return Err(io::Error::new(
@@ -172,7 +173,7 @@ impl QuicTransportPlugin {
                 accept_connections: !dial_only,
             },
             credentials,
-            Arc::new(CoreQuicHost::new(Arc::clone(&tls_policy))),
+            Arc::new(CoreQuicHost::new(Arc::clone(&tls_policy), Arc::clone(&announce_targets))),
         )?;
         let listener_port = engine.local_port();
 
@@ -403,6 +404,10 @@ impl QuicTransportPlugin {
 
     /// Record that a participant lives at `addr`, so announcements keep going
     /// there and the address is never given up on.
+    fn destination(&self, locator: &Locator) -> Option<SocketAddr> {
+        quic_destination(locator, |owner, announced| self.engine.route(&owner, announced))
+    }
+
     fn note_participant_at(&self, addr: SocketAddr) {
         match self.announce_targets.lock() {
             Ok(mut targets) => targets.confirm(addr),
@@ -487,8 +492,10 @@ impl TransportPlugin for QuicTransportPlugin {
                 if !locator.is_quic() {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, locator.kind_name()));
                 }
-                let addr =
-                    SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
+                let Some(addr) = self.destination(locator) else {
+                    debug!("[QuicTransportPlugin] skip {locator}: its owner has no route");
+                    return Ok(());
+                };
                 let key = match target {
                     SendTarget::UserData(_) => user_stream_key(data),
                     _ => StreamKey::Discovery,
@@ -498,7 +505,8 @@ impl TransportPlugin for QuicTransportPlugin {
                 if locator.is_quic_reply() {
                     return self.reply(addr, key, data);
                 }
-                if !self.should_dial(&addr) {
+                // A route is the Bridge's word for the address, so it needs no gate.
+                if !locator.is_quic_routed() && !self.should_dial(&addr) {
                     debug!("[QuicTransportPlugin] skip non-initial-peer locator {}", addr);
                     self.report_unreachable_peer(&addr);
                     return Ok(());
@@ -523,6 +531,15 @@ impl TransportPlugin for QuicTransportPlugin {
     /// list, and a confirmed address is announced to on every round.
     fn announces_to_each_known_peer(&self) -> bool {
         true
+    }
+
+    /// Only a peer the Bridge introduced is routed; initial and reply peers keep
+    /// what they announced.
+    fn routed_locators(&self, owner: GuidPrefix, locators: Vec<Locator>) -> Vec<Locator> {
+        if !self.engine.is_introduced(&owner) {
+            return locators;
+        }
+        routed_quic_locators(owner, &locators, |announced| self.engine.route(&owner, announced))
     }
 
     fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
@@ -573,7 +590,9 @@ impl TransportPlugin for QuicTransportPlugin {
             if !locator.is_quic() {
                 continue;
             }
-            let addr = SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
+            let Some(addr) = self.destination(locator) else {
+                continue;
+            };
             if !seen.contains(&addr) {
                 seen.push(addr);
                 let now = Instant::now();
@@ -655,6 +674,19 @@ fn user_stream_key(data: &[u8]) -> StreamKey {
     match first_endpoint_submessage(data) {
         Some((SubmessageId::ACKNACK | SubmessageId::NACK_FRAG, _)) | None => StreamKey::Control,
         Some((_, writer_id)) => StreamKey::Writer(writer_id),
+    }
+}
+
+/// Where a QUIC locator is reached: its own address, or for a routed one
+/// wherever `route` sends its owner; `None` when the owner has no route.
+fn quic_destination(
+    locator: &Locator,
+    route: impl FnOnce(GuidPrefix, SocketAddr) -> Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    let announced = SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
+    match locator.routed_owner() {
+        Some(owner) => route(owner, announced),
+        None => Some(announced),
     }
 }
 
@@ -799,6 +831,170 @@ mod tests {
             cfg,
         )
         .expect("plugin")
+    }
+
+    /// The library's answer reaches the core through the route ABI: a peer
+    /// nobody introduced has no route and is not introduced.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn the_engine_reports_no_route_for_a_peer_nobody_introduced() {
+        let tls = tls_from(&generate_certs());
+        let plugin = make_plugin(91, 3, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let nobody = [0x01, 0x19, 9, 9, 9, 9, 9, 9, 0, 0, 0, 1];
+
+        assert!(!plugin.engine.is_introduced(&nobody));
+        assert_eq!(plugin.engine.route(&nobody, "10.0.2.2:7410".parse().unwrap()), None);
+    }
+
+    /// Only a peer the Bridge introduced is routed; any other keeps what it
+    /// announced, so initial peers and reply peers take their usual paths.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn the_locators_of_a_peer_nobody_introduced_are_left_as_announced() {
+        let tls = tls_from(&generate_certs());
+        let plugin = make_plugin(91, 4, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let nobody = [0x01, 0x19, 9, 9, 9, 9, 9, 9, 0, 0, 0, 1];
+        let announced = vec![
+            Locator::from_quic_v4(Ipv4Addr::new(10, 0, 2, 2), 7410),
+            Locator::from_quic_v4(Ipv4Addr::new(172, 16, 0, 5), 7410),
+        ];
+
+        assert_eq!(plugin.routed_locators(nobody, announced.clone()), announced);
+    }
+
+    const ROUTED_OWNER: GuidPrefix = [0x01, 0x19, 8, 8, 8, 8, 8, 8, 0, 0, 0, 1];
+
+    fn announced_addr() -> SocketAddr {
+        "10.0.2.2:7410".parse().unwrap()
+    }
+
+    fn public_addr() -> SocketAddr {
+        "203.0.113.1:7410".parse().unwrap()
+    }
+
+    fn routed_locator(owner: GuidPrefix, addr: SocketAddr) -> Locator {
+        let SocketAddr::V4(addr) = addr else { panic!("an IPv4 address") };
+        Locator::from_quic_v4_routed(owner, *addr.ip(), u32::from(addr.port()))
+    }
+
+    use crate::rtps::transport::quic::engine::QuicHost as _;
+
+    fn bridge_host() -> (CoreQuicHost, Arc<Mutex<AnnounceTargets>>) {
+        let tls = tls_from(&generate_certs());
+        let policy = Arc::new(TlsPolicyHandle::new(&tls).expect("policy"));
+        // No delay, so a target that is only a guess again is dropped at once.
+        let targets = Arc::new(Mutex::new(AnnounceTargets::new(
+            Vec::new(),
+            Some(Duration::ZERO),
+            Instant::now(),
+        )));
+        (CoreQuicHost::new(policy, Arc::clone(&targets)), targets)
+    }
+
+    /// An introduced peer is announced to on every round, over the
+    /// connection the engine is already dialing.
+    #[test]
+    fn an_introduced_peer_is_announced_to() {
+        let (host, targets) = bridge_host();
+
+        host.peer_introduced(&ROUTED_OWNER, &[public_addr()]);
+
+        let now = Instant::now();
+        assert_eq!(targets.lock().unwrap().due(now), vec![public_addr()]);
+        assert_eq!(targets.lock().unwrap().due(now), vec![public_addr()], "every round");
+    }
+
+    #[test]
+    fn a_peer_that_left_is_no_longer_announced_to() {
+        let (host, targets) = bridge_host();
+        host.peer_introduced(&ROUTED_OWNER, &[public_addr()]);
+
+        host.peer_left(&ROUTED_OWNER, &[public_addr()]);
+
+        assert!(targets.lock().unwrap().due(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn every_address_of_an_introduced_peer_is_announced_to() {
+        let (host, targets) = bridge_host();
+        let hosts = [announced_addr(), "172.16.0.5:7410".parse().unwrap()];
+
+        host.peer_introduced(&ROUTED_OWNER, &hosts);
+
+        let mut due = targets.lock().unwrap().due(Instant::now());
+        due.sort();
+        let mut expected = hosts.to_vec();
+        expected.sort();
+        assert_eq!(due, expected);
+    }
+
+    #[test]
+    fn a_quic_locator_is_reached_at_its_own_address() {
+        let locator = Locator::from_quic_v4(Ipv4Addr::new(10, 0, 2, 2), 7410);
+
+        assert_eq!(
+            quic_destination(&locator, |_, _| panic!("no route is asked for")),
+            Some(announced_addr())
+        );
+    }
+
+    #[test]
+    fn a_reply_locator_is_reached_at_its_own_address() {
+        let locator = reply_locator_to(announced_addr());
+
+        assert_eq!(
+            quic_destination(&locator, |_, _| panic!("no route is asked for")),
+            Some(announced_addr())
+        );
+    }
+
+    #[test]
+    fn a_routed_locator_is_reached_where_its_owner_is_routed() {
+        let locator = routed_locator(ROUTED_OWNER, announced_addr());
+        let mut asked = None;
+
+        let destination = quic_destination(&locator, |owner, announced| {
+            asked = Some((owner, announced));
+            Some(public_addr())
+        });
+
+        assert_eq!(destination, Some(public_addr()));
+        assert_eq!(asked, Some((ROUTED_OWNER, announced_addr())), "asked with what was announced");
+    }
+
+    #[test]
+    fn a_routed_locator_without_a_route_has_no_destination() {
+        let locator = routed_locator(ROUTED_OWNER, announced_addr());
+
+        assert_eq!(quic_destination(&locator, |_, _| None), None);
+    }
+
+    /// A routed locator whose owner has no route left is skipped, not dialed at
+    /// what it announced: that private address is not reachable from here.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_send_to_a_routed_locator_without_a_route_dials_nothing() {
+        let tls = tls_from(&generate_certs());
+        let plugin = make_plugin(91, 5, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let routed = routed_locator(ROUTED_OWNER, "127.0.0.1:7410".parse().unwrap());
+
+        plugin.send(&numbered(&plugin, 1, 64), &SendTarget::UserData(&routed)).expect("skipped");
+
+        assert_eq!(plugin.engine.stats().dial_attempts, 0);
+    }
+
+    /// Disconnecting a routed locator never touches a connection at the address
+    /// it announced, which may belong to another participant.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn disconnecting_a_routed_locator_without_a_route_keeps_other_connections() {
+        let pair = ReplyPair::connected();
+        assert_eq!(pair.client.engine.stats().outbound_connections, 1);
+
+        pair.client.disconnect_peer(&[routed_locator(ROUTED_OWNER, addr_of(&pair.server))]);
+
+        assert_eq!(pair.client.engine.stats().outbound_connections, 1);
+        pair.stop();
     }
 
     #[test]

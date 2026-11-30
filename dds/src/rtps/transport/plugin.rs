@@ -188,6 +188,12 @@ pub(crate) trait TransportPlugin: Send + Sync {
         false
     }
 
+    /// The locators the remote participant `owner` announced, as this transport
+    /// reaches them. Most transports send where a peer announced.
+    fn routed_locators(&self, _owner: GuidPrefix, locators: Vec<Locator>) -> Vec<Locator> {
+        locators
+    }
+
     /// Take ownership of the discovery multicast message source.
     ///
     /// Returns `None` if the transport does not support multicast (e.g., TCP).

@@ -69,7 +69,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         }
 
         self.redirect_same_host_locators(&mut spdp_discovered_participant_data, from_addr)?;
-        self.redirect_observed_quic_locators(&mut spdp_discovered_participant_data)?;
+        self.resolve_quic_locators(&mut spdp_discovered_participant_data)?;
 
         let participant = self.get_upgraded_participant()?;
 
@@ -199,26 +199,28 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         Ok(())
     }
 
-    /// Give a peer heard over QUIC without a QUIC listener a reply locator in
-    /// both unicast lists, so it is answered over the connection it opened.
-    fn redirect_observed_quic_locators(
+    /// Resolve both unicast lists for QUIC: a peer heard over QUIC without a
+    /// listener gains a reply locator, and the transport routes the locators of
+    /// a peer the Bridge introduced, heard yet or not.
+    fn resolve_quic_locators(
         &self,
         spdp_discovered_participant_data: &mut SPDPDiscoveredParticipantData,
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
         let remote_prefix = spdp_discovered_participant_data.participant_guid().prefix();
-        let Some(source) = participant.quic_source(remote_prefix) else {
-            return Ok(());
+        let source = participant.quic_source(remote_prefix);
+
+        let resolve = |announced: &[Locator]| {
+            let observed = match source {
+                Some(source) => observed_quic_locators(announced, source),
+                None => announced.to_vec(),
+            };
+            participant.routed_locators(remote_prefix, observed)
         };
 
-        let metatraffic = observed_quic_locators(
-            spdp_discovered_participant_data.metatraffic_unicast_locator_list(),
-            source,
-        );
-        let default = observed_quic_locators(
-            spdp_discovered_participant_data.default_unicast_locator_list(),
-            source,
-        );
+        let metatraffic =
+            resolve(spdp_discovered_participant_data.metatraffic_unicast_locator_list());
+        let default = resolve(spdp_discovered_participant_data.default_unicast_locator_list());
 
         spdp_discovered_participant_data.set_metatraffic_unicast_locator_list(metatraffic);
         spdp_discovered_participant_data.set_default_unicast_locator_list(default);
