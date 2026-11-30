@@ -114,6 +114,13 @@ pub(crate) fn decide_refresh_action(prev: RtpsDuration, new: RtpsDuration) -> Le
     }
 }
 
+// Whether data from a monitored writer must re-track it in the liveliness monitor. The monitor only
+// acts on lease expiry, which an infinite lease never reaches, and the writer is tracked when
+// matched; only a recovery from NOT_ALIVE needs re-tracking then.
+fn needs_retrack(was_not_alive: bool, lease_duration: crate::dcps::core::time::Duration) -> bool {
+    was_not_alive || !lease_duration.is_infinite()
+}
+
 // Remote writers this participant monitors, by participant prefix.
 type MonitoredWriters = FastDashMap<GuidPrefix, FastHashMap<Guid, WriterInfo>>;
 
@@ -1335,9 +1342,11 @@ impl WlpLogic {
                 }
 
                 // LivelinessMonitor Timer Update (re-track if removed after LOST)
-                if let Ok(monitor) = self.liveliness_monitor.lock() {
-                    if let Some(monitor) = monitor.as_ref() {
-                        monitor.track_writer(&writer_guid, lease_duration);
+                if needs_retrack(was_not_alive, lease_duration) {
+                    if let Ok(monitor) = self.liveliness_monitor.lock() {
+                        if let Some(monitor) = monitor.as_ref() {
+                            monitor.track_writer(&writer_guid, lease_duration);
+                        }
                     }
                 }
             }
@@ -1669,6 +1678,22 @@ mod tests {
             kind,
             lease_duration: DdsDuration::from_seconds(secs),
         })
+    }
+
+    #[test]
+    fn an_alive_infinite_writer_is_not_retracked() {
+        assert!(!needs_retrack(false, DdsDuration::infinite()));
+    }
+
+    #[test]
+    fn a_recovering_infinite_writer_is_retracked() {
+        assert!(needs_retrack(true, DdsDuration::infinite()));
+    }
+
+    #[test]
+    fn a_finite_writer_is_retracked_on_every_sample() {
+        assert!(needs_retrack(false, DdsDuration::from_seconds(1)));
+        assert!(needs_retrack(true, DdsDuration::from_seconds(1)));
     }
 
     #[test]
