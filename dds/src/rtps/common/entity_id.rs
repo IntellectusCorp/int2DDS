@@ -7,7 +7,7 @@
 use crate::dcps::topic::type_support::DdsType;
 use crate::rtps::common::entity_kind::EntityKind;
 
-#[derive(DdsType, PartialEq, Copy, Eq, PartialOrd, Ord, Hash)]
+#[derive(DdsType, PartialEq, Copy, Eq, PartialOrd, Ord)]
 #[dds_type(crate_path = "crate", no_partialeq)]
 pub struct EntityId {
     pub entity_key: [u8; 3],
@@ -180,5 +180,33 @@ impl std::fmt::Display for EntityId {
             "{:02x}{:02x}{:02x}{}",
             self.entity_key[0], self.entity_key[1], self.entity_key[2], self.entity_kind
         )
+    }
+}
+
+// One write instead of the derive's three: the receive path looks readers up by EntityId per sample.
+impl std::hash::Hash for EntityId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let key = self.entity_key;
+        state.write_u32(u32::from_ne_bytes([key[0], key[1], key[2], self.entity_kind.0]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtps::common::hash_probe::{probe, std_hash};
+
+    #[test]
+    fn an_entity_id_hashes_in_one_write() {
+        let probe = probe(&EntityId::new([1, 2, 3], EntityKind(4)));
+        assert_eq!(probe.writes, 1);
+        assert_eq!(probe.bytes, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn equal_entity_ids_hash_equal() {
+        let a = EntityId::new([9, 8, 7], EntityKind(6));
+        let b = EntityId::new([9, 8, 7], EntityKind(6));
+        assert_eq!(std_hash(&a), std_hash(&b));
     }
 }
