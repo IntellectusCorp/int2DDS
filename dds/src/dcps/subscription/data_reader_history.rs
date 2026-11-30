@@ -11,6 +11,7 @@
 //! - Ownership strength arbitration for exclusive ownership
 //! - TimeBasedFilter enforcement
 
+use crate::utils::hash::FastDashMap;
 use crate::utils::notify::{callback_handle, notify_user};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -18,7 +19,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use dashmap::DashMap;
 use log::{debug, error};
 
 use crate::{
@@ -85,7 +85,7 @@ pub(crate) struct DataReaderHistoryCache<Foo> {
     destination_order_kind: DestinationOrderQosPolicyKind,
     can_auto_remove: bool, // auto remove oldest changes when full
     ownership_kind: OwnershipQosPolicyKind,
-    owner_candidates: Arc<DashMap<InstanceHandle, BTreeSet<OwnershipInfo>>>, // Track valid writers per instance (includes writers that missed deadline or unregistered, not just strictly alive ones by Liveliness QoS)
+    owner_candidates: Arc<FastDashMap<InstanceHandle, BTreeSet<OwnershipInfo>>>, // Track valid writers per instance (includes writers that missed deadline or unregistered, not just strictly alive ones by Liveliness QoS)
     lifespan_timers: Arc<Mutex<HashMap<Guid, TimerId>>>, // writer_guid -> timer_id
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -653,7 +653,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderHistoryCache<Foo> {
             destination_order_kind,
             can_auto_remove: history_qos.kind != HistoryQosPolicyKind::KeepAll
                 || reliability_qos.kind == ReliabilityQosPolicyKind::BestEffort, // 2.2.3.18 - 3. If keep_all && resource limits reached, then the behavior will depend on the RELIABILITY QoS.
-            owner_candidates: Arc::new(DashMap::new()),
+            owner_candidates: Arc::new(FastDashMap::default()),
             ownership_kind,
             lifespan_timers: Arc::new(Mutex::new(HashMap::new())),
             status_callback: Arc::new(Mutex::new(None)),

@@ -25,6 +25,7 @@
 //! - **Conditions**: Read, query, and status conditions for event-driven reading
 //! - **Status Notifications**: Callbacks for data available, subscription matched, etc.
 
+use crate::utils::hash::FastHashMap;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::{
@@ -208,7 +209,7 @@ pub struct DataReader<Foo> {
     pub(crate) self_ref: Arc<Mutex<Option<Weak<DataReader<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
-    instance_infos: Arc<Mutex<HashMap<InstanceHandle, InstanceInfo>>>,
+    instance_infos: Arc<Mutex<FastHashMap<InstanceHandle, InstanceInfo>>>,
     read_samples: Arc<Mutex<HashMap<Guid, BTreeSet<SequenceNumber>>>>,
     topic: Option<Weak<Topic>>,
     content_filtered_topic: Option<Weak<ContentFilteredTopic>>,
@@ -965,7 +966,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
-    pub(crate) fn get_instance_infos(&self) -> DdsResult<HashMap<InstanceHandle, InstanceInfo>> {
+    pub(crate) fn get_instance_infos(
+        &self,
+    ) -> DdsResult<FastHashMap<InstanceHandle, InstanceInfo>> {
         match self.instance_infos.lock() {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1785,7 +1788,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     // Drain pending synthetic notifications matching the filters; clears flags.
     fn drain_pending_notifications(
         &self,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
         sample_states: &[SampleStateKind],
         view_states: &[ViewStateKind],
         instance_states: &[InstanceStateKind],
@@ -2124,7 +2127,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             read_conditions: Arc::new(Mutex::new(Vec::new())),
             self_ref: Arc::new(Mutex::new(None)),
             type_support: type_support.clone(),
-            instance_infos: Arc::new(Mutex::new(HashMap::new())),
+            instance_infos: Arc::new(Mutex::new(FastHashMap::default())),
             read_samples: Arc::new(Mutex::new(HashMap::new())),
             topic: topic_weak,
             content_filtered_topic: cft_weak,
@@ -3530,7 +3533,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        cached_instance_infos: Option<&HashMap<InstanceHandle, InstanceInfo>>,
+        cached_instance_infos: Option<&FastHashMap<InstanceHandle, InstanceInfo>>,
     ) -> DdsResult<DataSample<Foo>> {
         let owned_instance_infos;
         let instance_infos = match cached_instance_infos {
@@ -3550,7 +3553,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
     ) -> DdsResult<SampleInfo> {
         let has_valid_data = match change.kind() {
             ChangeKind::Alive | ChangeKind::AliveFiltered => true,

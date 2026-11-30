@@ -1,3 +1,4 @@
+use crate::utils::hash::{FastDashMap, FastHashMap};
 use dashmap::DashMap;
 use log::{debug, error, warn};
 
@@ -48,7 +49,6 @@ use crate::{
     utils::timer::{timer_handler::TimerHandler, timer_id::TimerId},
 };
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::{Duration as StdDuration, Instant},
 };
@@ -114,6 +114,9 @@ pub(crate) fn decide_refresh_action(prev: RtpsDuration, new: RtpsDuration) -> Le
     }
 }
 
+// Remote writers this participant monitors, by participant prefix.
+type MonitoredWriters = FastDashMap<GuidPrefix, FastHashMap<Guid, WriterInfo>>;
+
 #[derive(Clone)]
 pub(crate) struct WlpLogic {
     participant: Weak<Participant>,
@@ -122,7 +125,7 @@ pub(crate) struct WlpLogic {
     // Writers whose liveliness this participant asserts (local data writers).
     asserting_writers: Arc<DashMap<Guid, WriterInfo>>,
     // Writers whose liveliness this participant monitors and fans out to readers (matched writers).
-    monitored_writers: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+    monitored_writers: Arc<MonitoredWriters>,
     // Smallest lease among local Automatic writers.
     min_automatic_lease: Arc<Mutex<RtpsDuration>>,
     // Smallest lease among local ManualByParticipant writers.
@@ -139,7 +142,7 @@ impl WlpLogic {
             transport,
             timer_handler,
             asserting_writers: Arc::new(DashMap::new()),
-            monitored_writers: Arc::new(DashMap::new()),
+            monitored_writers: Arc::new(FastDashMap::default()),
             min_automatic_lease: Arc::new(Mutex::new(RtpsDuration::ZERO)),
             min_manual_lease: Arc::new(Mutex::new(RtpsDuration::ZERO)),
             liveliness_monitor: Arc::new(Mutex::new(None)),
@@ -309,7 +312,7 @@ impl WlpLogic {
         if let Some(mut writers) = self.monitored_writers.get_mut(&prefix) {
             writers.insert(writer_guid, writer_info);
         } else {
-            let mut new_map = HashMap::new();
+            let mut new_map = FastHashMap::default();
             new_map.insert(writer_guid, writer_info);
             self.monitored_writers.insert(prefix, new_map);
         }
@@ -1111,7 +1114,7 @@ impl WlpLogic {
         participant: Arc<Participant>,
         guid: Guid,
         asserting_writers: Arc<DashMap<Guid, WriterInfo>>,
-        monitored_writers: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+        monitored_writers: Arc<MonitoredWriters>,
     ) -> bool {
         // Each handler is a no-op when guid is absent from its own map.
         Self::mark_asserting_writer_lost(participant.clone(), guid, asserting_writers.clone());
@@ -1146,7 +1149,7 @@ impl WlpLogic {
     fn mark_monitored_writer_lost(
         participant: Arc<Participant>,
         guid: Guid,
-        remote_participants: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+        remote_participants: Arc<MonitoredWriters>,
     ) {
         log::debug!("[WLP] mark_monitored_writer_lost: guid={}", guid);
 
