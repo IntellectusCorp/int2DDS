@@ -352,10 +352,12 @@ assert_eq!(m.args[1], ("offset".to_string(), MarkerValue::Int(5)));
 ```
 
 Markers are emitted as plain comments (`//`, `#`, `<!-- -->`), never as doc comments, so they
-cannot change how any compiler or the `DdsType` derive treats the type. Three cases are
+cannot change how any compiler or the `DdsType` derive treats the type. Four cases are
 rewritten because the target's comment syntax cannot carry them, and each rewrite is reported
-on stderr: `--` inside an XML comment becomes `- -`, `\u` in a Java comment becomes `\ u`, and a
-C comment line ending in `\` (a line continuation) gets a `.` appended.
+on stderr: a line-terminator character inside a marker (a lone CR, U+0085, U+2028, U+2029)
+becomes a space in every output, `--` inside an XML comment becomes `- -`, `\u` in a Java
+comment becomes `\ u`, and a C comment line ending in `\` or the trigraph `??/` (a line
+continuation) gets a `.` appended.
 
 Non-ASCII marker text makes the generated files UTF-8. `javac` before JDK 18 and MSVC need to be
 told so (`javac -encoding UTF-8`, `cl /utf-8`) or they warn about unmappable characters.

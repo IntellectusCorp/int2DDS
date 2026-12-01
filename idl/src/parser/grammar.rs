@@ -278,12 +278,7 @@ impl Parser {
     // ---- Parsing ----
 
     fn parse_definition(&mut self) -> Result<Definition, ParseError> {
-        let mut comments = self.leading_comments();
-        // Collect annotations
-        let annotations = self.parse_annotations()?;
-        if !annotations.is_empty() {
-            comments.extend(self.leading_comments());
-        }
+        let (annotations, comments) = self.parse_annotations_with_comments()?;
 
         match self.peek() {
             Token::Module => {
@@ -317,6 +312,20 @@ impl Parser {
                 })
             }
         }
+    }
+
+    /// Annotations plus the marker lines leading them, sitting between them and following them.
+    fn parse_annotations_with_comments(
+        &mut self,
+    ) -> Result<(Vec<Annotation>, Vec<String>), ParseError> {
+        let mut comments = self.leading_comments();
+        let mut annotations = Vec::new();
+        while matches!(self.peek(), Token::At) {
+            self.advance();
+            annotations.push(self.parse_annotation()?);
+            comments.extend(self.leading_comments());
+        }
+        Ok((annotations, comments))
     }
 
     fn parse_annotations(&mut self) -> Result<Vec<Annotation>, ParseError> {
@@ -478,11 +487,7 @@ impl Parser {
     }
 
     fn parse_struct_member(&mut self) -> Result<StructMember, ParseError> {
-        let mut comments = self.leading_comments();
-        let annotations = self.parse_annotations()?;
-        if !annotations.is_empty() {
-            comments.extend(self.leading_comments());
-        }
+        let (annotations, comments) = self.parse_annotations_with_comments()?;
         let type_spec = self.parse_type_spec()?;
         let (name, type_spec) = self.parse_declarator(type_spec)?;
         self.expect(&Token::Semicolon)?;

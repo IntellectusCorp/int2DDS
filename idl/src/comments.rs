@@ -116,8 +116,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.pos += 1;
+        while let Some(c) = self.peek().filter(|c| c.is_whitespace()) {
+            self.pos += c.len_utf8();
         }
     }
 
@@ -199,21 +199,23 @@ impl<'a> Cursor<'a> {
         let text = &self.s[start..self.pos];
         let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
         let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        for (suffix, per_unit) in
+        let duration =
             [("ms", Duration::from_millis as fn(u64) -> Duration), ("s", Duration::from_secs)]
-        {
-            if let Some(n) = text.strip_suffix(suffix) {
-                if all_digits(n) {
-                    return Ok(MarkerValue::Duration(per_unit(n.parse().unwrap())));
-                }
-            }
-        }
-        let value = if let Some(hex) =
+                .into_iter()
+                .find_map(|(suffix, per_unit)| {
+                    let n = text.strip_suffix(suffix).filter(|n| all_digits(n))?;
+                    Some(n.parse().ok().map(|v| MarkerValue::Duration(per_unit(v))))
+                });
+        let value = if let Some(duration) = duration {
+            duration
+        } else if let Some(hex) =
             unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X"))
         {
-            i64::from_str_radix(hex, 16)
-                .ok()
-                .map(|v| if text.starts_with('-') { -v } else { v })
+            let sign = if text.starts_with('-') { "-" } else { "" };
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then(|| i64::from_str_radix(&format!("{sign}{hex}"), 16).ok())
+                .flatten()
                 .map(MarkerValue::Int)
         } else if all_digits(unsigned) {
             text.parse().ok().map(MarkerValue::Int)

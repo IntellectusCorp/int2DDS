@@ -56,21 +56,22 @@ impl CommentTarget {
     }
 }
 
-/// A comment line made safe for the target's comment syntax: `--` inside an XML comment,
-/// `\u` (unicode escape) in Java and a trailing `\` (line continuation) in C. Returns the line
-/// unchanged when nothing applies.
+/// A comment line made safe for the target's comment syntax: line-terminator characters in
+/// every target, `--` inside an XML comment, `\u` (unicode escape) in Java and a trailing `\`
+/// or `??/` (line continuation) in C. Returns the line unchanged when nothing applies.
 pub fn sanitize_comment(line: &str, target: CommentTarget) -> String {
+    let line = line.replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], " ");
     match target {
         CommentTarget::Xml => {
-            let mut s = line.to_string();
+            let mut s = line;
             while s.contains("--") {
                 s = s.replace("--", "- -");
             }
             s
         }
         CommentTarget::Java => line.replace("\\u", "\\ u"),
-        CommentTarget::C if line.ends_with('\\') => format!("{line}."),
-        _ => line.to_string(),
+        CommentTarget::C if line.ends_with('\\') || line.ends_with("??/") => format!("{line}."),
+        _ => line,
     }
 }
 
