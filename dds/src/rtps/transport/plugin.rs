@@ -194,6 +194,10 @@ pub(crate) trait TransportPlugin: Send + Sync {
         locators
     }
 
+    /// Called once the participant's GUID prefix is known, which is after the
+    /// transport is made. Only a transport configured with a Bridge acts on it.
+    fn register_bridge(&self, _prefix: GuidPrefix) {}
+
     /// Take ownership of the discovery multicast message source.
     ///
     /// Returns `None` if the transport does not support multicast (e.g., TCP).

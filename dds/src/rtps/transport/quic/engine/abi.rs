@@ -143,6 +143,19 @@ pub(crate) struct Host {
 }
 
 #[repr(C)]
+pub(crate) struct Bridge {
+    pub addr: SockAddr,
+    pub server_name: *const c_char,
+    pub domain: u32,
+    pub prefix: *const u8,
+    pub hosts: *const SockAddr,
+    pub hosts_len: usize,
+    pub name: *const c_char,
+    pub peers: *const *const c_char,
+    pub peers_len: usize,
+}
+
+#[repr(C)]
 pub(crate) struct Delivery {
     pub stream_kind: i32,
     pub locator_kind: i32,
@@ -217,4 +230,5 @@ pub(crate) struct QuicEntries {
         unsafe extern "C" fn(*mut Engine, *const Credentials, *mut Error) -> i32,
     pub recheck_peers: unsafe extern "C" fn(*mut Engine),
     pub stats: unsafe extern "C" fn(*mut Engine, *mut Stats) -> i32,
+    pub bridge_register: unsafe extern "C" fn(*mut Engine, *const Bridge, *mut Error) -> i32,
 }

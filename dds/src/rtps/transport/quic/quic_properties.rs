@@ -28,3 +28,14 @@ pub(crate) const PROP_QUIC_SEND_QUEUE_BYTES: &str = "int2dds.transport.QUICv4.se
 /// at once; one ACK then covers them all. Default `1`.
 pub(crate) const PROP_QUIC_ACK_ELICITING_THRESHOLD: &str =
     "int2dds.transport.QUICv4.ack_eliciting_threshold";
+/// int2DDS-Bridge to register with, `host:port` or `host` for port 7470. A
+/// name is resolved once, when the participant is created.
+pub(crate) const PROP_QUIC_BRIDGE: &str = "int2dds.transport.QUICv4.bridge";
+/// Name the Bridge's certificate is checked against. Defaults to the host in
+/// `bridge` when that is a name, else to `int2dds.tls.server_name`.
+pub(crate) const PROP_QUIC_BRIDGE_SERVER_NAME: &str = "int2dds.transport.QUICv4.bridge_server_name";
+/// What other participants' `bridge_peers` match this one by. Not unique.
+pub(crate) const PROP_QUIC_BRIDGE_NAME: &str = "int2dds.transport.QUICv4.bridge_name";
+/// Comma-separated names this participant meets through the Bridge; a trailing
+/// `*` matches any rest. Absent meets everyone in the domain who meets it back.
+pub(crate) const PROP_QUIC_BRIDGE_PEERS: &str = "int2dds.transport.QUICv4.bridge_peers";

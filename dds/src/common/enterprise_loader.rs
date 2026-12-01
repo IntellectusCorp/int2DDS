@@ -275,6 +275,7 @@ fn resolve_entries(library: Library, path: &Path) -> Result<Enterprise, String> 
                 replace_credentials: entry!(_, b"int2dds_ee_quic_replace_credentials"),
                 recheck_peers: entry!(_, b"int2dds_ee_quic_recheck_peers"),
                 stats: entry!(_, b"int2dds_ee_quic_stats"),
+                bridge_register: entry!(_, b"int2dds_ee_quic_bridge_register"),
             },
         };
         set_logger(Some(forward_log), log::max_level() as i32);

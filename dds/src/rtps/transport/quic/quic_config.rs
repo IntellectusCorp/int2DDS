@@ -44,6 +44,12 @@ pub(crate) struct QuicConfig {
     pub alpn: String,
     pub port_manager: PortManager,
     pub participant_id: Option<u32>,
+
+    /// The Bridge settings as written; `QuicTransportPlugin` resolves them.
+    pub bridge: Option<String>,
+    pub bridge_server_name: Option<String>,
+    pub bridge_name: Option<String>,
+    pub bridge_peers: Vec<String>,
 }
 
 impl TransportConfig for QuicConfig {
@@ -106,8 +112,27 @@ impl TransportConfig for QuicConfig {
             alpn: "int2dds-rtps".to_string(),
             port_manager,
             participant_id,
+            bridge: text(property, PROP_QUIC_BRIDGE),
+            bridge_server_name: text(property, PROP_QUIC_BRIDGE_SERVER_NAME),
+            bridge_name: text(property, PROP_QUIC_BRIDGE_NAME),
+            bridge_peers: property
+                .find_property(PROP_QUIC_BRIDGE_PEERS)
+                .map(|peers| {
+                    peers
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
+}
+
+/// A property's value, trimmed; `None` when absent or blank.
+fn text(property: &PropertyQosPolicy, name: &str) -> Option<String> {
+    property.find_property(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 impl Default for QuicConfig {
@@ -245,5 +270,32 @@ mod tests {
         let mut p = PropertyQosPolicy::default();
         p.add_property(PROP_QUIC_SO_RCVBUF, "not-a-number", false);
         assert_eq!(QuicConfig::from_property(&p, 0).so_rcvbuf, None);
+    }
+
+    #[test]
+    fn the_bridge_settings_are_read_as_written() {
+        let _env = clear_env();
+        let mut p = PropertyQosPolicy::default();
+        p.add_property(PROP_QUIC_BRIDGE, " bridge.example:7470 ", false);
+        p.add_property(PROP_QUIC_BRIDGE_SERVER_NAME, "bridge.example", false);
+        p.add_property(PROP_QUIC_BRIDGE_NAME, "robot-07", false);
+        p.add_property(PROP_QUIC_BRIDGE_PEERS, " control-*, ,camera-1 ", false);
+
+        let cfg = QuicConfig::from_property(&p, 0);
+        assert_eq!(cfg.bridge.as_deref(), Some("bridge.example:7470"));
+        assert_eq!(cfg.bridge_server_name.as_deref(), Some("bridge.example"));
+        assert_eq!(cfg.bridge_name.as_deref(), Some("robot-07"));
+        assert_eq!(cfg.bridge_peers, ["control-*", "camera-1"], "blank entries are dropped");
+    }
+
+    #[test]
+    fn without_bridge_settings_there_is_no_bridge() {
+        let _env = clear_env();
+        let mut p = PropertyQosPolicy::default();
+        p.add_property(PROP_QUIC_BRIDGE, "  ", false);
+
+        let cfg = QuicConfig::from_property(&p, 0);
+        assert_eq!(cfg.bridge, None, "a blank value counts as absent");
+        assert!(cfg.bridge_peers.is_empty());
     }
 }

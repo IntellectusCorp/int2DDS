@@ -4,8 +4,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::UdpSocket;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -25,11 +24,14 @@ use crate::rtps::transport::plugin::{
 };
 use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::quic::engine::{
-    Delivery, DeliverySink, EngineLoop, EngineSettings, EngineWaker, MessageKind, QuicEngine,
-    StreamKey, TransportSettings,
+    BridgeTarget, Delivery, DeliverySink, EngineLoop, EngineSettings, EngineWaker, MessageKind,
+    QuicEngine, StreamKey, TransportSettings,
 };
 use crate::rtps::transport::quic::quic_config::QuicConfig;
 use crate::rtps::transport::quic::quic_host::{credentials_from, CoreQuicHost};
+use crate::rtps::transport::quic::quic_properties::{
+    PROP_QUIC_BRIDGE, PROP_QUIC_BRIDGE_SERVER_NAME,
+};
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
 use crate::rtps::transport::tls::policy::TlsPolicyHandle;
 use crate::rtps::transport::tls::TlsConfig;
@@ -79,6 +81,9 @@ pub(crate) struct QuicTransportPlugin {
 
     tls_policy: Arc<TlsPolicyHandle>,
 
+    /// Registered with once the participant's GUID prefix is known.
+    bridge: Option<ResolvedBridge>,
+
     quic_config: QuicConfig,
 }
 
@@ -104,6 +109,15 @@ impl QuicTransportPlugin {
         // peers to dial it could do nothing at all, and with no listener it has
         // no address to publish, so both are refused before anything is bound.
         let dial_only = quic_config.bind_port == Some(0);
+        // A punch opens only when each side takes the other's dial.
+        if dial_only && quic_config.bridge.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "int2dds.transport.QUICv4.bind_port=0 runs no QUIC listener, so it cannot take \
+                 the dials a Bridge introduction punches through: drop bind_port=0 to use \
+                 int2dds.transport.QUICv4.bridge",
+            ));
+        }
         if dial_only && peers.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -118,7 +132,7 @@ impl QuicTransportPlugin {
                  int2dds.transport.QUICv4.public_address to announce",
             ));
         }
-        if peers.is_empty() {
+        if peers.is_empty() && quic_config.bridge.is_none() {
             info!(
                 "[QuicTransportPlugin] No QUIC initial peers (domain={domain_id}): this \
                  participant answers the peers that connect to it. Set int2dds.initial_peers \
@@ -146,6 +160,7 @@ impl QuicTransportPlugin {
             ));
         };
         let server_name = tls_config.server_name.clone();
+        let bridge = resolve_bridge(&quic_config, server_name.as_deref())?;
         let identity = tls_config.load_cert_chain()?.first().map(identity_from_cert);
 
         if !tls_config.verify_peer {
@@ -198,6 +213,7 @@ impl QuicTransportPlugin {
             listener: Mutex::new(Some(listener)),
             identity,
             tls_policy,
+            bridge,
             quic_config,
         })
     }
@@ -546,6 +562,34 @@ impl TransportPlugin for QuicTransportPlugin {
         self.advertised_quic_locators()
     }
 
+    /// Announces this participant's own QUIC addresses, as SPDP does. A refusal
+    /// is logged: the participant runs on, reaching only the peers it names.
+    fn register_bridge(&self, prefix: GuidPrefix) {
+        let Some(bridge) = &self.bridge else { return };
+        let hosts = self
+            .advertised_quic_locators()
+            .iter()
+            .map(|l| SocketAddr::new(IpAddr::V4(l.to_ip_v4_addr()), l.port() as u16))
+            .collect();
+        let target = BridgeTarget {
+            addr: bridge.addr,
+            server_name: bridge.server_name.clone(),
+            domain: self.domain_id,
+            prefix,
+            hosts,
+            name: bridge.name.clone(),
+            peers: bridge.peers.clone(),
+        };
+        if let Err(error) = self.engine.register_bridge(&target) {
+            log::error!(
+                "[QuicTransportPlugin] cannot register with the Bridge at {} \
+                 (domain={}): {error}",
+                bridge.addr,
+                self.domain_id
+            );
+        }
+    }
+
     fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
         self.advertised_quic_locators()
     }
@@ -675,6 +719,74 @@ fn user_stream_key(data: &[u8]) -> StreamKey {
         Some((SubmessageId::ACKNACK | SubmessageId::NACK_FRAG, _)) | None => StreamKey::Control,
         Some((_, writer_id)) => StreamKey::Writer(writer_id),
     }
+}
+
+/// The Bridge settings, resolved once when the participant is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedBridge {
+    pub addr: SocketAddr,
+    /// What the Bridge's certificate is checked against.
+    pub server_name: String,
+    pub name: Option<String>,
+    pub peers: Vec<String>,
+}
+
+/// The Bridge's port when `int2dds.transport.QUICv4.bridge` names none.
+pub(crate) const DEFAULT_BRIDGE_PORT: u16 = 7470;
+
+/// `None` without a Bridge. Fails with InvalidInput on an address that does
+/// not resolve to IPv4, or with no name to check the Bridge's certificate by.
+fn resolve_bridge(
+    config: &QuicConfig,
+    tls_server_name: Option<&str>,
+) -> io::Result<Option<ResolvedBridge>> {
+    let Some(setting) = config.bridge.as_deref() else { return Ok(None) };
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{PROP_QUIC_BRIDGE} = {setting:?}: {why}"),
+        )
+    };
+
+    // An address parses as one; anything else is a host name, its port after the last ':'.
+    let (host, port, by_name) = if let Ok(addr) = setting.parse::<SocketAddr>() {
+        (addr.ip().to_string(), addr.port(), false)
+    } else if let Ok(ip) = setting.parse::<IpAddr>() {
+        (ip.to_string(), DEFAULT_BRIDGE_PORT, false)
+    } else {
+        match setting.rsplit_once(':') {
+            Some((host, port)) => {
+                let port = port.parse().map_err(|_| invalid("the port is not a number"))?;
+                (host.to_string(), port, true)
+            }
+            None => (setting.to_string(), DEFAULT_BRIDGE_PORT, true),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("no host"));
+    }
+    let addr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| invalid(&e.to_string()))?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| invalid("no IPv4 address"))?;
+
+    let server_name = match (&config.bridge_server_name, by_name, tls_server_name) {
+        (Some(name), _, _) => name.clone(),
+        (None, true, _) => host,
+        (None, false, Some(name)) => name.to_string(),
+        (None, false, None) => {
+            return Err(invalid(&format!(
+                "set {PROP_QUIC_BRIDGE_SERVER_NAME} to the name on the Bridge's certificate"
+            )))
+        }
+    };
+    Ok(Some(ResolvedBridge {
+        addr,
+        server_name,
+        name: config.bridge_name.clone(),
+        peers: config.bridge_peers.clone(),
+    }))
 }
 
 /// Where a QUIC locator is reached: its own address, or for a routed one
@@ -2648,5 +2760,170 @@ mod tests {
         let seen = relaying.join().expect("relay thread");
         certs.remove();
         seen
+    }
+
+    fn bridge_config(bridge: &str) -> QuicConfig {
+        QuicConfig { bridge: Some(bridge.to_string()), ..QuicConfig::default() }
+    }
+
+    fn resolved(config: &QuicConfig, tls_server_name: Option<&str>) -> ResolvedBridge {
+        resolve_bridge(config, tls_server_name).expect("resolves").expect("a Bridge")
+    }
+
+    #[test]
+    fn without_a_bridge_setting_there_is_no_bridge() {
+        assert_eq!(resolve_bridge(&QuicConfig::default(), Some("localhost")).unwrap(), None);
+    }
+
+    /// An address names no certificate, so the one the participant checks
+    /// its peers by stands in.
+    #[test]
+    fn a_bridge_at_an_address_is_checked_by_the_tls_server_name() {
+        let bridge = resolved(&bridge_config("203.0.113.9:7000"), Some("dds.example"));
+        assert_eq!(bridge.addr, "203.0.113.9:7000".parse().unwrap());
+        assert_eq!(bridge.server_name, "dds.example");
+    }
+
+    #[test]
+    fn a_bridge_named_without_a_port_is_on_7470() {
+        let at_address = resolved(&bridge_config("203.0.113.9"), Some("dds.example"));
+        assert_eq!(at_address.addr, SocketAddr::from(([203, 0, 113, 9], DEFAULT_BRIDGE_PORT)));
+        let by_name = resolved(&bridge_config("localhost"), None);
+        assert_eq!(by_name.addr, SocketAddr::from(([127, 0, 0, 1], DEFAULT_BRIDGE_PORT)));
+    }
+
+    #[test]
+    fn a_bridge_by_name_is_resolved_once_and_checked_by_that_name() {
+        let bridge = resolved(&bridge_config("localhost:7000"), Some("dds.example"));
+        assert_eq!(bridge.addr, "127.0.0.1:7000".parse().unwrap());
+        assert_eq!(bridge.server_name, "localhost");
+    }
+
+    #[test]
+    fn an_explicit_bridge_server_name_wins() {
+        for setting in ["203.0.113.9:7000", "localhost:7000"] {
+            let config = QuicConfig {
+                bridge_server_name: Some("bridge.example".to_string()),
+                ..bridge_config(setting)
+            };
+            assert_eq!(resolved(&config, Some("dds.example")).server_name, "bridge.example");
+        }
+    }
+
+    #[test]
+    fn a_bridge_at_an_address_with_no_name_to_check_is_refused() {
+        let error = resolve_bridge(&bridge_config("203.0.113.9:7000"), None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("bridge_server_name"), "{error}");
+    }
+
+    #[test]
+    fn a_bridge_that_does_not_resolve_to_ipv4_is_refused() {
+        for setting in ["no-such-host.invalid:7470", "203.0.113.9:port", "[::1]:7470", ":7470"] {
+            let error =
+                resolve_bridge(&bridge_config(setting), Some("dds.example")).expect_err(setting);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{setting}");
+            assert!(error.to_string().contains(setting), "names the setting: {error}");
+        }
+    }
+
+    #[test]
+    fn the_bridge_name_and_peers_pass_through() {
+        let config = QuicConfig {
+            bridge_name: Some("robot-07".to_string()),
+            bridge_peers: vec!["control-*".to_string()],
+            ..bridge_config("203.0.113.9:7000")
+        };
+        let bridge = resolved(&config, Some("dds.example"));
+        assert_eq!(bridge.name.as_deref(), Some("robot-07"));
+        assert_eq!(bridge.peers, ["control-*"]);
+    }
+
+    /// Refused before anything is bound, so no library is needed to see it.
+    #[test]
+    fn a_dial_only_participant_with_a_bridge_is_refused() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let cfg = QuicConfig {
+            bridge: Some("127.0.0.1:7470".to_string()),
+            ..dial_only_config("127.0.0.1:1".parse().unwrap())
+        };
+
+        let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
+            .err()
+            .expect("a participant that cannot take a punched dial is refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("bridge"), "{error}");
+        certs.remove();
+    }
+
+    #[test]
+    fn a_participant_with_an_unusable_bridge_setting_is_refused() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let cfg = QuicConfig {
+            bridge: Some("no-such-host.invalid".to_string()),
+            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+        };
+
+        let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
+            .err()
+            .expect("a Bridge that cannot be found fails the participant");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        certs.remove();
+    }
+
+    const OURS: GuidPrefix = [0x01, 0x19, 7, 7, 7, 7, 7, 7, 0, 0, 0, 1];
+
+    /// The core reaches the engine's Bridge client through the ABI: one dial,
+    /// which is no DDS connection. A silent socket stands in for the Bridge.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn registering_dials_the_bridge_through_the_engine() {
+        let tls = tls_from(&generate_certs());
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = QuicConfig {
+            bridge: Some(silent.local_addr().unwrap().to_string()),
+            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+        };
+        let plugin = make_plugin(91, 5, &tls, cfg);
+
+        plugin.register_bridge(OURS);
+
+        let stats = plugin.engine.stats();
+        assert_eq!(stats.dial_attempts, 1);
+        assert_eq!(stats.tracked_connections, 1);
+        assert_eq!(stats.outbound_connections, 0, "the Bridge's connection carries no DDS");
+    }
+
+    /// The engine refuses a second registration; the plugin logs it and runs on.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn registering_again_leaves_the_first_registration() {
+        let tls = tls_from(&generate_certs());
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let cfg = QuicConfig {
+            bridge: Some(silent.local_addr().unwrap().to_string()),
+            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+        };
+        let plugin = make_plugin(91, 6, &tls, cfg);
+
+        plugin.register_bridge(OURS);
+        plugin.register_bridge(OURS);
+
+        assert_eq!(plugin.engine.stats().dial_attempts, 1);
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn without_a_bridge_registering_does_nothing() {
+        let tls = tls_from(&generate_certs());
+        let plugin = make_plugin(91, 7, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+
+        plugin.register_bridge(OURS);
+
+        assert_eq!(plugin.engine.stats().dial_attempts, 0);
     }
 }

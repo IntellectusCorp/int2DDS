@@ -33,6 +33,19 @@ pub(crate) struct TransportSettings {
     pub alpn: String,
 }
 
+/// Where and as whom to register with int2DDS-Bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BridgeTarget {
+    pub addr: SocketAddr,
+    pub server_name: String,
+    pub domain: u32,
+    pub prefix: GuidPrefix,
+    /// The addresses this participant announces.
+    pub hosts: Vec<SocketAddr>,
+    pub name: Option<String>,
+    pub peers: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct EngineSettings {
     pub transport: TransportSettings,
@@ -380,6 +393,34 @@ impl QuicEngine {
         let mut error = no_error();
         let rc = unsafe {
             entry(self.raw.ptr.as_ptr(), &c_addr(addr), &key, data.as_ptr(), data.len(), &mut error)
+        };
+        outcome(rc, &error)
+    }
+
+    /// Dials the Bridge and registers there, once; what it then says reaches
+    /// the host through `peer_introduced` and `peer_left`.
+    pub(crate) fn register_bridge(&self, target: &BridgeTarget) -> io::Result<()> {
+        let c_text =
+            |text: &str| CString::new(text).map_err(|_| invalid("Bridge setting holds a NUL"));
+        let server_name = c_text(&target.server_name)?;
+        let name = target.name.as_deref().map(c_text).transpose()?;
+        let peers = target.peers.iter().map(|peer| c_text(peer)).collect::<io::Result<Vec<_>>>()?;
+        let peer_ptrs: Vec<*const c_char> = peers.iter().map(|peer| peer.as_ptr()).collect();
+        let hosts: Vec<abi::SockAddr> = target.hosts.iter().copied().map(c_addr).collect();
+        let bridge = abi::Bridge {
+            addr: c_addr(target.addr),
+            server_name: server_name.as_ptr(),
+            domain: target.domain,
+            prefix: target.prefix.as_ptr(),
+            hosts: hosts.as_ptr(),
+            hosts_len: hosts.len(),
+            name: name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
+            peers: peer_ptrs.as_ptr(),
+            peers_len: peer_ptrs.len(),
+        };
+        let mut error = no_error();
+        let rc = unsafe {
+            (self.raw.entries.bridge_register)(self.raw.ptr.as_ptr(), &bridge, &mut error)
         };
         outcome(rc, &error)
     }
