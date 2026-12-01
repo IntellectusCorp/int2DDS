@@ -911,10 +911,18 @@ fn emit_struct(
         out.push('\n');
     }
     out.push('\n');
+    for l in super::render_comments(&s.comments, "", super::CommentTarget::Java) {
+        out.push_str(&l);
+        out.push('\n');
+    }
     out.push_str(&format!("public final class {} implements IDdsType {{\n\n", class));
 
     // fields
     for m in &s.members {
+        for l in super::render_comments(&m.comments, "    ", super::CommentTarget::Java) {
+            out.push_str(&l);
+            out.push('\n');
+        }
         let ty = type_to_java(&m.resolved_type)?;
         let name = java_field_name(&m.name);
         match field_init(&m.resolved_type, model)? {

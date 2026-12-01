@@ -27,6 +27,8 @@ pub struct StructDef {
     pub base_type: Option<String>,
     pub members: Vec<StructMember>,
     pub annotations: Vec<Annotation>,
+    /// Leading `@name(...)` marker lines; empty unless parsed with `preserve_comments`.
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +36,8 @@ pub struct StructMember {
     pub name: String,
     pub type_spec: TypeSpec,
     pub annotations: Vec<Annotation>,
+    /// Leading `@name(...)` marker lines; empty unless parsed with `preserve_comments`.
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]

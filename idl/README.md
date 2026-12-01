@@ -189,6 +189,8 @@ OPTIONS:
                               files land flat in DIR)
     --string-bound <N>        Default unbounded string size in C (default: 256)
     --string-pointer          Use char* pointers for strings (OMG standard)
+    --preserve-comments       Keep the @name(key=value, ...) comment lines leading each
+                              struct and member in the generated code (default: off)
     --rpc <PATH>              Generate RPC types (includes base types + RPC infrastructure)
     --ros2                    Use ROS2-compatible DDS type naming (scope::dds_::Name_);
                               flat IDL infers the package from a <package>/msg/File.idl path
@@ -282,6 +284,81 @@ allocates with `malloc`, which matches the OMG IDL-to-C mapping. The header then
 `<stdlib.h>` and emits a `<Type>_init` helper that zeroes a struct and, for structs that own
 heap members, a `<Type>_cleanup` helper that frees them. `wstring` members stay fixed arrays
 in both modes.
+
+### `--preserve-comments`
+
+Copies the *marker* comment lines written directly above a `struct` and above each of its
+members into every generated target. A marker is a comment line of the form
+`@name(key=value, ...)`: a machine-readable note for a tool that reads the generated code or the
+`int2dds_idl` model, such as a PLC bridge or a data-dictionary generator. Description text next
+to a marker stays in the IDL only. The option is off by default; without it the output is
+byte-for-byte what earlier releases produced.
+
+```idl
+// Motor status
+// @dds(topic="motor/status")
+struct MotorStatus {
+    // Rotation speed (RPM)
+    // @modbus(table=input_register, offset=100, type=uint16, scale=0.1)
+    float speed_rpm;
+};
+```
+
+```rust,ignore
+// @dds(topic="motor/status")
+#[derive(DdsType)]
+pub struct MotorStatus {
+    // @modbus(table=input_register, offset=100, type=uint16, scale=0.1)
+    pub speed_rpm: f32,
+}
+```
+
+A marker is attached to the declaration that follows it when nothing but other comment lines
+and IDL annotations (`@key`, `@id`, ...) sit between them:
+
+- `//`, `///`, `/* */` and `/** */` are all accepted; delimiters and a leading `*` per line are
+  removed, the marker text is kept as written.
+- A blank line ends the attachment: a marker followed by a blank line is not emitted.
+- A comment on the same line as code (`short a; // ...`) is not emitted.
+- Markers on enums, unions, typedefs, modules, the file header, or before a closing `}` are
+  not emitted and never flow into the next struct. `#include` lines and file boundaries also
+  cut the attachment.
+
+#### Marker lines
+
+The generator does not interpret markers. Every line that starts with `@name(` is copied, so a
+mistake inside one is not reported by `int2dds-idl` and reaches the tool that reads it. The
+convention such tools share:
+
+- One marker per line, starting with `@`. A line that does not start with `@name(` is description
+  text and is never emitted; both kinds may be mixed freely above one declaration.
+- A value is an integer (`0x` hex accepted), a decimal, a bare identifier (`true`, `big`), a
+  double-quoted string (`\"` and `\\` escapes), or a duration written as an integer with `ms` or
+  `s` (`100ms`, `5s`).
+- A marker above a `struct` applies to the whole type; a marker above a member applies to that
+  member. Which names and keys exist is up to each tool, and a tool ignores markers it does not
+  know, so markers for several tools can share one IDL.
+
+`int2dds_idl::comments::parse_marker` splits one line into its name and `(key, value)` list. It
+returns `Ok(None)` for a description line and an error, with the column, for a line that starts
+like a marker but is malformed:
+
+```rust,ignore
+use int2dds_idl::comments::{parse_marker, MarkerValue};
+
+let m = parse_marker("@modbus(table=input_register, offset=5, scale=0.1)")?.unwrap();
+assert_eq!(m.name, "modbus");
+assert_eq!(m.args[1], ("offset".to_string(), MarkerValue::Int(5)));
+```
+
+Markers are emitted as plain comments (`//`, `#`, `<!-- -->`), never as doc comments, so they
+cannot change how any compiler or the `DdsType` derive treats the type. Three cases are
+rewritten because the target's comment syntax cannot carry them, and each rewrite is reported
+on stderr: `--` inside an XML comment becomes `- -`, `\u` in a Java comment becomes `\ u`, and a
+C comment line ending in `\` (a line continuation) gets a `.` appended.
+
+Non-ASCII marker text makes the generated files UTF-8. `javac` before JDK 18 and MSVC need to be
+told so (`javac -encoding UTF-8`, `cl /utf-8`) or they warn about unmappable characters.
 
 ### `--rpc <PATH>`
 
