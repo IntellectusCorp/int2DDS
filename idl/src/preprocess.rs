@@ -61,6 +61,9 @@ fn load_recursive(
     }
 
     out.push_str(&source);
+    if !source.ends_with('\n') {
+        out.push('\n');
+    }
     out.push('\n');
     loaded.push(file.to_path_buf());
     Ok(())
