@@ -2,6 +2,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields};
 
 use super::type_config::DdsTypeConfig;
+use super::utils::{literal_to_tokens, parse_field_attributes};
 
 /// Generate speedy Writable write_to field statements
 pub fn generate_speedy_write_fields(input: &DeriveInput) -> Vec<proc_macro2::TokenStream> {
@@ -45,7 +46,12 @@ pub fn generate_default_fields(input: &DeriveInput) -> Vec<proc_macro2::TokenStr
                 .iter()
                 .map(|field| {
                     let name = field.ident.as_ref().unwrap();
-                    if let syn::Type::Array(arr) = &field.ty {
+                    let config = parse_field_attributes(field);
+                    // @default is the member's default value (XTypes 1.3 §7.2.2.4.4.4.9)
+                    if let (Some(lit), false) = (&config.default, config.optional) {
+                        let value = literal_to_tokens(lit, &field.ty);
+                        quote! { #name: #value }
+                    } else if let syn::Type::Array(arr) = &field.ty {
                         let elem = &arr.elem;
                         quote! { #name: core::array::from_fn(|_| <#elem as Default>::default()) }
                     } else {

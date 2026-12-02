@@ -1,10 +1,15 @@
 pub mod cdr;
 pub mod core;
 pub mod key_holder;
+pub mod member_default;
 pub mod pl_cdr;
 pub use core::xcdr;
 pub use key_holder::{
     align_up as key_holder_align_up, KeyHolder, KeyHolderAccessor, KeyHolderFallback,
+};
+pub use member_default::{
+    member_default_array, MemberDefault, MemberDefaultFallback, MemberDefaultViaArray,
+    MemberDefaultViaDefault,
 };
 
 #[doc(hidden)]

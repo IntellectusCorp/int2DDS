@@ -52,9 +52,15 @@ pub fn literal_to_tokens(lit: &syn::Lit, ty: &syn::Type) -> proc_macro2::TokenSt
                     }
                 }
             }
-            quote! { #s }
+            quote! { ::core::convert::Into::into(#s) }
         }
-        syn::Lit::Int(i) => quote! { #i },
+        // IDL prints an integral float default without a fraction (`@default(1.0) double` -> 1)
+        syn::Lit::Int(i) => match ty {
+            syn::Type::Path(p) if p.path.is_ident("f32") || p.path.is_ident("f64") => {
+                quote! { #i as #ty }
+            }
+            _ => quote! { #i },
+        },
         syn::Lit::Float(f) => quote! { #f },
         syn::Lit::Bool(b) => quote! { #b },
         syn::Lit::Char(c) => quote! { #c },
@@ -300,18 +306,6 @@ pub fn get_serialization_method(ty: &syn::Type) -> SerializationMethod {
     } else {
         SerializationMethod::Fallback
     }
-}
-
-/// Extract array size from [T; N] type
-pub fn get_array_size(ty: &syn::Type) -> Option<usize> {
-    if let syn::Type::Array(array) = ty {
-        if let syn::Expr::Lit(lit) = &array.len {
-            if let syn::Lit::Int(int_lit) = &lit.lit {
-                return int_lit.base10_parse::<usize>().ok();
-            }
-        }
-    }
-    None
 }
 
 /// Check if a type is an unbounded String (not a generic like Option<String> or Vec<String>)

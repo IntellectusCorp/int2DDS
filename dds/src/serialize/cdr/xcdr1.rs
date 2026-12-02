@@ -191,6 +191,22 @@ pub struct CdrDeserializer<'a> {
     pub(super) endianness: Endianness,
     pub(super) input: CdrInput<'a>,
     pub(super) position: usize,
+    end: usize,
+    // Up to 3 bytes of padding the sender did not record may precede `end`.
+    padding_unknown: bool,
+}
+
+// Body length without the trailing padding recorded in options[1] (XTypes 1.3 §7.6.3.1.2),
+// and whether unrecorded padding may remain. Padding is attached only when the length is a
+// multiple of 4.
+fn body_end(input: &CdrInput, options_lsb: u8) -> (usize, bool) {
+    let len = input.len();
+    let padding = (options_lsb & 0x3) as usize;
+    if len.is_multiple_of(4) {
+        (len.saturating_sub(padding), padding == 0)
+    } else {
+        (len, false)
+    }
 }
 
 impl<'a> CdrDeserializer<'a> {
@@ -207,7 +223,9 @@ impl<'a> CdrDeserializer<'a> {
             _ => return Err(CdrError::InvalidEncapsulation(encap_id)),
         };
 
-        Ok(Self { endianness, input: CdrInput::Contiguous(&data[4..]), position: 0 })
+        let input = CdrInput::Contiguous(&data[4..]);
+        let (end, padding_unknown) = body_end(&input, data[3]);
+        Ok(Self { endianness, input, position: 0, end, padding_unknown })
     }
 
     pub fn new_without_header(data: &'a [u8], little_endian: bool) -> Self {
@@ -215,6 +233,8 @@ impl<'a> CdrDeserializer<'a> {
             endianness: endianness_from_bool(little_endian),
             input: CdrInput::Contiguous(data),
             position: 0,
+            end: data.len(),
+            padding_unknown: true,
         }
     }
 
@@ -237,7 +257,9 @@ impl<'a> CdrDeserializer<'a> {
             _ => return Err(CdrError::InvalidEncapsulation(encap_id)),
         };
 
-        Ok(Self { endianness, input: CdrInput::Chained { chunks, skip: 4 }, position: 0 })
+        let input = CdrInput::Chained { chunks, skip: 4 };
+        let (end, padding_unknown) = body_end(&input, header[3]);
+        Ok(Self { endianness, input, position: 0, end, padding_unknown })
     }
 
     pub(super) fn align(&mut self, alignment: usize) {
@@ -246,10 +268,36 @@ impl<'a> CdrDeserializer<'a> {
 
     #[inline]
     pub(super) fn check_available(&self, size: usize) -> Result<(), CdrError> {
-        if self.position + size > self.input.len() {
+        if self.position + size > self.end {
             Err(CdrError::InsufficientData)
         } else {
             Ok(())
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.end.saturating_sub(self.position)
+    }
+
+    /// Reads one APPENDABLE member; `None` when the sample ended before it. For a sender that
+    /// did not record its padding, a short read within the last 3 bytes is that padding and
+    /// also ends the sample (RTI rule); otherwise a short read is a truncated member.
+    pub fn read_appendable_member<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, CdrError>,
+    ) -> Result<Option<T>, CdrError> {
+        let remaining = self.remaining();
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let start = self.position;
+        match read(self) {
+            Ok(value) => Ok(Some(value)),
+            Err(CdrError::InsufficientData) if self.padding_unknown && remaining < 4 => {
+                self.position = start + remaining;
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -307,7 +355,7 @@ impl<'a> CdrDeserializer<'a> {
     }
 
     pub fn is_at_sentinel(&self) -> bool {
-        if self.position + 4 > self.input.len() {
+        if self.position + 4 > self.end {
             return false;
         }
         let pid_bytes = self.input.read_array::<2>(self.position);

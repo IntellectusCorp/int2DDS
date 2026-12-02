@@ -7,8 +7,7 @@ use crate::codegen::utils::{
     resolve_member_id, AutoIdKind, SerializationMethod,
 };
 use crate::codegen::{
-    generate_additional_derives, generate_field_deserialization_xcdr,
-    generate_field_deserialization_xcdr_per_field_dheader, generate_key_field_serialization,
+    absent_member_value, generate_additional_derives, generate_key_field_serialization,
     generate_key_field_serialization_xcdr, generate_key_methods, generate_multi_key_methods,
     generate_non_key_field_serialization, generate_non_key_field_serialization_xcdr,
     parse_field_attributes, KeyFieldInfo, MultiKeyFieldInfo,
@@ -116,13 +115,6 @@ pub fn derive_struct_impl(
         }
     };
 
-    // Generate XCDR field deserialization (CDR / XCDR serialize paths go through the trait impls).
-    let xcdr_field_deserialization = generate_field_deserialization_xcdr(fields, name, crate_path);
-
-    // Generate per-field DHEADER deserialization
-    let xcdr_field_deserialization_per_field_dheader =
-        generate_field_deserialization_xcdr_per_field_dheader(fields, name, crate_path);
-
     // Generate code to serialize only key fields
     let key_field_serialization = generate_key_field_serialization(fields, crate_path);
     let key_field_serialization_xcdr = generate_key_field_serialization_xcdr(fields, crate_path);
@@ -155,8 +147,6 @@ pub fn derive_struct_impl(
         name,
         has_key,
         has_non_key_fields,
-        &xcdr_field_deserialization,
-        &xcdr_field_deserialization_per_field_dheader,
         &key_field_serialization,
         &key_field_serialization_xcdr,
         &non_key_field_serialization,
@@ -654,8 +644,6 @@ fn quote_serialize_into_impl(
 fn quote_deserialize_impl(
     _name: &syn::Ident,
     extensibility: Option<ExtensibilityKind>,
-    xcdr_field_deserialization: &proc_macro2::TokenStream,
-    xcdr_field_deserialization_per_field_dheader: &proc_macro2::TokenStream,
     crate_path: &proc_macro2::TokenStream,
     gc: &GenCtx,
 ) -> proc_macro2::TokenStream {
@@ -723,52 +711,14 @@ fn quote_deserialize_impl(
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
                     Ok(Box::new(result))
                 },
-                #crate_path::dcps::topic::type_support::SerializationFormat::Xcdr { use_delimiters, .. } => {
+                #crate_path::dcps::topic::type_support::SerializationFormat::Xcdr { .. } => {
                     use #crate_path::serialize::xcdr::{Xcdr2Deserializer, XcdrDeserialize};
 
-                    let use_delimiters = *use_delimiters;
-
-                    let mut strict_deserializer = Xcdr2Deserializer::new(data)
+                    let mut deserializer = Xcdr2Deserializer::new(data)
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                    let strict_err = match <#full_type as XcdrDeserialize>::deserialize_xcdr(&mut strict_deserializer) {
-                        Ok(value) => return Ok(Box::new(value)),
-                        Err(e) => #crate_path::dcps::core::error::DdsError::Error(e.to_string()),
-                    };
-
-
-                    let parse_body = |mut deserializer: &mut Xcdr2Deserializer<'_>| -> #crate_path::dcps::core::error::DdsResult<#full_type> {
-                        #xcdr_field_deserialization
-                        Ok(result)
-                    };
-                    let parse_body_per_field_dheader = |mut deserializer: &mut Xcdr2Deserializer<'_>| -> #crate_path::dcps::core::error::DdsResult<#full_type> {
-                        #xcdr_field_deserialization_per_field_dheader
-                        Ok(result)
-                    };
-
-                    if use_delimiters {
-                        let mut compat_deserializer = Xcdr2Deserializer::new(data)
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                        match parse_body_per_field_dheader(&mut compat_deserializer) {
-                            Ok(value) => {
-                                log::debug!("XCDR2 strict path failed, per-field DHEADER fallback succeeded");
-                                return Ok(Box::new(value));
-                            }
-                            Err(e) => log::debug!("XCDR2 per-field DHEADER fallback failed: {}", e),
-                        }
-                    }
-
-                    let mut fallback_deserializer = Xcdr2Deserializer::new(data)
+                    let value = <#full_type as XcdrDeserialize>::deserialize_xcdr(&mut deserializer)
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                    match parse_body(&mut fallback_deserializer) {
-                        Ok(value) => {
-                            log::debug!("XCDR2 strict path failed, no-delimiter fallback succeeded");
-                            Ok(Box::new(value))
-                        }
-                        Err(e) => {
-                            log::debug!("XCDR2 no-delimiter fallback failed: {}", e);
-                            Err(strict_err)
-                        }
-                    }
+                    Ok(Box::new(value))
                 }
             }
         }
@@ -806,8 +756,6 @@ fn generate_unified_type_support_impl(
     name: &syn::Ident,
     has_key: bool,
     _has_non_key_fields: bool,
-    xcdr_field_deserialization: &proc_macro2::TokenStream,
-    xcdr_field_deserialization_per_field_dheader: &proc_macro2::TokenStream,
     _key_field_serialization: &proc_macro2::TokenStream,
     _key_field_serialization_xcdr: &proc_macro2::TokenStream,
     _non_key_field_serialization: &proc_macro2::TokenStream,
@@ -828,14 +776,7 @@ fn generate_unified_type_support_impl(
     let serialize_impl = quote_serialize_impl(name, crate_path, &extensibility_tokens, gc);
     let serialize_into_impl =
         quote_serialize_into_impl(name, crate_path, &extensibility_tokens, gc);
-    let deserialize_impl = quote_deserialize_impl(
-        name,
-        extensibility,
-        xcdr_field_deserialization,
-        xcdr_field_deserialization_per_field_dheader,
-        crate_path,
-        gc,
-    );
+    let deserialize_impl = quote_deserialize_impl(name, extensibility, crate_path, gc);
 
     let impl_generics = &gc.impl_generics;
     let where_clause = &gc.where_clause;
@@ -1253,6 +1194,7 @@ fn generate_cdr_deserialize_impl(
     if is_mutable {
         return generate_cdr_mutable_deserialize_impl(name, fields, crate_path, autoid, gc);
     }
+    let is_appendable = !matches!(extensibility, Some(ExtensibilityKind::Final));
 
     let field_deserializations: Vec<_> = fields
         .iter()
@@ -1267,12 +1209,15 @@ fn generate_cdr_deserialize_impl(
                     &field_config,
                 );
             }
+            // XCDR1 APPENDABLE has no DHEADER: members past the end of the sample are absent.
+            let absent = is_appendable
+                .then(|| absent_member_value(field_name, field_type, &field_config, crate_path));
             if field_config.optional {
                 let inner_type = extract_option_inner_type(field_type)
                     .unwrap_or_else(|| field_type.clone());
                 let field_name_str = field_name.to_string();
-                return quote! {
-                    let mut #field_name: #field_type = match deserializer.read_parameter_header()? {
+                let read = quote! {
+                    match deserializer.read_parameter_header()? {
                         #crate_path::serialize::cdr::PlCdrMemberHeader::Short { length: 0, .. }
                         | #crate_path::serialize::cdr::PlCdrMemberHeader::Long { length: 0, .. } => None,
                         #crate_path::serialize::cdr::PlCdrMemberHeader::Short { .. }
@@ -1284,7 +1229,19 @@ fn generate_cdr_deserialize_impl(
                                 format!("Unexpected PID_SENTINEL while reading optional field `{}`", #field_name_str)
                             ));
                         }
-                    };
+                    }
+                };
+                return match absent {
+                    Some(absent) => quote! {
+                        let mut #field_name: #field_type =
+                            match deserializer.read_appendable_member(|deserializer| Ok(#read))? {
+                                Some(__value) => __value,
+                                None => #absent,
+                            };
+                    },
+                    None => quote! {
+                        let mut #field_name: #field_type = #read;
+                    },
                 };
             }
             let post_check = crate::codegen::field_ops::gen_post_deserialize_bound_check(
@@ -1296,17 +1253,25 @@ fn generate_cdr_deserialize_impl(
                 crate::codegen::field_ops::DeserErrorKind::Serialization,
             );
             let method = get_serialization_method(&field.ty);
-            if let Some(deser_method) = primitive_vec_deserialize_method(method) {
+            let read = if let Some(deser_method) = primitive_vec_deserialize_method(method) {
                 let method_ident = syn::Ident::new(deser_method, field_name.span());
-                quote! {
-                    let mut #field_name = deserializer.#method_ident()?;
-                    #post_check
-                }
+                quote! { deserializer.#method_ident() }
             } else {
-                quote! {
-                    let mut #field_name = <#field_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer)?;
+                quote! { <#field_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer) }
+            };
+            match absent {
+                Some(absent) => quote! {
+                    let mut #field_name: #field_type =
+                        match deserializer.read_appendable_member(|deserializer| #read)? {
+                            Some(__value) => __value,
+                            None => #absent,
+                        };
                     #post_check
-                }
+                },
+                None => quote! {
+                    let mut #field_name = #read?;
+                    #post_check
+                },
             }
         })
         .collect();
@@ -1817,21 +1782,26 @@ fn generate_appendable_deserialize_impl(
                 );
             }
 
-            let read_step: proc_macro2::TokenStream = if field_config.parent {
+            let absent = absent_member_value(field_name, field_type, &field_config, crate_path);
+
+            if field_config.parent {
                 quote! {
-                    let #field_name = <#field_type as #crate_path::serialize::xcdr::XcdrDeserializeMembers>::deserialize_xcdr_members(deserializer)?;
+                    let #field_name: #field_type = if deserializer.position() >= __object_end {
+                        #absent
+                    } else {
+                        <#field_type as #crate_path::serialize::xcdr::XcdrDeserializeMembers>::deserialize_xcdr_members(deserializer)?
+                    };
                 }
             } else if field_config.optional {
                 let inner_type = extract_option_inner_type(field_type)
                     .unwrap_or_else(|| field_type.clone());
                 quote! {
-                    let #field_name = {
-                        let has_value = deserializer.deserialize_bool()?;
-                        if has_value {
-                            Some(<#inner_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?)
-                        } else {
-                            None
-                        }
+                    let #field_name: #field_type = if deserializer.position() >= __object_end {
+                        #absent
+                    } else if deserializer.deserialize_bool()? {
+                        Some(<#inner_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?)
+                    } else {
+                        None
                     };
                 }
             } else {
@@ -1844,28 +1814,20 @@ fn generate_appendable_deserialize_impl(
                     crate_path,
                     crate::codegen::field_ops::DeserErrorKind::Serialization,
                 );
-                if let Some(deser_method) = primitive_vec_deserialize_method(method) {
+                let read = if let Some(deser_method) = primitive_vec_deserialize_method(method) {
                     let method_ident = syn::Ident::new(deser_method, field_name.span());
-                    quote! {
-                        let mut #field_name = deserializer.#method_ident()?;
-                        #post_check
-                    }
+                    quote! { deserializer.#method_ident()? }
                 } else {
-                    quote! {
-                        let mut #field_name = <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?;
-                        #post_check
-                    }
+                    quote! { <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)? }
+                };
+                quote! {
+                    let mut #field_name: #field_type = if deserializer.position() >= __object_end {
+                        #absent
+                    } else {
+                        #read
+                    };
+                    #post_check
                 }
-            };
-
-            let field_name_str = field_name.to_string();
-            quote! {
-                if deserializer.position() >= __object_end {
-                    return Err(#crate_path::serialize::core::SerializationError::DeserializationError(
-                        format!("Missing field `{}`: DHEADER ({} bytes) exhausted", #field_name_str, __object_size)
-                    ));
-                }
-                #read_step
             }
         })
         .collect();
@@ -2184,16 +2146,7 @@ pub fn derive_tuple_struct_impl(
         pub struct #type_support_name;
     };
 
-    // Generate field serialization/deserialization for tuple fields
     let field_count = fields.len();
-
-    // XCDR deserialization paths (serialize / CDR deserialize go through trait impls).
-    let xcdr_field_deserialization =
-        generate_tuple_field_deserialization_xcdr(fields, name, crate_path);
-
-    // Generate per-field DHEADER deserialization for interoperability
-    let xcdr_field_deserialization_per_field_dheader =
-        generate_tuple_field_deserialization_xcdr_per_field_dheader(fields, name, crate_path);
 
     // Generate key-related methods (no keys for tuple structs)
     let (serialize_key_impl, deserialize_key_impl, compute_key_impl) =
@@ -2207,8 +2160,6 @@ pub fn derive_tuple_struct_impl(
         &type_support_name,
         name,
         has_key,
-        &xcdr_field_deserialization,
-        &xcdr_field_deserialization_per_field_dheader,
         &serialize_key_impl,
         &deserialize_key_impl,
         &compute_key_impl,
@@ -2326,82 +2277,6 @@ fn generate_tuple_xcdr_deserialize_members_impl(
     }
 }
 
-/// Generate tuple field deserialization code for XCDR
-fn generate_tuple_field_deserialization_xcdr(
-    fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
-    name: &syn::Ident,
-    crate_path: &proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    let field_deserializations: Vec<_> = fields
-        .iter()
-        .enumerate()
-        .map(|(idx, field)| {
-            let field_var = quote::format_ident!("field_{}", idx);
-            let field_type = &field.ty;
-            quote! {
-                let #field_var = <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(&mut deserializer)
-                    .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-            }
-        })
-        .collect();
-
-    let field_vars: Vec<_> =
-        (0..fields.len()).map(|idx| quote::format_ident!("field_{}", idx)).collect();
-
-    quote! {
-        #(#field_deserializations)*
-        let result = #name(#(#field_vars),*);
-    }
-}
-
-/// Generate tuple field deserialization code for XCDR with per-field DHEADER
-/// Uses DHEADER value for forward compatibility - skips remaining bytes if field has extra data.
-fn generate_tuple_field_deserialization_xcdr_per_field_dheader(
-    fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
-    name: &syn::Ident,
-    crate_path: &proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-    let field_deserializations: Vec<_> = fields
-        .iter()
-        .enumerate()
-        .map(|(idx, field)| {
-            let field_var = quote::format_ident!("field_{}", idx);
-            let field_type = &field.ty;
-            // Read DHEADER before each field (interoperability format)
-            // Use DHEADER value to skip remaining bytes for forward compatibility
-            quote! {
-                let __field_size = deserializer.read_dheader()
-                    .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                let __field_start = {
-                    use #crate_path::serialize::DeserializerReader;
-                    deserializer.get_position()
-                };
-
-                let #field_var = <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(&mut deserializer)
-                    .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-
-                // Skip remaining bytes for forward compatibility (unknown additional data)
-                {
-                    use #crate_path::serialize::DeserializerReader;
-                    let __bytes_consumed = deserializer.get_position() - __field_start;
-                    if __bytes_consumed < __field_size as usize {
-                        deserializer.skip((__field_size as usize) - __bytes_consumed)
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                    }
-                }
-            }
-        })
-        .collect();
-
-    let field_vars: Vec<_> =
-        (0..fields.len()).map(|idx| quote::format_ident!("field_{}", idx)).collect();
-
-    quote! {
-        #(#field_deserializations)*
-        let result = #name(#(#field_vars),*);
-    }
-}
-
 /// Generate field access methods for tuple struct
 fn generate_tuple_field_access_methods(
     field_count: usize,
@@ -2472,8 +2347,6 @@ fn generate_tuple_type_support_impl(
     type_support_name: &syn::Ident,
     name: &syn::Ident,
     has_key: bool,
-    xcdr_field_deserialization: &proc_macro2::TokenStream,
-    xcdr_field_deserialization_per_field_dheader: &proc_macro2::TokenStream,
     serialize_key_impl: &proc_macro2::TokenStream,
     deserialize_key_impl: &proc_macro2::TokenStream,
     compute_key_impl: &proc_macro2::TokenStream,
@@ -2498,14 +2371,7 @@ fn generate_tuple_type_support_impl(
     let serialize_impl = quote_serialize_impl(name, crate_path, &extensibility_tokens, &tuple_gc);
     let serialize_into_impl =
         quote_serialize_into_impl(name, crate_path, &extensibility_tokens, &tuple_gc);
-    let deserialize_impl = quote_deserialize_impl(
-        name,
-        extensibility,
-        xcdr_field_deserialization,
-        xcdr_field_deserialization_per_field_dheader,
-        crate_path,
-        &tuple_gc,
-    );
+    let deserialize_impl = quote_deserialize_impl(name, extensibility, crate_path, &tuple_gc);
 
     quote! {
         impl #crate_path::dcps::topic::type_support::TypeSupport for #type_support_name {

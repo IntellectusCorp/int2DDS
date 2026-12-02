@@ -91,6 +91,14 @@ pub struct SerializedWriteLoan {
     change: CacheChange,
 }
 
+// XTypes 1.3 §7.6.3.1.2: record in options[1] the padding the RTPS layer adds after the payload.
+fn set_payload_padding_option(payload: &mut [u8]) {
+    if payload.len() >= 4 {
+        let padding = ((4 - payload.len() % 4) % 4) as u8;
+        payload[3] = (payload[3] & !0x3) | padding;
+    }
+}
+
 impl SerializedWriteLoan {
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.change.data_mut().as_mut_ptr()
@@ -829,10 +837,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 Some(timestamp.into()),
                 Box::new(move |guid, seq| {
                     on_identity_assigned(data, guid, seq);
-                    type_support
+                    let mut payload = type_support
                         .serialize(data as &dyn Any, Some(&format))
                         .unwrap_or_default()
-                        .to_vec()
+                        .to_vec();
+                    set_payload_padding_option(&mut payload);
+                    payload
                 }),
             );
             seq_num = change.sequence_number();
@@ -1010,6 +1020,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         unsafe {
             loan.change.data_mut().set_len(actual_size);
         }
+        set_payload_padding_option(loan.change.data_mut());
         let max_message_size = crate::common::env::get_max_message_size();
         loan.change
             .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
@@ -1481,6 +1492,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
 
         // 3. Fill the reused buffer
         fill(change.data_mut())?;
+        set_payload_padding_option(change.data_mut());
         let max_message_size = crate::common::env::get_max_message_size();
         change
             .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
