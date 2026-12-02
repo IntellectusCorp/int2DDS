@@ -83,7 +83,7 @@ pub fn derive_struct_impl(
     };
 
     // Find all key fields - all fields with #[dds(key)] attribute
-    let all_key_fields = find_all_key_fields(fields);
+    let all_key_fields = find_all_key_fields(fields, type_config.autoid);
 
     // Check if key fields exist
     let has_key = !all_key_fields.is_empty();
@@ -251,16 +251,24 @@ pub fn derive_struct_impl(
 /// Find and return all key fields
 fn find_all_key_fields(
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
+    autoid: Option<AutoIdKind>,
 ) -> Vec<KeyFieldInfo> {
     fields
         .iter()
-        .filter_map(|field| {
+        .enumerate()
+        .filter_map(|(index, field)| {
             let field_config = parse_field_attributes(field);
             if field_config.key {
+                let ident = field.ident.as_ref().unwrap().clone();
+                let resolved_member_id =
+                    resolve_member_id(&field_config, &ident.to_string(), index, autoid);
                 Some(KeyFieldInfo {
-                    ident: field.ident.as_ref().unwrap().clone(),
+                    ident,
                     field_type: field.ty.clone(),
                     member_id: field_config.id,
+                    resolved_member_id,
+                    must_understand: field_config.must_understand,
+                    method: get_serialization_method(&field.ty),
                 })
             } else {
                 None
@@ -1423,7 +1431,7 @@ fn generate_cdr_mutable_deserialize_impl(
     }
 }
 
-fn lc_hint_for_method(
+pub(crate) fn lc_hint_for_method(
     method: SerializationMethod,
     crate_path: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {

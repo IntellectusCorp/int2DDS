@@ -1,10 +1,15 @@
-use crate::codegen::utils::is_unbounded_string;
+use crate::codegen::type_struct::lc_hint_for_method;
+use crate::codegen::union_ops::wrap_with_emheader;
+use crate::codegen::utils::{is_unbounded_string, SerializationMethod};
 use quote::quote;
 
 pub struct KeyFieldInfo {
     pub ident: syn::Ident,
     pub field_type: syn::Type,
     pub member_id: Option<u32>, // @id attribute value, None if not specified
+    pub resolved_member_id: u32,
+    pub must_understand: bool,
+    pub method: SerializationMethod,
 }
 
 pub fn generate_key_methods(
@@ -71,6 +76,20 @@ fn generate_key_impls_from_fields(
 
     let key_fields: Vec<_> = sorted_fields.iter().map(|f| &f.ident).collect();
     let key_types: Vec<_> = sorted_fields.iter().map(|f| &f.field_type).collect();
+    let key_member_ids: Vec<_> = sorted_fields.iter().map(|f| f.resolved_member_id).collect();
+    let mutable_key_writes: Vec<_> = sorted_fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            let member_id = f.resolved_member_id;
+            wrap_with_emheader(
+                quote! { #member_id },
+                f.must_understand,
+                lc_hint_for_method(f.method, crate_path),
+                quote! { XcdrSerialize::serialize_xcdr(&typed_data.#ident, serializer)?; },
+            )
+        })
+        .collect();
     let is_single_unbounded_string =
         sorted_fields.len() == 1 && is_unbounded_string(&sorted_fields[0].field_type);
 
@@ -159,7 +178,7 @@ fn generate_key_impls_from_fields(
                     )*
                     Ok(std::sync::Arc::from(serializer.into_bytes().into_boxed_slice()))
                 }
-                // XCDR2: PLAIN_CDR2 (Final) or DELIMITED_CDR2 (Appendable/Mutable) key members.
+                // XCDR2: PLAIN_CDR2 (Final), DELIMITED_CDR2 (Appendable) or PL_CDR2 (Mutable) key members.
                 SerializationFormat::Xcdr { extensibility_kind, .. } => {
                     let typed_data = data.downcast_ref::<#full_type>().ok_or_else(|| {
                         #crate_path::dcps::core::error::DdsError::Error(
@@ -169,21 +188,32 @@ fn generate_key_impls_from_fields(
                     let mut serializer = Xcdr2Serializer::with_capacity(true, *extensibility_kind, 64);
                     serializer.write_encapsulation_header()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                    let dheader_pos = if matches!(extensibility_kind, ExtensibilityKind::Final) {
-                        None
-                    } else {
-                        Some(serializer.begin_struct()
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?)
-                    };
-                    #(
-                        XcdrSerialize::serialize_xcdr(&typed_data.#key_fields, &mut serializer)
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(
-                                format!("Failed to serialize field {}: {}", stringify!(#key_fields), e)
-                            ))?;
-                    )*
-                    if let Some(size_pos) = dheader_pos {
-                        serializer.end_struct(size_pos)
+                    if matches!(extensibility_kind, ExtensibilityKind::Mutable) {
+                        // Same EMHEADER framing as the data path's mutable members.
+                        let mut write_members = || -> #crate_path::serialize::xcdr::XcdrResult<()> {
+                            let size_pos = serializer.begin_struct()?;
+                            #(#mutable_key_writes)*
+                            serializer.end_struct(size_pos)
+                        };
+                        write_members()
                             .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                    } else {
+                        let dheader_pos = if matches!(extensibility_kind, ExtensibilityKind::Final) {
+                            None
+                        } else {
+                            Some(serializer.begin_struct()
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?)
+                        };
+                        #(
+                            XcdrSerialize::serialize_xcdr(&typed_data.#key_fields, &mut serializer)
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(
+                                    format!("Failed to serialize field {}: {}", stringify!(#key_fields), e)
+                                ))?;
+                        )*
+                        if let Some(size_pos) = dheader_pos {
+                            serializer.end_struct(size_pos)
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                        }
                     }
                     Ok(std::sync::Arc::from(serializer.into_bytes().into_boxed_slice()))
                 }
@@ -245,6 +275,34 @@ fn generate_key_impls_from_fields(
                             ))?;
                     )*
                     deserializer.end_struct(object_size, start_position)
+                        .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                }
+                // XCDR2 PL_CDR2 (Mutable): DHEADER, then an EMHEADER per key member.
+                0x000A | 0x000B => {
+                    let mut deserializer = Xcdr2Deserializer::new(payload)
+                        .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                    let mut read_members = || -> #crate_path::serialize::xcdr::XcdrResult<()> {
+                        let (object_size, start_position) = deserializer.begin_struct()?;
+                        let object_end = start_position + object_size as usize;
+                        while deserializer.position() < object_end {
+                            let (member_id, member_length) = deserializer.read_member_header()?;
+                            let member_start = deserializer.position();
+                            match member_id {
+                                #(
+                                    #key_member_ids => {
+                                        key_holder.#key_fields = <#key_types as XcdrDeserialize>::deserialize_xcdr(&mut deserializer)?;
+                                    }
+                                )*
+                                _ => {}
+                            }
+                            let consumed = deserializer.position() - member_start;
+                            if consumed < member_length as usize {
+                                deserializer.skip(member_length as usize - consumed)?;
+                            }
+                        }
+                        deserializer.end_struct(object_size, start_position)
+                    };
+                    read_members()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
                 }
                 // XCDR1 CDR_BE/CDR_LE/PL_CDR: read endianness from the header.

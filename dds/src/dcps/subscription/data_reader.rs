@@ -80,7 +80,11 @@ use crate::{
     },
     rtps::{
         builtin::data::content_filtered_topic::ContentFilterProperty,
-        common::{guid::Guid, sequence::SequenceNumber, types::ChangeKind},
+        common::{
+            guid::Guid,
+            sequence::SequenceNumber,
+            types::{ChangeKind, SerializedData},
+        },
         entities::{
             history::{
                 cache_change::CacheChange, history_cache::HistoryCache as _,
@@ -1742,6 +1746,27 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
+    // Decode a dispose/unregister serializedKey into the headerless key bytes
+    // `get_key_value` expects. None leaves the key for a later alive sample to fill.
+    fn canonical_key(&self, change: &CacheChange) -> Option<SerializedData> {
+        let payload = change.data_value();
+        if payload.is_empty() {
+            return None;
+        }
+        match self
+            .type_support
+            .deserialize_key_payload(payload)
+            .and_then(|key| self.type_support.serialize_key(&*key))
+        {
+            Ok(key) if !key.is_empty() => Some(key),
+            Ok(_) => None,
+            Err(e) => {
+                log::debug!("Failed to decode serializedKey: {}", e);
+                None
+            }
+        }
+    }
+
     // Mark synthetic invalid-data sample pending.
     pub(crate) fn mark_pending_notification(
         &self,
@@ -1933,15 +1958,10 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                 if info.instance_state == InstanceStateKind::ALIVE_INSTANCE_STATE {
                     log::debug!("Setting instance state to NOT_ALIVE_DISPOSED");
                     info.instance_state = InstanceStateKind::NOT_ALIVE_DISPOSED_INSTANCE_STATE;
-                    if info.key.is_empty() && cache_change.is_some() {
-                        info.key = Arc::from(
-                            cache_change
-                                .as_ref()
-                                .ok_or(DdsError::Error(
-                                    "CacheChange is not properly initialized".to_string(),
-                                ))?
-                                .data_value(),
-                        );
+                    if info.key.is_empty() {
+                        if let Some(key) = cache_change.and_then(|c| self.canonical_key(c)) {
+                            info.key = key;
+                        }
                     }
 
                     let monitor_guard =
@@ -1975,15 +1995,10 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                 if info.instance_state == InstanceStateKind::ALIVE_INSTANCE_STATE {
                     log::debug!("Setting instance state to NOT_ALIVE_NO_WRITERS");
                     info.instance_state = InstanceStateKind::NOT_ALIVE_NO_WRITERS_INSTANCE_STATE;
-                    if info.key.is_empty() && cache_change.is_some() {
-                        info.key = Arc::from(
-                            cache_change
-                                .as_ref()
-                                .ok_or(DdsError::Error(
-                                    "CacheChange is not properly initialized".to_string(),
-                                ))?
-                                .data_value(),
-                        );
+                    if info.key.is_empty() {
+                        if let Some(key) = cache_change.and_then(|c| self.canonical_key(c)) {
+                            info.key = key;
+                        }
                     }
 
                     let monitor_guard =

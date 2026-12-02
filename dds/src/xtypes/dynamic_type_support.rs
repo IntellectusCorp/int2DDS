@@ -18,8 +18,8 @@ use crate::{
 
 use super::dynamic_data::{DynamicData, DynamicValue};
 use super::dynamic_serialization::{
-    deserialize_dynamic_data, deserialize_key_cdr, key_holder_max_size, serialize_dynamic_data,
-    serialize_key_cdr,
+    deserialize_dynamic_data, deserialize_key_cdr, deserialize_key_payload_xcdr2,
+    key_holder_max_size, serialize_dynamic_data, serialize_key_cdr, serialize_key_payload_xcdr2,
 };
 use super::dynamic_type::DynamicType;
 
@@ -245,37 +245,38 @@ impl TypeSupport for DynamicTypeSupport {
         Ok(Box::new(key_data))
     }
 
+    fn deserialize_key_payload(&self, payload: &[u8]) -> DdsResult<Box<dyn Any + Send + Sync>> {
+        if payload.len() >= 4
+            && matches!(u16::from_be_bytes([payload[0], payload[1]]), 0x0006..=0x000B)
+        {
+            let key_data = deserialize_key_payload_xcdr2(payload, &self.dynamic_type)?;
+            return Ok(Box::new(key_data));
+        }
+        let body = if payload.len() >= 4 { &payload[4..] } else { payload };
+        self.deserialize_key(body)
+    }
+
     fn serialize_key_payload(
         &self,
         data: &dyn Any,
         format: &SerializationFormat,
     ) -> DdsResult<SerializedData> {
-        // Wrap the canonical KeyHash body (big-endian, max-align-4, headerless FINAL
-        // key-holder projection) as a wire serializedKey with the representation-correct
-        // encapsulation id, so peers frame it as the topic's representation instead of
-        // the default's always-CDR_BE. This is the raw/dynamic path used when no typed
-        // value is available (e.g. FFI dispose from stored key bytes). Byte-exact XCDR1
-        // 8-byte alignment and nested DELIMITED framing are deferred; the reader's
-        // primary instance match is the 16-byte KeyHash inline QoS, not this body.
-        let body = self.serialize_key(data)?;
-        let mut payload = Vec::with_capacity(body.len() + 8);
         match format {
+            // XCDR1: canonical KeyHash body under a CDR_BE header; 8-byte alignment is deferred.
             SerializationFormat::Cdr => {
+                let body = self.serialize_key(data)?;
+                let mut payload = Vec::with_capacity(body.len() + 4);
                 payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // CDR_BE
                 payload.extend_from_slice(&body);
+                Ok(Arc::from(payload.into_boxed_slice()))
             }
             SerializationFormat::Xcdr { extensibility_kind, .. } => {
-                if matches!(extensibility_kind, ExtensibilityKind::Final) {
-                    payload.extend_from_slice(&[0x00, 0x06, 0x00, 0x00]); // PLAIN_CDR2_BE
-                    payload.extend_from_slice(&body);
-                } else {
-                    payload.extend_from_slice(&[0x00, 0x08, 0x00, 0x00]); // DELIMITED_CDR2_BE
-                    payload.extend_from_slice(&(body.len() as u32).to_be_bytes()); // DHEADER
-                    payload.extend_from_slice(&body);
-                }
+                let dynamic_data = data
+                    .downcast_ref::<DynamicData>()
+                    .ok_or_else(|| DdsError::Error("Expected DynamicData type".to_string()))?;
+                serialize_key_payload_xcdr2(dynamic_data, *extensibility_kind)
             }
         }
-        Ok(Arc::from(payload.into_boxed_slice()))
     }
 
     fn compute_key(&self, data: &dyn Any) -> InstanceHandle {

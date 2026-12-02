@@ -17,7 +17,8 @@ use int2dds::{
     topic::sql::ast::Parameter,
     topic::type_support::{FieldAccessor, SerializationFormat, TypeSupport},
     xtypes::{
-        deserialize_dynamic_data, DynamicTypeSupport, TypeIdentifier, TypeObject, TypeRegistry,
+        deserialize_dynamic_data, DynamicData, DynamicTypeSupport, TypeIdentifier, TypeObject,
+        TypeRegistry,
     },
 };
 
@@ -189,6 +190,12 @@ impl TypeSupport for RawTypeSupport {
         // from the full sample bytes via the shared DynamicData key machinery —
         // the same projection `compute_key` hashes and native Rust/derive emit.
         // No full TypeObject (name-only keyed topic) => empty key.
+        if data.is::<DynamicData>() {
+            return match &self.dynamic_key_support {
+                Some(dts) => dts.serialize_key(data),
+                None => Ok(Arc::from(Vec::new())),
+            };
+        }
         let int2dds_data = match data.downcast_ref::<crate::data::Int2DdsData>() {
             Some(d) => d,
             None => return Ok(Arc::from(Vec::new())),
@@ -217,6 +224,13 @@ impl TypeSupport for RawTypeSupport {
         }
     }
 
+    fn deserialize_key_payload(&self, payload: &[u8]) -> DdsResult<Box<dyn Any + Send + Sync>> {
+        match &self.dynamic_key_support {
+            Some(dts) => dts.deserialize_key_payload(payload),
+            None => Err(DdsError::PreconditionNotMet),
+        }
+    }
+
     fn serialize_key_payload(
         &self,
         data: &dyn Any,
@@ -229,6 +243,13 @@ impl TypeSupport for RawTypeSupport {
     }
 
     fn compute_key(&self, data: &dyn Any) -> InstanceHandle {
+        // Key-only DynamicData decoded from a wire serializedKey (deserialize_key_payload).
+        if data.is::<DynamicData>() {
+            return match &self.dynamic_key_support {
+                Some(dts) => dts.compute_key(data),
+                None => InstanceHandle::NIL,
+            };
+        }
         let int2dds_data = match data.downcast_ref::<crate::data::Int2DdsData>() {
             Some(d) => d,
             None => return InstanceHandle::NIL,
