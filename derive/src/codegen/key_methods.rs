@@ -77,6 +77,8 @@ fn generate_key_impls_from_fields(
     let key_fields: Vec<_> = sorted_fields.iter().map(|f| &f.ident).collect();
     let key_types: Vec<_> = sorted_fields.iter().map(|f| &f.field_type).collect();
     let key_member_ids: Vec<_> = sorted_fields.iter().map(|f| f.resolved_member_id).collect();
+    let key_count = sorted_fields.len();
+    let key_indices: Vec<_> = (0..key_count).collect();
     let mutable_key_writes: Vec<_> = sorted_fields
         .iter()
         .map(|f| {
@@ -282,17 +284,26 @@ fn generate_key_impls_from_fields(
                     let mut deserializer = Xcdr2Deserializer::new(payload)
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
                     let mut read_members = || -> #crate_path::serialize::xcdr::XcdrResult<()> {
+                        use #crate_path::serialize::core::SerializationError;
+                        let mut seen = [false; #key_count];
                         let (object_size, start_position) = deserializer.begin_struct()?;
                         let object_end = start_position + object_size as usize;
                         while deserializer.position() < object_end {
-                            let (member_id, member_length) = deserializer.read_member_header()?;
+                            let (member_id, member_length, must_understand) =
+                                deserializer.read_member_header_full()?;
                             let member_start = deserializer.position();
                             match member_id {
                                 #(
                                     #key_member_ids => {
                                         key_holder.#key_fields = <#key_types as XcdrDeserialize>::deserialize_xcdr(&mut deserializer)?;
+                                        seen[#key_indices] = true;
                                     }
                                 )*
+                                _ if must_understand => {
+                                    return Err(SerializationError::DeserializationError(format!(
+                                        "Unknown required member with id {}", member_id
+                                    )));
+                                }
                                 _ => {}
                             }
                             let consumed = deserializer.position() - member_start;
@@ -300,7 +311,15 @@ fn generate_key_impls_from_fields(
                                 deserializer.skip(member_length as usize - consumed)?;
                             }
                         }
-                        deserializer.end_struct(object_size, start_position)
+                        deserializer.end_struct(object_size, start_position)?;
+                        #(
+                            if !seen[#key_indices] {
+                                return Err(SerializationError::DeserializationError(format!(
+                                    "Missing key member: {}", stringify!(#key_fields)
+                                )));
+                            }
+                        )*
+                        Ok(())
                     };
                     read_members()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;

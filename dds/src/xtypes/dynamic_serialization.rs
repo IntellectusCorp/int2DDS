@@ -1366,7 +1366,13 @@ pub fn deserialize_key_payload_xcdr2(
     let encap_id = u16::from_be_bytes([bytes[0], bytes[1]]);
     let values = match encap_id {
         0x000A | 0x000B => {
-            deserialize_struct_members_mutable_xcdr2(&mut deserializer, struct_desc)?
+            let values = deserialize_struct_members_mutable_xcdr2(&mut deserializer, struct_desc)?;
+            if let Some(missing) =
+                struct_desc.members().iter().find(|m| m.is_key && !values.contains_key(&m.name))
+            {
+                return Err(DdsError::Error(format!("Missing key member: {}", missing.name)));
+            }
+            values
         }
         0x0006..=0x0009 => {
             let dheader = if encap_id >= 0x0008 {
