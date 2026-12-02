@@ -16,6 +16,7 @@ pub(crate) const KIND_ADDR_IN_USE: i32 = 2;
 pub(crate) const KIND_CONNECTION_ABORTED: i32 = 3;
 pub(crate) const KIND_UNSUPPORTED: i32 = 4;
 pub(crate) const KIND_NOT_CONNECTED: i32 = 5;
+pub(crate) const KIND_WOULD_BLOCK: i32 = 7;
 
 pub(crate) const STREAM_DISCOVERY: i32 = 0;
 pub(crate) const STREAM_CONTROL: i32 = 1;

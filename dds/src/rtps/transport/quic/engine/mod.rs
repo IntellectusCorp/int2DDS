@@ -533,6 +533,7 @@ fn failure(rc: i32, error: &abi::Error) -> io::Error {
                 abi::KIND_CONNECTION_ABORTED => io::ErrorKind::ConnectionAborted,
                 abi::KIND_UNSUPPORTED => io::ErrorKind::Unsupported,
                 abi::KIND_NOT_CONNECTED => io::ErrorKind::NotConnected,
+                abi::KIND_WOULD_BLOCK => io::ErrorKind::WouldBlock,
                 _ => io::ErrorKind::Other,
             };
             io::Error::new(kind, read_message(&error.message))
@@ -824,6 +825,15 @@ mod tests {
         write_message(&mut buffer, &"가".repeat(abi::MESSAGE_CAP));
         let read = read_message(&buffer);
         assert!(read.len() < abi::MESSAGE_CAP && read.chars().all(|c| c == '가'));
+    }
+
+    /// A frame the library had no room for comes back as `WouldBlock`, as TCP's does,
+    /// so a reliable writer sends it again instead of counting it lost.
+    #[test]
+    fn a_frame_the_library_had_no_room_for_comes_back_as_would_block() {
+        let error = abi::Error { kind: abi::KIND_WOULD_BLOCK, message: [0; abi::MESSAGE_CAP] };
+
+        assert_eq!(failure(abi::ERR_IO, &error).kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]
