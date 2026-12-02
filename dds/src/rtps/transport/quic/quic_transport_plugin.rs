@@ -407,6 +407,28 @@ impl QuicTransportPlugin {
         self.reply_peers.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Sends over the connection `owner` opened to this participant, if one is
+    /// up where `owner` was heard last; announcements then follow it there.
+    fn send_over_own_connection(&self, owner: GuidPrefix, key: StreamKey, data: &[u8]) -> bool {
+        let Some(source) = lock(&self.reply_sources).get(&owner).copied() else {
+            return false;
+        };
+        match self.engine.reply_stream(source, key, data) {
+            Ok(()) => {
+                self.reply_peers().insert(source);
+                true
+            }
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotConnected {
+                    debug!(
+                        "[QuicTransportPlugin] {source} cannot be sent to over its own connection: {error}"
+                    );
+                }
+                false
+            }
+        }
+    }
+
     /// Answer `addr` over the connection it opened. A peer whose connection is
     /// gone is skipped until it opens a new one, as nothing can be dialed.
     fn reply(&self, addr: SocketAddr, key: StreamKey, data: &[u8]) -> io::Result<()> {
@@ -519,13 +541,18 @@ impl TransportPlugin for QuicTransportPlugin {
                 if !locator.is_quic() {
                     return Err(io::Error::new(io::ErrorKind::Unsupported, locator.kind_name()));
                 }
-                let Some(addr) = self.destination(locator) else {
-                    debug!("[QuicTransportPlugin] skip {locator}: its owner has no route");
-                    return Ok(());
-                };
                 let key = match target {
                     SendTarget::UserData(_) => user_stream_key(data),
                     _ => StreamKey::Discovery,
+                };
+                if let Some(owner) = locator.routed_owner() {
+                    if self.send_over_own_connection(owner, key, data) {
+                        return Ok(());
+                    }
+                }
+                let Some(addr) = self.destination(locator) else {
+                    debug!("[QuicTransportPlugin] skip {locator}: its owner has no route");
+                    return Ok(());
                 };
                 // Nothing listens behind a reply locator: it is never dialed, nor
                 // confirmed into the announcements, which dial.
@@ -2697,6 +2724,92 @@ mod tests {
         pair.server.disconnect_peer(&[reply]);
 
         assert!(pair.server.reply_peers().is_empty());
+        pair.stop();
+    }
+
+    /// Where the server hears the client, whose connection is the only way there.
+    fn client_addr(pair: &ReplyPair) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, pair.client.port()))
+    }
+
+    /// What a Bridge-introduced peer announced but cannot be reached at.
+    fn unreachable_routed() -> Locator {
+        routed_locator(ROUTED_OWNER, "127.0.0.1:9".parse().unwrap())
+    }
+
+    /// A Bridge-introduced peer that connected here is sent to over that
+    /// connection, as a router inside this network lets it reach in but
+    /// nothing reach out to it.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_routed_peer_that_connected_here_is_sent_to_over_its_own_connection() {
+        let pair = ReplyPair::connected();
+        pair.server.note_quic_source(ROUTED_OWNER, client_addr(&pair));
+
+        pair.server
+            .send(&numbered(&pair.server, 5, 64), &SendTarget::UserData(&unreachable_routed()))
+            .expect("send");
+
+        let delivered = pair.client_loop.recv_within(Duration::from_secs(3));
+        let (_, message) = delivered.expect("the client is reached over its own connection");
+        assert_eq!(counter_of(&message), 5);
+        assert_eq!(pair.server.engine.stats().dial_attempts, 0, "nothing is dialed");
+        pair.stop();
+    }
+
+    /// Once sent to over its own connection, the peer is announced to there as
+    /// well, or it would let this participant's lease run out.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn announcements_follow_a_routed_peer_sent_to_over_its_own_connection() {
+        let pair = ReplyPair::connected();
+        pair.server.note_quic_source(ROUTED_OWNER, client_addr(&pair));
+        let sedp = sent_by(&pair.server, test_message(USER_WRITER_KIND, b"sedp"));
+        pair.server.send(&sedp, &SendTarget::SEDPDiscovery(&unreachable_routed())).expect("send");
+        assert_eq!(pair.client_loop.recv().0, DeliveryKind::Discovery);
+        let spdp = sent_by(&pair.server, test_message(BUILTIN_WRITER_KIND, b"spdp"));
+
+        pair.server.send(&spdp, &SendTarget::SPDPDiscovery { initial_peers: &[] }).expect("send");
+
+        let (kind, message) = pair.client_loop.recv();
+        assert_eq!(kind, DeliveryKind::Discovery);
+        assert_eq!(message.data.as_ref(), test_framed(&spdp).as_slice());
+        pair.stop();
+    }
+
+    /// Heard at an address no connection came from, the peer is reached where
+    /// it is routed, as before; with no route nothing is dialed.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_routed_peer_with_no_connection_here_is_reached_where_it_is_routed() {
+        let pair = ReplyPair::connected();
+        pair.server.note_quic_source(ROUTED_OWNER, "127.0.0.1:9".parse().unwrap());
+
+        pair.server
+            .send(&numbered(&pair.server, 6, 64), &SendTarget::UserData(&unreachable_routed()))
+            .expect("send");
+
+        assert!(pair.client_loop.recv_within(Duration::from_millis(500)).is_none());
+        assert_eq!(pair.server.engine.stats().dial_attempts, 0);
+        assert!(pair.server.reply_peers().is_empty());
+        pair.stop();
+    }
+
+    /// Only a routed locator names its owner, so only it looks for the owner's
+    /// own connection; any other is dialed as it says.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_locator_that_names_no_owner_is_dialed_as_before() {
+        let pair = ReplyPair::connected();
+        pair.server.note_quic_source(ROUTED_OWNER, client_addr(&pair));
+        let SocketAddr::V4(at) = client_addr(&pair) else { unreachable!() };
+        let plain = Locator::from_quic_v4(*at.ip(), u32::from(at.port()));
+
+        pair.server
+            .send(&numbered(&pair.server, 7, 64), &SendTarget::UserData(&plain))
+            .expect("send");
+
+        assert_eq!(pair.server.engine.stats().dial_attempts, 1);
         pair.stop();
     }
 
