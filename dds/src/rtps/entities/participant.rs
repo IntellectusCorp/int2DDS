@@ -567,6 +567,9 @@ impl Participant {
     /// one wins, since a NAT may move the peer to a new mapping.
     pub(crate) fn note_quic_source(&self, remote_prefix: GuidPrefix, source: SocketAddr) {
         self.remote_quic_source.insert(remote_prefix, source);
+        if let Some(transport) = self.transport.get() {
+            transport.note_quic_source(remote_prefix, source);
+        }
     }
 
     /// Where the peer was last heard from over QUIC, if it ever was.

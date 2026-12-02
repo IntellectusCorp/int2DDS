@@ -212,7 +212,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
 
         let resolve = |announced: &[Locator]| {
             let observed = match source {
-                Some(source) => observed_quic_locators(announced, source),
+                Some(source) => observed_quic_locators(remote_prefix, announced, source),
                 None => announced.to_vec(),
             };
             participant.routed_locators(remote_prefix, observed)

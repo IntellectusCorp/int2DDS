@@ -192,10 +192,10 @@ impl Locator {
         Self::new(LOCATOR_KIND_QUIC_V4, port, address)
     }
 
-    /// Create a QUIC locator for a peer without a listener: the address its
-    /// connection came from, which is answered over that connection, never dialed.
-    pub fn from_quic_v4_reply(ip_addr: Ipv4Addr, port: u32) -> Self {
+    /// Create a QUIC locator for a peer without a listener
+    pub fn from_quic_v4_reply(owner: GuidPrefix, ip_addr: Ipv4Addr, port: u32) -> Self {
         let mut address = [0u8; 16];
+        address[0..12].copy_from_slice(&owner);
         address[12..16].copy_from_slice(&ip_addr.octets());
         Self::new(LOCATOR_KIND_QUIC_V4_REPLY, port, address)
     }
@@ -283,6 +283,12 @@ impl Locator {
     /// Whether this QUIC locator is sent where the engine routes its owner.
     pub fn is_quic_routed(&self) -> bool {
         self.kind == LOCATOR_KIND_QUIC_V4_ROUTED
+    }
+
+    /// The participant a reply locator answers, so a reconnected peer is answered
+    /// where it was heard last; `None` for any other kind.
+    pub fn reply_owner(&self) -> Option<GuidPrefix> {
+        self.is_quic_reply().then(|| self.address[..12].try_into().expect("12 bytes"))
     }
 
     /// The participant a routed locator belongs to; `None` for any other kind.
@@ -419,7 +425,11 @@ pub(crate) fn same_host_locators(locators: &[Locator], ipv4_destination: Ipv4Add
 /// A peer heard over QUIC that announces no QUIC locator runs no listener, so a
 /// reply locator to the address its connection came from is appended. A list
 /// with a QUIC locator is the peer's word that it listens there, and is kept.
-pub(crate) fn observed_quic_locators(locators: &[Locator], source: SocketAddr) -> Vec<Locator> {
+pub(crate) fn observed_quic_locators(
+    owner: GuidPrefix,
+    locators: &[Locator],
+    source: SocketAddr,
+) -> Vec<Locator> {
     let SocketAddr::V4(source) = source else {
         return locators.to_vec();
     };
@@ -428,7 +438,7 @@ pub(crate) fn observed_quic_locators(locators: &[Locator], source: SocketAddr) -
     }
 
     let mut redirected = locators.to_vec();
-    redirected.push(Locator::from_quic_v4_reply(*source.ip(), u32::from(source.port())));
+    redirected.push(Locator::from_quic_v4_reply(owner, *source.ip(), u32::from(source.port())));
     redirected
 }
 
@@ -705,12 +715,12 @@ mod tests {
     const NAT_MAPPING: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
 
     fn reply_to_nat_mapping() -> Locator {
-        Locator::from_quic_v4_reply(NAT_MAPPING, 40001)
+        Locator::from_quic_v4_reply(OWNER, NAT_MAPPING, 40001)
     }
 
     #[test]
     fn a_reply_locator_is_a_quic_locator_of_its_own_kind() {
-        let reply = Locator::from_quic_v4_reply(NAT_MAPPING, 40001);
+        let reply = Locator::from_quic_v4_reply(OWNER, NAT_MAPPING, 40001);
         let dialed = Locator::from_quic_v4(NAT_MAPPING, 40001);
 
         assert!(reply.is_quic());
@@ -719,6 +729,9 @@ mod tests {
         assert_ne!(reply, dialed);
         assert_eq!(reply.to_ip_v4_addr(), NAT_MAPPING);
         assert_eq!(reply.port(), 40001);
+        assert_eq!(reply.reply_owner(), Some(OWNER));
+        assert_eq!(dialed.reply_owner(), None);
+        assert_eq!(Locator::from_quic_v4_routed(OWNER, NAT_MAPPING, 7410).reply_owner(), None);
     }
 
     /// An announced QUIC locator is the peer's own word that it listens there,
@@ -732,7 +745,7 @@ mod tests {
         ];
         let source = SocketAddr::from((NAT_MAPPING, 40001));
 
-        assert_eq!(observed_quic_locators(&announced, source), announced);
+        assert_eq!(observed_quic_locators(OWNER, &announced, source), announced);
     }
 
     #[test]
@@ -740,7 +753,7 @@ mod tests {
         let announced = vec![Locator::from_quic_v4(NAT_MAPPING, 7410)];
         let source = SocketAddr::from((NAT_MAPPING, 7410));
 
-        assert_eq!(observed_quic_locators(&announced, source), announced);
+        assert_eq!(observed_quic_locators(OWNER, &announced, source), announced);
     }
 
     /// A peer without a QUIC listener announces no QUIC locator, yet it reached
@@ -754,7 +767,7 @@ mod tests {
         let source = SocketAddr::from((NAT_MAPPING, 40001));
 
         assert_eq!(
-            observed_quic_locators(&announced, source),
+            observed_quic_locators(OWNER, &announced, source),
             vec![
                 Locator::from_ip_v4_addr_and_port(&PRIVATE_ADDRESS, 7400),
                 Locator::from_tcp_v4(PRIVATE_ADDRESS, 7420),
@@ -767,7 +780,7 @@ mod tests {
     fn an_empty_list_gains_a_reply_locator() {
         let source = SocketAddr::from((NAT_MAPPING, 40001));
 
-        assert_eq!(observed_quic_locators(&[], source), vec![reply_to_nat_mapping()]);
+        assert_eq!(observed_quic_locators(OWNER, &[], source), vec![reply_to_nat_mapping()]);
     }
 
     #[test]
@@ -775,7 +788,7 @@ mod tests {
         let source = SocketAddr::from((NAT_MAPPING, 40001));
 
         assert_eq!(
-            observed_quic_locators(&[reply_to_nat_mapping()], source),
+            observed_quic_locators(OWNER, &[reply_to_nat_mapping()], source),
             vec![reply_to_nat_mapping()]
         );
     }
@@ -785,7 +798,7 @@ mod tests {
         let announced = vec![Locator::from_ip_v4_addr_and_port(&PRIVATE_ADDRESS, 7400)];
         let source: SocketAddr = "[2001:db8::5]:40001".parse().unwrap();
 
-        assert_eq!(observed_quic_locators(&announced, source), announced);
+        assert_eq!(observed_quic_locators(OWNER, &announced, source), announced);
     }
 
     const OWNER: crate::rtps::common::guid::GuidPrefix = [0x01, 0x19, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1];

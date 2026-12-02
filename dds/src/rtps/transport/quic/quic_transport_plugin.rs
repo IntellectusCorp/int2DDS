@@ -2,7 +2,7 @@
 //! is dialed and what each message is, binds the endpoint and holds the TLS
 //! policy; the engine carries the connections.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::ops::RangeInclusive;
@@ -30,7 +30,7 @@ use crate::rtps::transport::quic::engine::{
 use crate::rtps::transport::quic::quic_config::QuicConfig;
 use crate::rtps::transport::quic::quic_host::{credentials_from, CoreQuicHost};
 use crate::rtps::transport::quic::quic_properties::{
-    PROP_QUIC_BRIDGE, PROP_QUIC_BRIDGE_SERVER_NAME,
+    PROP_QUIC_BRIDGE, PROP_QUIC_BRIDGE_SERVER_NAME, PROP_QUIC_PUBLIC_ADDRESS,
 };
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
 use crate::rtps::transport::tls::policy::TlsPolicyHandle;
@@ -57,7 +57,7 @@ pub(crate) struct QuicTransportPlugin {
 
     /// Advertised in place of the per-NIC addresses when the participant sits
     /// behind NAT and its peers cannot reach those.
-    public_address: Option<SocketAddr>,
+    public_address: Option<PublicAddress>,
 
     accept_undefined_peers: bool,
 
@@ -67,6 +67,10 @@ pub(crate) struct QuicTransportPlugin {
     /// Peers without a listener this participant has answered over their own
     /// connection, which the announcements reach the same way.
     reply_peers: Mutex<HashSet<SocketAddr>>,
+
+    /// Where each peer was last heard from over QUIC: a reply locator holds
+    /// the address of the connection it was made from, which a reconnect leaves.
+    reply_sources: Mutex<HashMap<GuidPrefix, SocketAddr>>,
 
     /// Send every message as a QUIC DATAGRAM rather than on a stream.
     engine: QuicEngine,
@@ -132,6 +136,7 @@ impl QuicTransportPlugin {
                  int2dds.transport.QUICv4.public_address to announce",
             ));
         }
+        let public_address = resolve_public_address(quic_config.public_address.as_deref())?;
         if peers.is_empty() && quic_config.bridge.is_none() {
             info!(
                 "[QuicTransportPlugin] No QUIC initial peers (domain={domain_id}): this \
@@ -205,10 +210,11 @@ impl QuicTransportPlugin {
             dial_gate,
             announce_targets,
             reported_unreachable: Mutex::new(HashSet::new()),
-            public_address: quic_config.public_address,
+            public_address,
             accept_undefined_peers: quic_config.accept_undefined_peers,
             dial_only,
             reply_peers: Mutex::new(HashSet::new()),
+            reply_sources: Mutex::new(HashMap::new()),
             engine,
             listener: Mutex::new(Some(listener)),
             identity,
@@ -225,10 +231,9 @@ impl QuicTransportPlugin {
             return Vec::new();
         }
 
-        if let Some(public_addr) = self.public_address {
-            if let IpAddr::V4(v4) = public_addr.ip() {
-                return vec![Locator::from_quic_v4(v4, public_addr.port() as u32)];
-            }
+        if let Some(public) = self.public_address {
+            let port = public.port.unwrap_or(self.listener_port);
+            return vec![Locator::from_quic_v4(public.ip, port as u32)];
         }
 
         if let Some(ext_ip) = crate::common::env::get_external_address() {
@@ -421,6 +426,12 @@ impl QuicTransportPlugin {
     /// Record that a participant lives at `addr`, so announcements keep going
     /// there and the address is never given up on.
     fn destination(&self, locator: &Locator) -> Option<SocketAddr> {
+        let reply_sources = lock(&self.reply_sources);
+        if let Some(latest) = reply_destination(locator, |owner| reply_sources.get(&owner).copied())
+        {
+            return Some(latest);
+        }
+        drop(reply_sources);
         quic_destination(locator, |owner, announced| self.engine.route(&owner, announced))
     }
 
@@ -628,6 +639,14 @@ impl TransportPlugin for QuicTransportPlugin {
         debug!("[QuicTransportPlugin] Closed");
     }
 
+    /// A peer that moved leaves its old address behind, so announcements stop going there.
+    fn note_quic_source(&self, owner: GuidPrefix, source: SocketAddr) {
+        let previous = lock(&self.reply_sources).insert(owner, source);
+        if let Some(previous) = previous.filter(|&previous| previous != source) {
+            self.reply_peers().remove(&previous);
+        }
+    }
+
     fn disconnect_peer(&self, locators: &[Locator]) {
         let mut seen: Vec<SocketAddr> = Vec::new();
         for locator in locators {
@@ -721,6 +740,44 @@ fn user_stream_key(data: &[u8]) -> StreamKey {
     }
 }
 
+/// Where peers reach this participant from outside its NAT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublicAddress {
+    pub ip: Ipv4Addr,
+    /// `None` announces the bound port, as a 1:1 NAT keeps it.
+    pub port: Option<u16>,
+}
+
+/// `None` when unset. Takes `IP` or `IP:port` in IPv4; anything else fails
+/// with InvalidInput, so a typo cannot quietly announce the private address.
+fn resolve_public_address(setting: Option<&str>) -> io::Result<Option<PublicAddress>> {
+    let Some(setting) = setting else { return Ok(None) };
+    let invalid = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{PROP_QUIC_PUBLIC_ADDRESS} = {setting:?}: {why}"),
+        )
+    };
+
+    if let Ok(ip) = setting.parse::<Ipv4Addr>() {
+        return Ok(Some(PublicAddress { ip, port: None }));
+    }
+    match setting.parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(addr)) if addr.port() != 0 => {
+            Ok(Some(PublicAddress { ip: *addr.ip(), port: Some(addr.port()) }))
+        }
+        Ok(SocketAddr::V4(_)) => Err(invalid("port 0 cannot be reached")),
+        Ok(SocketAddr::V6(_)) => Err(invalid("QUIC announces IPv4 addresses only")),
+        Err(_) if setting.parse::<IpAddr>().is_ok() => {
+            Err(invalid("QUIC announces IPv4 addresses only"))
+        }
+        Err(_) => Err(invalid(
+            "expected an IPv4 address with an optional port, such as 203.0.113.5 or \
+             203.0.113.5:7410",
+        )),
+    }
+}
+
 /// The Bridge settings, resolved once when the participant is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedBridge {
@@ -787,6 +844,19 @@ fn resolve_bridge(
         name: config.bridge_name.clone(),
         peers: config.bridge_peers.clone(),
     }))
+}
+
+/// Where a reply locator's owner was heard last, when that is known; `None`
+/// leaves the locator to `quic_destination`.
+fn reply_destination(
+    locator: &Locator,
+    latest: impl FnOnce(GuidPrefix) -> Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    locator.reply_owner().and_then(latest)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Where a QUIC locator is reached: its own address, or for a routed one
@@ -2353,9 +2423,43 @@ mod tests {
         quic_config(Some(0), peer)
     }
 
+    const REPLY_OWNER: GuidPrefix = [0x01, 0x19, 7, 7, 7, 7, 7, 7, 0, 0, 0, 1];
+
     fn reply_locator_to(addr: SocketAddr) -> Locator {
         let SocketAddr::V4(addr) = addr else { panic!("an IPv4 address") };
-        Locator::from_quic_v4_reply(*addr.ip(), u32::from(addr.port()))
+        Locator::from_quic_v4_reply(REPLY_OWNER, *addr.ip(), u32::from(addr.port()))
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_reconnected_peer_is_answered_and_announced_to_where_it_is_now() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let plugin = make_plugin(next_test_domain(), 0, &tls, server_config());
+        let old: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+        let now: SocketAddr = "203.0.113.5:50002".parse().unwrap();
+        plugin.note_quic_source(REPLY_OWNER, old);
+        plugin.reply_peers().insert(old);
+
+        plugin.note_quic_source(REPLY_OWNER, now);
+
+        assert_eq!(plugin.destination(&reply_locator_to(old)), Some(now));
+        assert!(!plugin.reply_peers().contains(&old), "announcements leave the old address");
+        certs.remove();
+    }
+
+    /// A peer that lost its connection and opened a new one from another address
+    /// is answered over the new one, though its reply locator was made earlier.
+    #[test]
+    fn a_reply_goes_where_its_owner_was_heard_last() {
+        let made_at: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+        let heard_last: SocketAddr = "203.0.113.5:50002".parse().unwrap();
+        let reply = reply_locator_to(made_at);
+
+        assert_eq!(reply_destination(&reply, |_| Some(heard_last)), Some(heard_last));
+        assert_eq!(reply_destination(&reply, |_| None), None, "unknown: as the locator says");
+        let dialed = Locator::from_quic_v4(Ipv4Addr::new(203, 0, 113, 5), 7410);
+        assert_eq!(reply_destination(&dialed, |_| Some(heard_last)), None, "only reply locators");
     }
 
     /// Refused before anything is bound, so no library is needed to see it.
@@ -2379,7 +2483,7 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
         let cfg = QuicConfig {
-            public_address: Some("203.0.113.5:7410".parse().unwrap()),
+            public_address: Some("203.0.113.5:7410".to_string()),
             ..dial_only_config("127.0.0.1:1".parse().unwrap())
         };
 
@@ -2768,6 +2872,84 @@ mod tests {
 
     fn resolved(config: &QuicConfig, tls_server_name: Option<&str>) -> ResolvedBridge {
         resolve_bridge(config, tls_server_name).expect("resolves").expect("a Bridge")
+    }
+
+    #[test]
+    fn without_a_public_address_setting_there_is_none() {
+        assert_eq!(resolve_public_address(None).unwrap(), None);
+    }
+
+    #[test]
+    fn a_public_address_keeps_the_port_it_names() {
+        assert_eq!(
+            resolve_public_address(Some("203.0.113.5:9000")).unwrap(),
+            Some(PublicAddress { ip: Ipv4Addr::new(203, 0, 113, 5), port: Some(9000) })
+        );
+    }
+
+    /// The same rule as `INT2DDS_EXTERNAL_ADDRESS`: a bare IP announces the bound port.
+    #[test]
+    fn a_public_address_without_a_port_leaves_the_port_to_the_listener() {
+        assert_eq!(
+            resolve_public_address(Some("203.0.113.5")).unwrap(),
+            Some(PublicAddress { ip: Ipv4Addr::new(203, 0, 113, 5), port: None })
+        );
+    }
+
+    #[test]
+    fn a_public_address_that_is_not_ipv4_is_refused() {
+        for setting in [
+            "203.0.113",
+            "203.0.113.5:port",
+            "203.0.113.5:0",
+            "public.example",
+            "public.example:7410",
+            "::1",
+            "[2001:db8::5]:7410",
+        ] {
+            let error = resolve_public_address(Some(setting)).expect_err(setting);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{setting}");
+            assert!(error.to_string().contains(PROP_QUIC_PUBLIC_ADDRESS), "{error}");
+            assert!(error.to_string().contains(setting), "names the setting: {error}");
+        }
+    }
+
+    /// Refused before anything is bound, so no library is needed to see it.
+    #[test]
+    fn a_participant_with_an_unreadable_public_address_is_refused() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let cfg = QuicConfig { public_address: Some("203.0.113".to_string()), ..server_config() };
+
+        let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
+            .err()
+            .expect("a public address that cannot be read is refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("public_address"), "{error}");
+        certs.remove();
+    }
+
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_public_address_is_announced_with_the_bound_port_unless_it_names_one() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let announced = |setting: &str| {
+            let cfg =
+                QuicConfig { public_address: Some(setting.to_string()), ..quic_config(None, peer) };
+            let plugin = make_plugin(next_test_domain(), 0, &tls, cfg);
+            let locators = plugin.advertised_default_unicast_locators();
+            assert_eq!(locators, plugin.advertised_metatraffic_unicast_locators());
+            (locators, plugin.listener_port)
+        };
+
+        let (bare, bound) = announced("203.0.113.5");
+        assert_eq!(bare, [Locator::from_quic_v4(Ipv4Addr::new(203, 0, 113, 5), bound as u32)]);
+        let (named, _) = announced("203.0.113.5:9000");
+        assert_eq!(named, [Locator::from_quic_v4(Ipv4Addr::new(203, 0, 113, 5), 9000)]);
+        certs.remove();
     }
 
     #[test]

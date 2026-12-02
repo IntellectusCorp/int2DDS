@@ -1,6 +1,5 @@
 //! QUIC transport parameters resolved from a participant's `PropertyQosPolicy`.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::dcps::infrastructure::qos_policy::{
@@ -20,7 +19,8 @@ use crate::rtps::transport::TransportType;
 pub(crate) struct QuicConfig {
     pub transport_type: TransportType,
     pub bind_port: Option<u16>,
-    pub public_address: Option<SocketAddr>,
+    /// As written; `QuicTransportPlugin` resolves it.
+    pub public_address: Option<String>,
     pub initial_peers: Vec<PeerSpec>,
 
     /// How many participant slots a host named by the wildcard port stands for.
@@ -77,7 +77,7 @@ impl TransportConfig for QuicConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(crate::rtps::transport::get_transport_type),
             bind_port: prop_parse::<u16>(property, PROP_QUIC_BIND_PORT),
-            public_address: prop_parse::<SocketAddr>(property, PROP_QUIC_PUBLIC_ADDRESS),
+            public_address: text(property, PROP_QUIC_PUBLIC_ADDRESS),
             initial_peers: property
                 .find_property(PROP_INITIAL_PEERS)
                 .map(crate::rtps::transport::peer_spec::parse_peer_specs)
@@ -286,6 +286,18 @@ mod tests {
         assert_eq!(cfg.bridge_server_name.as_deref(), Some("bridge.example"));
         assert_eq!(cfg.bridge_name.as_deref(), Some("robot-07"));
         assert_eq!(cfg.bridge_peers, ["control-*", "camera-1"], "blank entries are dropped");
+    }
+
+    #[test]
+    fn the_public_address_is_read_as_written() {
+        let _env = clear_env();
+        let mut p = PropertyQosPolicy::default();
+        p.add_property(PROP_QUIC_PUBLIC_ADDRESS, " 203.0.113.5 ", false);
+        assert_eq!(QuicConfig::from_property(&p, 0).public_address.as_deref(), Some("203.0.113.5"));
+
+        let mut blank = PropertyQosPolicy::default();
+        blank.add_property(PROP_QUIC_PUBLIC_ADDRESS, "  ", false);
+        assert_eq!(QuicConfig::from_property(&blank, 0).public_address, None);
     }
 
     #[test]

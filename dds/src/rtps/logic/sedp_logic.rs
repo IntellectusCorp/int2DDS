@@ -1396,7 +1396,7 @@ impl SedpLogic {
         };
 
         let observed = match participant.quic_source(remote_prefix) {
-            Some(source) => observed_quic_locators(&locators, source),
+            Some(source) => observed_quic_locators(remote_prefix, &locators, source),
             None => locators,
         };
         participant.routed_locators(remote_prefix, observed)
@@ -5466,7 +5466,7 @@ mod tests {
     }
 
     fn reply_to_nat_source() -> Locator {
-        Locator::from_quic_v4_reply(Ipv4Addr::new(203, 0, 113, 5), 40001)
+        Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::new(203, 0, 113, 5), 40001)
     }
 
     fn announced_without_a_quic_listener() -> SPDPDiscoveredParticipantData {
@@ -5495,7 +5495,7 @@ mod tests {
 
         sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
-        let reply = vec![Locator::from_quic_v4_reply(Ipv4Addr::LOCALHOST, 40001)];
+        let reply = vec![Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::LOCALHOST, 40001)];
         assert_eq!(data.metatraffic_unicast_locator_list(), &reply);
         assert_eq!(data.default_unicast_locator_list(), &reply);
     }
@@ -5566,7 +5566,7 @@ mod tests {
 
         assert_eq!(
             sedp_logic.endpoint_unicast_locators(Vec::new(), BEHIND_NAT),
-            vec![Locator::from_quic_v4_reply(Ipv4Addr::LOCALHOST, 40001)]
+            vec![Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::LOCALHOST, 40001)]
         );
     }
 
@@ -5660,6 +5660,60 @@ mod tests {
         }
     }
 
+    /// Records the sources the participant hands on, as the QUIC transport keeps them.
+    #[derive(Default)]
+    struct SourceRecorder {
+        heard: std::sync::Mutex<Vec<(GuidPrefix, SocketAddr)>>,
+    }
+
+    impl TransportPlugin for SourceRecorder {
+        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+        fn note_quic_source(&self, owner: GuidPrefix, source: SocketAddr) {
+            self.heard.lock().unwrap().push((owner, source));
+        }
+    }
+
+    /// The transport answers reply locators where their owner was heard last,
+    /// so it hears of every source the participant notes.
+    #[test]
+    fn a_noted_quic_source_reaches_the_transport() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+        let recorder = Arc::new(SourceRecorder::default());
+        participant.set_transport_for_tests(recorder.clone());
+
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(*recorder.heard.lock().unwrap(), vec![(BEHIND_NAT, nat_source())]);
+        assert_eq!(participant.quic_source(BEHIND_NAT), Some(nat_source()));
+    }
+
     fn logic_with_a_bridge() -> (Arc<Participant>, SedpLogic) {
         let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
         let transport: Arc<dyn TransportPlugin> = Arc::new(RoutingTransport);
@@ -5751,8 +5805,9 @@ mod tests {
 
         sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
 
-        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply_to_nat_source()]);
-        assert_eq!(data.default_unicast_locator_list(), &vec![reply_to_nat_source()]);
+        let reply = Locator::from_quic_v4_reply(INTRODUCED, Ipv4Addr::new(203, 0, 113, 5), 40001);
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply.clone()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![reply]);
     }
 
     #[test]

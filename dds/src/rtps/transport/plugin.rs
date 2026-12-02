@@ -198,6 +198,10 @@ pub(crate) trait TransportPlugin: Send + Sync {
     /// transport is made. Only a transport configured with a Bridge acts on it.
     fn register_bridge(&self, _prefix: GuidPrefix) {}
 
+    /// Where `owner`'s last QUIC message came from. QUIC answers a peer without a
+    /// listener there, so a peer that reconnected from a new address is reached.
+    fn note_quic_source(&self, _owner: GuidPrefix, _source: SocketAddr) {}
+
     /// Take ownership of the discovery multicast message source.
     ///
     /// Returns `None` if the transport does not support multicast (e.g., TCP).
