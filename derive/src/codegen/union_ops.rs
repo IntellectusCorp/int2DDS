@@ -439,19 +439,6 @@ fn generate_value_serialization(
         SerializationMethod::Bool => quote! { serializer.serialize_bool(*value)?; },
         SerializationMethod::Char => quote! { serializer.serialize_char(*value)?; },
         SerializationMethod::String => quote! { serializer.serialize_string(value)?; },
-        SerializationMethod::VecU8 => quote! { serializer.serialize_byte_sequence(value)?; },
-        SerializationMethod::VecU16 => quote! { serializer.serialize_u16_sequence(value)?; },
-        SerializationMethod::VecU32 => quote! { serializer.serialize_u32_sequence(value)?; },
-        SerializationMethod::VecU64 => quote! { serializer.serialize_u64_sequence(value)?; },
-        SerializationMethod::VecI8 => quote! { serializer.serialize_i8_sequence(value)?; },
-        SerializationMethod::VecI16 => quote! { serializer.serialize_i16_sequence(value)?; },
-        SerializationMethod::VecI32 => quote! { serializer.serialize_i32_sequence(value)?; },
-        SerializationMethod::VecI64 => quote! { serializer.serialize_i64_sequence(value)?; },
-        SerializationMethod::VecF32 => quote! { serializer.serialize_f32_sequence(value)?; },
-        SerializationMethod::VecF64 => quote! { serializer.serialize_f64_sequence(value)?; },
-        SerializationMethod::VecBool => quote! { serializer.serialize_bool_sequence(value)?; },
-        SerializationMethod::VecChar => quote! { serializer.serialize_char_sequence(value)?; },
-        SerializationMethod::VecString => quote! { serializer.serialize_string_sequence(value)?; },
         _ => {
             // Fallback to trait-based serialization
             if xcdr {
@@ -489,45 +476,6 @@ fn generate_value_deserialization(
         SerializationMethod::Bool => quote! { let value = deserializer.deserialize_bool()?; },
         SerializationMethod::Char => quote! { let value = deserializer.deserialize_char()?; },
         SerializationMethod::String => quote! { let value = deserializer.deserialize_string()?; },
-        SerializationMethod::VecU8 => {
-            quote! { let value = deserializer.deserialize_byte_sequence()?; }
-        }
-        SerializationMethod::VecU16 => {
-            quote! { let value = deserializer.deserialize_u16_sequence()?; }
-        }
-        SerializationMethod::VecU32 => {
-            quote! { let value = deserializer.deserialize_u32_sequence()?; }
-        }
-        SerializationMethod::VecU64 => {
-            quote! { let value = deserializer.deserialize_u64_sequence()?; }
-        }
-        SerializationMethod::VecI8 => {
-            quote! { let value = deserializer.deserialize_i8_sequence()?; }
-        }
-        SerializationMethod::VecI16 => {
-            quote! { let value = deserializer.deserialize_i16_sequence()?; }
-        }
-        SerializationMethod::VecI32 => {
-            quote! { let value = deserializer.deserialize_i32_sequence()?; }
-        }
-        SerializationMethod::VecI64 => {
-            quote! { let value = deserializer.deserialize_i64_sequence()?; }
-        }
-        SerializationMethod::VecF32 => {
-            quote! { let value = deserializer.deserialize_f32_sequence()?; }
-        }
-        SerializationMethod::VecF64 => {
-            quote! { let value = deserializer.deserialize_f64_sequence()?; }
-        }
-        SerializationMethod::VecBool => {
-            quote! { let value = deserializer.deserialize_bool_sequence()?; }
-        }
-        SerializationMethod::VecChar => {
-            quote! { let value = deserializer.deserialize_char_sequence()?; }
-        }
-        SerializationMethod::VecString => {
-            quote! { let value = deserializer.deserialize_string_sequence()?; }
-        }
         _ => {
             // Fallback to trait-based deserialization
             let field_type = ty;
