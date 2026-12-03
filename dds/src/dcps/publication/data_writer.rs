@@ -605,17 +605,19 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         }
     }
 
+    // `compute_handle` runs only when the key is not registered yet.
     fn resolve_dispose_key(
         &self,
         serialized_key: SerializedData,
-        computed_handle: InstanceHandle,
         user_handle: InstanceHandle,
+        compute_handle: impl FnOnce(&[u8]) -> InstanceHandle,
     ) -> DdsResult<(SerializedData, InstanceHandle)> {
-        let instance_handle = {
+        let registered = {
             let key_instances =
                 self.key_instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            key_instances.get(&serialized_key).copied().unwrap_or(computed_handle)
+            key_instances.get(&serialized_key).copied()
         };
+        let instance_handle = registered.unwrap_or_else(|| compute_handle(&serialized_key));
         let resolved = Self::resolve_handle(instance_handle, user_handle)?;
         Ok((serialized_key, resolved))
     }
@@ -698,9 +700,10 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         Self::validate_timestamp(&timestamp)?;
 
         let serialized_key = self.type_support.serialize_key(data as &dyn Any)?;
-        let computed_handle = self.type_support.compute_key(data as &dyn Any);
         let (serialized_key, resolved_handle) =
-            self.resolve_dispose_key(serialized_key, computed_handle, handle)?;
+            self.resolve_dispose_key(serialized_key, handle, |key| {
+                self.type_support.compute_key_from_serialized_key(data as &dyn Any, key)
+            })?;
 
         self.dispose_inner(serialized_key, resolved_handle, timestamp, Some(data))
     }
@@ -817,15 +820,16 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             )?
         };
 
-        let key_info = if self.type_support.is_compute_key_provided() {
-            let serialized_key = self.type_support.serialize_key(data as &dyn Any)?;
-            let computed_handle = self.type_support.compute_key(data as &dyn Any);
-            Some((serialized_key, computed_handle))
+        let serialized_key = if self.type_support.is_compute_key_provided() {
+            Some(self.type_support.serialize_key(data as &dyn Any)?)
         } else {
             None
         };
 
-        let (instance_handle, _) = self.resolve_write_instance(key_info, handle, timestamp)?;
+        let (instance_handle, _) =
+            self.resolve_write_instance(serialized_key, handle, timestamp, |key| {
+                self.type_support.compute_key_from_serialized_key(data as &dyn Any, key)
+            })?;
 
         let type_support = self.type_support.clone();
         let seq_num;
@@ -879,15 +883,16 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             )?
         };
 
-        let key_info = if self.type_support.is_compute_key_provided() {
-            let serialized_key = self.type_support.serialize_key(data as &dyn Any)?;
-            let computed_handle = self.type_support.compute_key(data as &dyn Any);
-            Some((serialized_key, computed_handle))
+        let serialized_key = if self.type_support.is_compute_key_provided() {
+            Some(self.type_support.serialize_key(data as &dyn Any)?)
         } else {
             None
         };
 
-        let (instance_handle, _) = self.resolve_write_instance(key_info, handle, timestamp)?;
+        let (instance_handle, _) =
+            self.resolve_write_instance(serialized_key, handle, timestamp, |key| {
+                self.type_support.compute_key_from_serialized_key(data as &dyn Any, key)
+            })?;
 
         let seq_num = self.add_change(
             ChangeKind::Alive,
@@ -937,10 +942,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         // Key and handle are derived canonically from the sample; any caller-
         // supplied key is ignored (bindings no longer pre-serialize the key).
         let _ = serialized_key;
-        let key_info = self.serialized_key_info(serialized_data)?;
+        let (key, computed_handle) = self.serialized_key_info(serialized_data)?.unzip();
 
         let (instance_handle, _) =
-            self.resolve_write_instance(key_info, InstanceHandle::NIL, timestamp)?;
+            self.resolve_write_instance(key, InstanceHandle::NIL, timestamp, |_| {
+                computed_handle.unwrap_or(InstanceHandle::NIL)
+            })?;
 
         self.add_change_serialized(
             ChangeKind::Alive,
@@ -995,10 +1002,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         unsafe {
             loan.change.data_mut().set_len(actual_size);
         }
-        let key_info = self.serialized_key_info(loan.change.data_mut())?;
+        let (key, computed_handle) = self.serialized_key_info(loan.change.data_mut())?.unzip();
 
         let (instance_handle, _) =
-            self.resolve_write_instance(key_info, InstanceHandle::NIL, timestamp)?;
+            self.resolve_write_instance(key, InstanceHandle::NIL, timestamp, |_| {
+                computed_handle.unwrap_or(InstanceHandle::NIL)
+            })?;
 
         let rtps_writer = self.get_rtps_writer()?;
         {
@@ -1034,26 +1043,6 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         Ok(())
     }
 
-    /// Compute an InstanceHandle from raw key bytes.
-    /// If key_bytes fits in 16 bytes, it is used directly as the KeyHash.
-    /// Otherwise, MD5 hash is computed.
-    /// Derive the canonical serialized key CDR and InstanceHandle from a full
-    /// serialized sample via the type support — the spec RTPS KeyHash projection
-    /// (§9.6.4.8, member-id order, nested @key recursion, max-size raw/MD5
-    /// threshold) that native-Rust/derive and the dynamic path also produce. A
-    /// no-key type (or a raw topic without a full TypeObject) yields an empty key
-    /// and NIL handle. This replaces the former flat actual-length hashing so the
-    /// serialized write/register/lookup handles match the wire KeyHash.
-    fn key_info_from_serialized_sample(
-        &self,
-        sample: &[u8],
-    ) -> DdsResult<(SerializedData, InstanceHandle)> {
-        let boxed = self.type_support.deserialize(sample, None)?;
-        let key = self.type_support.serialize_key(&*boxed)?;
-        let handle = self.type_support.compute_key(&*boxed);
-        Ok((key, handle))
-    }
-
     /// `Some((canonical key CDR, handle))` when this sample carries a key, else
     /// `None` (no-key topic, or no full TypeObject on a raw keyed topic).
     fn serialized_key_info(
@@ -1063,7 +1052,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         if sample.is_empty() || !self.type_support.is_compute_key_provided() {
             return Ok(None);
         }
-        let (key, handle) = self.key_info_from_serialized_sample(sample)?;
+        let (key, handle) = self.type_support.key_from_serialized_sample(sample)?;
         if key.is_empty() {
             // is_compute_key_provided() is true but the key machinery produced nothing —
             // a keyed topic whose key cannot be computed (e.g. a raw topic without a full
@@ -1121,7 +1110,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             None => return Ok(()),
         };
         let (serialized_key, resolved_handle) =
-            self.resolve_dispose_key(serialized_key, computed_handle, handle)?;
+            self.resolve_dispose_key(serialized_key, handle, |_| computed_handle)?;
 
         self.dispose_inner(serialized_key, resolved_handle, timestamp, None)
     }
@@ -2086,22 +2075,24 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// Common logic for write instance resolution: auto-register if needed, validate handle,
     /// and update deadline monitor.
     ///
-    /// `key_info`: If the topic has keys, `Some((serialized_key, computed_handle))`.
+    /// `serialized_key`: If the topic has keys, `Some(serialized_key)`.
     ///             For no-key topics, `None`.
     /// `handle`: The user-provided handle (may be NIL).
     /// `timestamp`: Source timestamp.
+    /// `compute_handle`: Computes the handle of a key not registered yet.
     ///
     /// Returns `(instance_handle, is_new_instance)`.
     fn resolve_write_instance(
         &self,
-        key_info: Option<(SerializedData, InstanceHandle)>,
+        serialized_key: Option<SerializedData>,
         handle: InstanceHandle,
         timestamp: Time,
+        compute_handle: impl FnOnce(&[u8]) -> InstanceHandle,
     ) -> DdsResult<(InstanceHandle, bool)> {
         let mut instance_handle = InstanceHandle::NIL;
         let mut is_new_instance = false;
 
-        if let Some((serialized_key, computed_handle)) = key_info {
+        if let Some(serialized_key) = serialized_key {
             let existing_handle = {
                 let key_instances =
                     self.key_instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
@@ -2111,6 +2102,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             instance_handle = if let Some(h) = existing_handle {
                 h
             } else {
+                let computed_handle = compute_handle(&serialized_key);
                 {
                     let mut instances =
                         self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
@@ -2241,7 +2233,9 @@ where
         Self::validate_timestamp(&timestamp)?;
 
         let serialized_key = self.type_support.serialize_key(instance as &dyn Any)?;
-        let handle = self.type_support.compute_key(instance as &dyn Any);
+        let handle = self
+            .type_support
+            .compute_key_from_serialized_key(instance as &dyn Any, &serialized_key);
 
         self.register_instance_inner(serialized_key, handle, timestamp)
     }

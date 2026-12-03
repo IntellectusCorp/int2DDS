@@ -171,6 +171,28 @@ pub trait TypeSupport: Send + Sync + 'static {
         Ok(std::sync::Arc::from(payload))
     }
     fn compute_key(&self, data: &dyn Any) -> InstanceHandle;
+
+    // Instance handle of `data` from its `serialize_key` output. Default recomputes from
+    // `data`; generated impls hash the given bytes instead of serializing the key again.
+    fn compute_key_from_serialized_key(
+        &self,
+        data: &dyn Any,
+        _serialized_key: &[u8],
+    ) -> InstanceHandle {
+        self.compute_key(data)
+    }
+
+    // Key and instance handle of a full serialized sample (with encapsulation header).
+    fn key_from_serialized_sample(
+        &self,
+        sample: &[u8],
+    ) -> DdsResult<(SerializedData, InstanceHandle)> {
+        let data = self.deserialize(sample, None)?;
+        let key = self.serialize_key(&*data)?;
+        let handle = self.compute_key_from_serialized_key(&*data, &key);
+        Ok((key, handle))
+    }
+
     fn is_compute_key_provided(&self) -> bool;
     fn get_extensibility_kind(&self) -> crate::serialize::xcdr::ExtensibilityKind;
 

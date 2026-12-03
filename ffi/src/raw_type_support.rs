@@ -274,6 +274,22 @@ impl TypeSupport for RawTypeSupport {
         InstanceHandle::NIL
     }
 
+    fn key_from_serialized_sample(
+        &self,
+        sample: &[u8],
+    ) -> DdsResult<(SerializedData, InstanceHandle)> {
+        // Parse the borrowed sample once for both key and handle. As in `serialize_key`,
+        // no full TypeObject or an unparsable sample yields an empty key.
+        if let Some(dts) = &self.dynamic_key_support {
+            if let Ok(dyn_data) = deserialize_dynamic_data(sample, dts.dynamic_type()) {
+                let key = dts.serialize_key(&dyn_data)?;
+                let handle = dts.compute_key_from_serialized_key(&dyn_data, &key);
+                return Ok((key, handle));
+            }
+        }
+        Ok((Arc::from(Vec::new()), InstanceHandle::NIL))
+    }
+
     fn is_compute_key_provided(&self) -> bool {
         self.has_key
     }

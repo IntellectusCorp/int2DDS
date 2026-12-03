@@ -98,24 +98,18 @@ fn generate_key_impls_from_fields(
     let bytes_post_process = if is_single_unbounded_string {
         quote! {
             // Drop the 4-byte encapsulation prefix; CDR alignment was relative to it.
-            let mut bytes = serializer.into_bytes();
-            bytes.drain(..4);
-            while bytes.len() > 1 && bytes[bytes.len() - 1] == 0 {
-                let prev_byte = bytes[bytes.len() - 2];
-                if prev_byte == 0 {
-                    bytes.pop();
-                } else {
-                    break;
-                }
+            let bytes = serializer.into_bytes();
+            let mut end = bytes.len();
+            while end > 5 && bytes[end - 1] == 0 && bytes[end - 2] == 0 {
+                end -= 1;
             }
-            Ok(std::sync::Arc::from(bytes))
+            Ok(std::sync::Arc::from(&bytes[4..end]))
         }
     } else {
         quote! {
             // Drop the 4-byte encapsulation prefix; CDR alignment was relative to it.
-            let mut bytes = serializer.into_bytes();
-            bytes.drain(..4);
-            Ok(std::sync::Arc::from(bytes))
+            let bytes = serializer.into_bytes();
+            Ok(std::sync::Arc::from(&bytes[4..]))
         }
     };
 
@@ -342,21 +336,9 @@ fn generate_key_impls_from_fields(
 
     };
 
-    // Per RTPS KeyHash step 5: raw (zero-padded to 16) iff the KeyHolder's *maximum*
-    // serialized size is <= 16; otherwise MD5 of the actual stream. An unbounded key
-    // member (e.g. single unbounded string) has no finite maximum => always MD5.
     let compute_logic = quote! {
         match self.serialize_key(data) {
-            Ok(cdr_data) => {
-                match <#full_type as #crate_path::serialize::KeyHolder>::key_holder_max_size() {
-                    Some(max_size) if max_size <= 16 => {
-                        #crate_path::common::instance_handle::InstanceHandle::from_key_cdr(&cdr_data)
-                    }
-                    _ => {
-                        #crate_path::common::instance_handle::InstanceHandle::from_key_cdr_hashed(&cdr_data)
-                    }
-                }
-            }
+            Ok(cdr_data) => self.compute_key_from_serialized_key(data, &cdr_data),
             Err(e) => {
                 #crate_path::log::error!("Warning: Key serialization failed for type {}: {:?}. Using NIL instance handle.",
                     std::any::type_name::<#full_type>(), e);
@@ -365,12 +347,30 @@ fn generate_key_impls_from_fields(
         }
     };
 
+    // Per RTPS KeyHash step 5: raw (zero-padded to 16) iff the KeyHolder's *maximum*
+    // serialized size is <= 16; otherwise MD5 of the actual stream. An unbounded key
+    // member (e.g. single unbounded string) has no finite maximum => always MD5.
     let compute_key_impl = quote! {
         fn compute_key(&self, data: &dyn std::any::Any) -> #crate_path::common::instance_handle::InstanceHandle {
             if data.downcast_ref::<#full_type>().is_some() {
                 #compute_logic
             } else {
                 #crate_path::common::instance_handle::InstanceHandle::NIL
+            }
+        }
+
+        fn compute_key_from_serialized_key(
+            &self,
+            _data: &dyn std::any::Any,
+            serialized_key: &[u8],
+        ) -> #crate_path::common::instance_handle::InstanceHandle {
+            match <#full_type as #crate_path::serialize::KeyHolder>::key_holder_max_size() {
+                Some(max_size) if max_size <= 16 => {
+                    #crate_path::common::instance_handle::InstanceHandle::from_key_cdr(serialized_key)
+                }
+                _ => {
+                    #crate_path::common::instance_handle::InstanceHandle::from_key_cdr_hashed(serialized_key)
+                }
             }
         }
     };

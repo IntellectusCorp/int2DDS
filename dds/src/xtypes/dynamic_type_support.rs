@@ -41,6 +41,8 @@ pub struct DynamicTypeSupport {
     /// advertise dependencies for cross-participant TypeLookup. Empty when built
     /// without a registry.
     dependencies: Vec<(TypeIdentifier, TypeObject)>,
+    /// Key holder maximum serialized size (KeyHash raw/MD5 threshold).
+    key_max_size: Option<usize>,
 }
 
 impl DynamicTypeSupport {
@@ -88,6 +90,7 @@ impl DynamicTypeSupport {
         let type_name = Self::extract_type_name(&complete_type_object);
 
         let dynamic_type = build(complete_type_object, &type_identifier)?;
+        let key_max_size = key_holder_max_size(&dynamic_type);
 
         Ok(Self {
             dynamic_type: Arc::new(dynamic_type),
@@ -95,6 +98,7 @@ impl DynamicTypeSupport {
             type_identifier,
             type_object,
             dependencies: Vec::new(),
+            key_max_size,
         })
     }
 
@@ -163,6 +167,7 @@ impl Default for DynamicTypeSupport {
                     crate::xtypes::CompleteStructType::default(),
                 )),
                 dependencies: Vec::new(),
+                key_max_size: None,
             }
         })
     }
@@ -286,15 +291,24 @@ impl TypeSupport for DynamicTypeSupport {
         };
 
         match serialize_key_cdr(dynamic_data) {
-            Ok((key_cdr, _single)) if !key_cdr.is_empty() => {
-                // RTPS KeyHash step 5: the raw-vs-MD5 decision is made on the key
-                // holder's *maximum* serialized size, not the actual length.
-                match key_holder_max_size(&self.dynamic_type) {
-                    Some(n) if n <= 16 => InstanceHandle::from_key_cdr(&key_cdr),
-                    _ => InstanceHandle::from_key_cdr_hashed(&key_cdr),
-                }
-            }
-            _ => InstanceHandle::NIL,
+            Ok((key_cdr, _single)) => self.compute_key_from_serialized_key(data, &key_cdr),
+            Err(_) => InstanceHandle::NIL,
+        }
+    }
+
+    fn compute_key_from_serialized_key(
+        &self,
+        _data: &dyn Any,
+        serialized_key: &[u8],
+    ) -> InstanceHandle {
+        if serialized_key.is_empty() {
+            return InstanceHandle::NIL;
+        }
+        // RTPS KeyHash step 5: the raw-vs-MD5 decision is made on the key
+        // holder's *maximum* serialized size, not the actual length.
+        match self.key_max_size {
+            Some(n) if n <= 16 => InstanceHandle::from_key_cdr(serialized_key),
+            _ => InstanceHandle::from_key_cdr_hashed(serialized_key),
         }
     }
 
