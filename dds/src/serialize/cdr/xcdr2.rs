@@ -357,6 +357,14 @@ impl<'a> Xcdr2Deserializer<'a> {
         Ok(count)
     }
 
+    /// Preallocation for a wire-declared count of `T`: clamped to the bytes left and to
+    /// `MAX_PREALLOC_BYTES`, never an error (elements may take no bytes on the wire).
+    #[inline]
+    pub(super) fn capacity_hint<T>(&self, count: usize) -> usize {
+        let remaining = self.data.len().saturating_sub(self.position);
+        count.min(remaining).min(super::MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1))
+    }
+
     /// Read DHEADER (4-byte object size for APPENDABLE/MUTABLE types)
     pub fn read_dheader(&mut self) -> Result<u32, CdrError> {
         self.deserialize_u32()

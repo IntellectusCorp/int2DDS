@@ -16,12 +16,12 @@ pub use member_default::{
 #[macro_export]
 macro_rules! impl_primitive_serialization {
     (
-        trait Serialize = $serialize_trait:ident::$serialize_method:ident,
-        trait Deserialize = $deserialize_trait:ident::$deserialize_method:ident,
+        trait Serialize = $serialize_trait:ident::$serialize_method:ident / $slice_method:ident,
+        trait Deserialize = $deserialize_trait:ident::$deserialize_method:ident / $vec_method:ident,
         serializer = $serializer:ident,
         deserializer = $deserializer:ident,
         result = $result:ident,
-        { $($ty:ty => ($ser_fn:ident, $de_fn:ident)),+ $(,)? }
+        { $($ty:ty => ($ser_fn:ident, $de_fn:ident $(; $ser_run:ident, $de_run:ident)?)),+ $(,)? }
     ) => {
         $(
             impl $serialize_trait for $ty {
@@ -30,6 +30,12 @@ macro_rules! impl_primitive_serialization {
                 fn $serialize_method(&self, serializer: &mut $serializer) -> $result<()> {
                     serializer.$ser_fn(*self)
                 }
+                $(
+                    #[inline]
+                    fn $slice_method(items: &[Self], serializer: &mut $serializer) -> $result<()> {
+                        serializer.$ser_run(items)
+                    }
+                )?
             }
 
             impl $deserialize_trait for $ty {
@@ -38,6 +44,12 @@ macro_rules! impl_primitive_serialization {
                 fn $deserialize_method(deserializer: &mut $deserializer) -> $result<Self> {
                     deserializer.$de_fn()
                 }
+                $(
+                    #[inline]
+                    fn $vec_method(count: usize, deserializer: &mut $deserializer) -> $result<Vec<Self>> {
+                        deserializer.$de_run(count)
+                    }
+                )?
             }
         )+
     };

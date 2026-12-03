@@ -130,7 +130,7 @@ impl<'a> CdrDeserializer<'a> {
         F: FnMut(&mut Self) -> Result<T, CdrError>,
     {
         let length = self.deserialize_u32()? as usize;
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(self.capacity_hint::<T>(length));
         for _ in 0..length {
             result.push(deserialize_fn(self)?);
         }

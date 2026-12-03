@@ -312,6 +312,13 @@ impl<'a> CdrDeserializer<'a> {
         Ok(count)
     }
 
+    /// Preallocation for a wire-declared count of `T`: clamped to the bytes left and to
+    /// `MAX_PREALLOC_BYTES`, never an error (elements may take no bytes on the wire).
+    #[inline]
+    pub(super) fn capacity_hint<T>(&self, count: usize) -> usize {
+        count.min(self.remaining()).min(super::MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1))
+    }
+
     pub fn read_parameter_header(&mut self) -> Result<PlCdrMemberHeader, CdrError> {
         self.align(4);
         self.check_available(4)?;

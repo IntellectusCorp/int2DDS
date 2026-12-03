@@ -6,6 +6,7 @@ pub mod xcdr1;
 pub mod xcdr2;
 
 use crate::serialize::core::{Float128, SerializationError, SerializationResult};
+use serializer::sequence::checked_length;
 
 // Re-export v1 (CDR) types
 pub use xcdr1::{CdrDeserializer, CdrSerializer, PlCdrMemberHeader};
@@ -164,6 +165,9 @@ pub type XcdrResult<T> = SerializationResult<T>;
 pub type XcdrSerializer = Xcdr2Serializer;
 pub type XcdrDeserializer<'a> = Xcdr2Deserializer<'a>;
 
+/// Upper bound on the bytes preallocated for a wire-declared element count.
+const MAX_PREALLOC_BYTES: usize = 1 << 20;
+
 /// Trait for types that can be serialized using CDR
 pub trait CdrSerialize {
     /// Whether this type is a CDR primitive. Unused by classic CDR encoding
@@ -171,6 +175,18 @@ pub trait CdrSerialize {
     /// shared `impl_primitive_serialization!` macro can set it uniformly.
     const IS_PRIMITIVE: bool = false;
     fn serialize_cdr(&self, serializer: &mut CdrSerializer) -> CdrResult<()>;
+
+    /// Write `items` back to back, as the body of a sequence or array. Primitives override
+    /// this with a bulk copy.
+    fn serialize_cdr_slice(items: &[Self], serializer: &mut CdrSerializer) -> CdrResult<()>
+    where
+        Self: Sized,
+    {
+        for item in items {
+            item.serialize_cdr(serializer)?;
+        }
+        Ok(())
+    }
 }
 
 /// Trait for types that can be deserialized using CDR
@@ -178,28 +194,41 @@ pub trait CdrDeserialize: Sized {
     /// See [`CdrSerialize::IS_PRIMITIVE`].
     const IS_PRIMITIVE: bool = false;
     fn deserialize_cdr(deserializer: &mut CdrDeserializer) -> CdrResult<Self>;
+
+    /// Read `count` values written back to back. Primitives override this with a bulk copy.
+    fn deserialize_cdr_vec(
+        count: usize,
+        deserializer: &mut CdrDeserializer,
+    ) -> CdrResult<Vec<Self>> {
+        let mut result = Vec::with_capacity(deserializer.capacity_hint::<Self>(count));
+        for _ in 0..count {
+            result.push(Self::deserialize_cdr(deserializer)?);
+        }
+        Ok(result)
+    }
 }
 
 crate::impl_primitive_serialization!(
-    trait Serialize = CdrSerialize::serialize_cdr,
-    trait Deserialize = CdrDeserialize::deserialize_cdr,
+    trait Serialize = CdrSerialize::serialize_cdr / serialize_cdr_slice,
+    trait Deserialize = CdrDeserialize::deserialize_cdr / deserialize_cdr_vec,
     serializer = CdrSerializer,
     deserializer = CdrDeserializer,
     result = CdrResult,
     {
-        bool => (serialize_bool, deserialize_bool),
-        u8 => (serialize_u8, deserialize_u8),
-        i8 => (serialize_i8, deserialize_i8),
-        u16 => (serialize_u16, deserialize_u16),
-        i16 => (serialize_i16, deserialize_i16),
-        u32 => (serialize_u32, deserialize_u32),
-        i32 => (serialize_i32, deserialize_i32),
-        u64 => (serialize_u64, deserialize_u64),
-        i64 => (serialize_i64, deserialize_i64),
-        f32 => (serialize_f32, deserialize_f32),
-        f64 => (serialize_f64, deserialize_f64),
+        bool => (serialize_bool, deserialize_bool; serialize_bool_array, deserialize_bool_array),
+        u8 => (serialize_u8, deserialize_u8; serialize_byte_array, deserialize_byte_array),
+        i8 => (serialize_i8, deserialize_i8; serialize_i8_array, deserialize_i8_array),
+        u16 => (serialize_u16, deserialize_u16; serialize_u16_array, deserialize_u16_array),
+        i16 => (serialize_i16, deserialize_i16; serialize_i16_array, deserialize_i16_array),
+        u32 => (serialize_u32, deserialize_u32; serialize_u32_array, deserialize_u32_array),
+        i32 => (serialize_i32, deserialize_i32; serialize_i32_array, deserialize_i32_array),
+        u64 => (serialize_u64, deserialize_u64; serialize_u64_array, deserialize_u64_array),
+        i64 => (serialize_i64, deserialize_i64; serialize_i64_array, deserialize_i64_array),
+        f32 => (serialize_f32, deserialize_f32; serialize_f32_array, deserialize_f32_array),
+        f64 => (serialize_f64, deserialize_f64; serialize_f64_array, deserialize_f64_array),
         Float128 => (serialize_f128, deserialize_f128),
-        char => (serialize_char, deserialize_char)
+        char => (serialize_char, deserialize_char;
+                 serialize_char_array_fixed, deserialize_char_array_fixed)
     }
 );
 
@@ -217,41 +246,27 @@ impl CdrDeserialize for String {
 
 impl<T: CdrSerialize> CdrSerialize for Vec<T> {
     fn serialize_cdr(&self, serializer: &mut CdrSerializer) -> CdrResult<()> {
-        // Write sequence length
-        serializer.serialize_u32(self.len() as u32)?;
-
-        // Write sequence elements
-        for item in self {
-            item.serialize_cdr(serializer)?;
-        }
-        Ok(())
+        serializer.serialize_u32(checked_length(self.len())?)?;
+        T::serialize_cdr_slice(self, serializer)
     }
 }
 
 impl<T: CdrDeserialize> CdrDeserialize for Vec<T> {
     fn deserialize_cdr(deserializer: &mut CdrDeserializer) -> CdrResult<Self> {
-        deserializer.deserialize_sequence(|d| T::deserialize_cdr(d))
+        let length = deserializer.deserialize_u32()? as usize;
+        T::deserialize_cdr_vec(length, deserializer)
     }
 }
 
 impl<T: CdrSerialize, const N: usize> CdrSerialize for [T; N] {
     fn serialize_cdr(&self, serializer: &mut CdrSerializer) -> CdrResult<()> {
-        // Arrays are fixed size, no need to write length
-        for item in self.iter() {
-            item.serialize_cdr(serializer)?;
-        }
-        Ok(())
+        T::serialize_cdr_slice(self, serializer)
     }
 }
 
 impl<T: CdrDeserialize, const N: usize> CdrDeserialize for [T; N] {
     fn deserialize_cdr(deserializer: &mut CdrDeserializer) -> CdrResult<Self> {
-        // Collect into Vec and try to convert to array
-        let mut vec = Vec::with_capacity(N);
-        for _ in 0..N {
-            vec.push(T::deserialize_cdr(deserializer)?);
-        }
-        vec.try_into().map_err(|_| {
+        T::deserialize_cdr_vec(N, deserializer)?.try_into().map_err(|_| {
             SerializationError::DeserializationError("Failed to convert Vec to array".to_string())
         })
     }
@@ -272,6 +287,18 @@ pub trait XcdrSerialize {
     /// Defaults to `false`; primitive impls override to `true`.
     const IS_PRIMITIVE: bool = false;
     fn serialize_xcdr(&self, serializer: &mut XcdrSerializer) -> XcdrResult<()>;
+
+    /// Write `items` back to back, as the body of a sequence or array. Primitives override
+    /// this with a bulk copy.
+    fn serialize_xcdr_slice(items: &[Self], serializer: &mut XcdrSerializer) -> XcdrResult<()>
+    where
+        Self: Sized,
+    {
+        for item in items {
+            item.serialize_xcdr(serializer)?;
+        }
+        Ok(())
+    }
 }
 
 /// Trait for types that can be deserialized using XCDR
@@ -279,28 +306,41 @@ pub trait XcdrDeserialize: Sized {
     /// See [`XcdrSerialize::IS_PRIMITIVE`].
     const IS_PRIMITIVE: bool = false;
     fn deserialize_xcdr(deserializer: &mut XcdrDeserializer) -> XcdrResult<Self>;
+
+    /// Read `count` values written back to back. Primitives override this with a bulk copy.
+    fn deserialize_xcdr_vec(
+        count: usize,
+        deserializer: &mut XcdrDeserializer,
+    ) -> XcdrResult<Vec<Self>> {
+        let mut result = Vec::with_capacity(deserializer.capacity_hint::<Self>(count));
+        for _ in 0..count {
+            result.push(Self::deserialize_xcdr(deserializer)?);
+        }
+        Ok(result)
+    }
 }
 
 crate::impl_primitive_serialization!(
-    trait Serialize = XcdrSerialize::serialize_xcdr,
-    trait Deserialize = XcdrDeserialize::deserialize_xcdr,
+    trait Serialize = XcdrSerialize::serialize_xcdr / serialize_xcdr_slice,
+    trait Deserialize = XcdrDeserialize::deserialize_xcdr / deserialize_xcdr_vec,
     serializer = XcdrSerializer,
     deserializer = XcdrDeserializer,
     result = XcdrResult,
     {
-        bool => (serialize_bool, deserialize_bool),
-        u8 => (serialize_u8, deserialize_u8),
-        i8 => (serialize_i8, deserialize_i8),
-        u16 => (serialize_u16, deserialize_u16),
-        i16 => (serialize_i16, deserialize_i16),
-        u32 => (serialize_u32, deserialize_u32),
-        i32 => (serialize_i32, deserialize_i32),
-        u64 => (serialize_u64, deserialize_u64),
-        i64 => (serialize_i64, deserialize_i64),
-        f32 => (serialize_f32, deserialize_f32),
-        f64 => (serialize_f64, deserialize_f64),
+        bool => (serialize_bool, deserialize_bool; serialize_bool_array, deserialize_bool_array),
+        u8 => (serialize_u8, deserialize_u8; serialize_byte_array, deserialize_byte_array),
+        i8 => (serialize_i8, deserialize_i8; serialize_i8_array, deserialize_i8_array),
+        u16 => (serialize_u16, deserialize_u16; serialize_u16_array, deserialize_u16_array),
+        i16 => (serialize_i16, deserialize_i16; serialize_i16_array, deserialize_i16_array),
+        u32 => (serialize_u32, deserialize_u32; serialize_u32_array, deserialize_u32_array),
+        i32 => (serialize_i32, deserialize_i32; serialize_i32_array, deserialize_i32_array),
+        u64 => (serialize_u64, deserialize_u64; serialize_u64_array, deserialize_u64_array),
+        i64 => (serialize_i64, deserialize_i64; serialize_i64_array, deserialize_i64_array),
+        f32 => (serialize_f32, deserialize_f32; serialize_f32_array, deserialize_f32_array),
+        f64 => (serialize_f64, deserialize_f64; serialize_f64_array, deserialize_f64_array),
         Float128 => (serialize_f128, deserialize_f128),
-        char => (serialize_char, deserialize_char)
+        char => (serialize_char, deserialize_char;
+                 serialize_char_array_fixed, deserialize_char_array_fixed)
     }
 );
 
@@ -320,21 +360,16 @@ impl XcdrDeserialize for String {
 // elements are framed by a DHEADER; primitive-element collections are not.
 impl<T: XcdrSerialize> XcdrSerialize for Vec<T> {
     fn serialize_xcdr(&self, serializer: &mut XcdrSerializer) -> XcdrResult<()> {
+        let length = checked_length(self.len())?;
         if !T::IS_PRIMITIVE {
             return serializer.serialize_delimited(|s| {
-                s.serialize_u32(self.len() as u32)?;
-                for item in self {
-                    item.serialize_xcdr(s)?;
-                }
-                Ok(())
+                s.serialize_u32(length)?;
+                T::serialize_xcdr_slice(self, s)
             });
         }
-        serializer.serialize_u32(self.len() as u32)?;
+        serializer.serialize_u32(length)?;
         serializer.buffer_mut().reserve(self.len() * std::mem::size_of::<T>());
-        for item in self {
-            item.serialize_xcdr(serializer)?;
-        }
-        Ok(())
+        T::serialize_xcdr_slice(self, serializer)
     }
 }
 
@@ -344,12 +379,8 @@ impl<T: XcdrDeserialize> XcdrDeserialize for Vec<T> {
             deserializer.read_dheader()?;
         }
         let length = deserializer.deserialize_u32()? as usize;
-        let capacity = deserializer.checked_capacity(length, 1)?;
-        let mut result = Vec::with_capacity(capacity);
-        for _ in 0..length {
-            result.push(T::deserialize_xcdr(deserializer)?);
-        }
-        Ok(result)
+        deserializer.checked_capacity(length, 1)?;
+        T::deserialize_xcdr_vec(length, deserializer)
     }
 }
 
@@ -377,17 +408,9 @@ impl<T: XcdrDeserialize> XcdrDeserialize for Option<T> {
 impl<T: XcdrSerialize, const N: usize> XcdrSerialize for [T; N] {
     fn serialize_xcdr(&self, serializer: &mut XcdrSerializer) -> XcdrResult<()> {
         if !T::IS_PRIMITIVE {
-            return serializer.serialize_delimited(|s| {
-                for item in self.iter() {
-                    item.serialize_xcdr(s)?;
-                }
-                Ok(())
-            });
+            return serializer.serialize_delimited(|s| T::serialize_xcdr_slice(self, s));
         }
-        for item in self.iter() {
-            item.serialize_xcdr(serializer)?;
-        }
-        Ok(())
+        T::serialize_xcdr_slice(self, serializer)
     }
 }
 
@@ -396,11 +419,7 @@ impl<T: XcdrDeserialize, const N: usize> XcdrDeserialize for [T; N] {
         if !T::IS_PRIMITIVE {
             deserializer.read_dheader()?;
         }
-        let mut vec = Vec::with_capacity(N);
-        for _ in 0..N {
-            vec.push(T::deserialize_xcdr(deserializer)?);
-        }
-        vec.try_into().map_err(|_| {
+        T::deserialize_xcdr_vec(N, deserializer)?.try_into().map_err(|_| {
             SerializationError::DeserializationError("Failed to convert Vec to array".to_string())
         })
     }
