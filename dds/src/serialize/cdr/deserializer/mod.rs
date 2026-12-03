@@ -9,7 +9,7 @@ use super::CdrError;
 use crate::serialize::core::endianness_from_bool;
 use crate::serialize::{align_position_with_header_offset, DeserializerReader};
 
-/// Deprecated. Use `cdr::CdrDeserializer` (re-export of `xcdr1::CdrDeserializer`).
+#[deprecated(note = "use cdr::CdrDeserializer; to be removed in the next minor release")]
 #[allow(dead_code)]
 pub struct CdrDeserializer<'a> {
     pub(super) endianness: Endianness,
@@ -17,6 +17,7 @@ pub struct CdrDeserializer<'a> {
     pub(super) position: usize,
 }
 
+#[allow(deprecated)]
 impl<'a> CdrDeserializer<'a> {
     /// Create a new CDR deserializer
     pub fn new(data: &'a [u8]) -> Result<Self, CdrError> {
@@ -61,6 +62,7 @@ impl<'a> CdrDeserializer<'a> {
     }
 }
 
+#[allow(deprecated)]
 impl<'a> DeserializerReader for CdrDeserializer<'a> {
     type Error = CdrError;
 

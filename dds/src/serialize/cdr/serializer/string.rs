@@ -31,6 +31,7 @@ pub trait StringSerialize: CdrSerializerCommon + PrimitiveSerialize {
     }
 
     /// Serialize wide character (UTF-32)
+    #[deprecated(note = "to be removed in the next minor release")]
     fn serialize_wchar32(&mut self, value: char) -> Result<(), CdrError> {
         self.align(4);
 
@@ -40,6 +41,9 @@ pub trait StringSerialize: CdrSerializerCommon + PrimitiveSerialize {
     }
 
     /// Serialize character array (8-bit Latin-1)
+    #[deprecated(
+        note = "use Vec<char> CdrSerialize/XcdrSerialize; to be removed in the next minor release"
+    )]
     fn serialize_char_array(&mut self, data: &[char]) -> Result<(), CdrError> {
         // Length prefix
         self.serialize_u32(data.len() as u32)?;

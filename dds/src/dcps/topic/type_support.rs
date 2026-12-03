@@ -206,7 +206,7 @@ pub trait TypeSupport: Send + Sync + 'static {
     }
 
     /// Get serialized size estimate for the type
-    // Todo:()
+    #[deprecated(note = "always None; to be removed in the next minor release")]
     fn get_serialized_size_bound(&self) -> Option<usize> {
         None
     }

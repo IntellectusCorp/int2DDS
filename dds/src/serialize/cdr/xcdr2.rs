@@ -61,6 +61,7 @@ impl Xcdr2Serializer {
     }
 
     /// Create XCDR serializer with type hash for type safety
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn with_type_hash(
         little_endian: bool,
         extensibility: ExtensibilityKind,
@@ -443,6 +444,7 @@ impl<'a> Xcdr2Deserializer<'a> {
 
     /// Peek at the next member header without consuming it
     /// Returns Some((member_id, member_length)) or None if at end of struct
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn peek_member_header(&self, object_end_position: usize) -> Option<(u32, u32)> {
         use super::MemberHeader;
 
