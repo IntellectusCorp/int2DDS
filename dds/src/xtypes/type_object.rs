@@ -4624,7 +4624,7 @@ mod derive_typeobject_tests {
     }
 
     #[derive(DdsType)]
-    #[dds_type(crate_path = "int2dds", ignore_literal_names)]
+    #[dds_type(crate_path = "int2dds")]
     #[repr(i32)]
     enum EnumWithDefaultLiteral {
         Alpha,

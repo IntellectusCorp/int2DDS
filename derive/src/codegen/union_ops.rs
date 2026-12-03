@@ -127,6 +127,8 @@ pub fn generate_union_cdr_serialize_impl(
     quote! {
         impl #crate_path::serialize::cdr::CdrSerialize for #name {
             fn serialize_cdr(&self, serializer: &mut #crate_path::serialize::cdr::CdrSerializer) -> #crate_path::serialize::cdr::CdrResult<()> {
+                #[allow(unused_imports)]
+                use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
                 match self {
                     #(#match_arms)*
                 }
@@ -298,6 +300,8 @@ pub fn generate_union_xcdr_serialize_impl(
     quote! {
         impl #crate_path::serialize::cdr::XcdrSerialize for #name {
             fn serialize_xcdr(&self, serializer: &mut #crate_path::serialize::cdr::XcdrSerializer) -> #crate_path::serialize::cdr::XcdrResult<()> {
+                #[allow(unused_imports)]
+                use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
                 #body
             }
         }

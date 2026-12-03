@@ -1,7 +1,7 @@
 use quote::quote;
 use syn::DeriveInput;
 
-use crate::codegen::utils::AutoIdKind;
+use crate::codegen::utils::{unknown_attribute, AutoIdKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensibilityKind {
@@ -33,10 +33,17 @@ pub struct DdsTypeConfig {
     /// @data_representation(mask): restricts allowed wire representations.
     /// Bit 0 = XCDR1, bit 1 = XML, bit 2 = XCDR2.
     pub data_representation_mask: Option<u32>,
+    /// Keys as written, for per-context validation.
+    pub keys: Vec<syn::Path>,
 }
 
-pub fn parse_dds_type_attributes(input: &DeriveInput) -> DdsTypeConfig {
-    let mut crate_path: Option<String> = None;
+const TYPE_KEYS: &str = "crate_path, extensibility, final, appendable, mutable, type_name, \
+                         no_default, no_partialeq, autoid, bitmask, bit_bound, bitset, \
+                         no_additional_derives, skip_field_accessor, alias, nested, \
+                         data_representation";
+
+pub fn parse_dds_type_attributes(input: &DeriveInput) -> syn::Result<DdsTypeConfig> {
+    let mut crate_path: Option<syn::Path> = None;
     let mut extensibility: Option<ExtensibilityKind> = None;
     let mut type_name: Option<String> = None;
     let mut no_default = false;
@@ -50,15 +57,16 @@ pub fn parse_dds_type_attributes(input: &DeriveInput) -> DdsTypeConfig {
     let mut alias = false;
     let mut nested = false;
     let mut data_representation_mask: Option<u32> = None;
+    let mut keys: Vec<syn::Path> = Vec::new();
 
     // Parse #[dds_type(...)] attributes
     for attr in &input.attrs {
         if attr.path().is_ident("dds_type") {
-            let _ = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("crate_path") {
                     let value = meta.value()?;
                     let lit: syn::LitStr = value.parse()?;
-                    crate_path = Some(lit.value());
+                    crate_path = Some(lit.parse()?);
                 } else if meta.path.is_ident("extensibility") {
                     let value = meta.value()?;
                     let lit: syn::LitStr = value.parse()?;
@@ -105,7 +113,11 @@ pub fn parse_dds_type_attributes(input: &DeriveInput) -> DdsTypeConfig {
                 } else if meta.path.is_ident("bit_bound") {
                     let value = meta.value()?;
                     let lit: syn::LitInt = value.parse()?;
-                    bit_bound = Some(lit.base10_parse::<u8>()?);
+                    let bound = lit.base10_parse::<u8>()?;
+                    if !(1..=64).contains(&bound) {
+                        return Err(meta.error("bit_bound must be in 1..=64"));
+                    }
+                    bit_bound = Some(bound);
                 } else if meta.path.is_ident("bitset") {
                     bitset = true;
                 } else if meta.path.is_ident("no_additional_derives") {
@@ -134,27 +146,21 @@ pub fn parse_dds_type_attributes(input: &DeriveInput) -> DdsTypeConfig {
                         Ok(())
                     })?;
                     data_representation_mask = Some(mask);
-                } else if meta.path.is_ident("verbatim") {
-                    meta.parse_nested_meta(|_| Ok(()))?;
+                } else {
+                    return Err(unknown_attribute(&meta, "dds_type", TYPE_KEYS));
                 }
+                keys.push(meta.path.clone());
                 Ok(())
-            });
+            })?;
         }
     }
 
-    // Process crate_path
-    let crate_path_tokens = if let Some(path) = crate_path {
-        if path == "crate" {
-            quote! { crate }
-        } else {
-            let path_tokens: proc_macro2::TokenStream = path.parse().unwrap();
-            quote! { #path_tokens }
-        }
-    } else {
-        quote! { int2dds }
+    let crate_path_tokens = match crate_path {
+        Some(path) => quote! { #path },
+        None => quote! { int2dds },
     };
 
-    DdsTypeConfig {
+    Ok(DdsTypeConfig {
         crate_path: crate_path_tokens,
         extensibility,
         type_name,
@@ -169,7 +175,8 @@ pub fn parse_dds_type_attributes(input: &DeriveInput) -> DdsTypeConfig {
         alias,
         nested,
         data_representation_mask,
-    }
+        keys,
+    })
 }
 
 /// Generate extensibility kind tokens from ExtensibilityKind enum

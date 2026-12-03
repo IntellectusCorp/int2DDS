@@ -1,7 +1,7 @@
 use quote::quote;
 
 use crate::codegen::utils::{
-    get_serialization_method, is_map_type, is_option_type, literal_to_tokens,
+    default_value_tokens, get_serialization_method, is_map_type, is_option_type,
     parse_field_attributes, FieldConfig, SerializationMethod, TryConstructKind,
 };
 
@@ -12,8 +12,8 @@ pub fn non_serialized_binding(
     field_type: &syn::Type,
     field_config: &FieldConfig,
 ) -> proc_macro2::TokenStream {
-    if let Some(lit) = &field_config.default {
-        let default_expr = literal_to_tokens(lit, field_type);
+    if let Some(default) = &field_config.default {
+        let default_expr = default_value_tokens(default, field_type);
         quote! { let #field_name: #field_type = #default_expr; }
     } else {
         quote! { let #field_name: #field_type = Default::default(); }
@@ -31,8 +31,8 @@ pub fn absent_member_value(
 ) -> proc_macro2::TokenStream {
     if field_config.optional {
         quote! { None }
-    } else if let Some(lit) = &field_config.default {
-        literal_to_tokens(lit, field_type)
+    } else if let Some(default) = &field_config.default {
+        default_value_tokens(default, field_type)
     } else {
         let value = type_default_result(field_type, &field_name.to_string(), crate_path);
         quote! {{

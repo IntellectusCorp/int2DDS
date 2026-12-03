@@ -7,6 +7,13 @@ pub enum TryConstructKind {
     Trim,
 }
 
+/// `#[dds(default = ...)]` value: a literal, or a path to a constant or enum variant.
+#[derive(Debug, Clone)]
+pub enum DefaultValue {
+    Lit(syn::Lit),
+    Path(syn::Path),
+}
+
 /// Field attribute configuration parsed from #[dds(...)] attributes
 #[derive(Debug, Clone, Default)]
 pub struct FieldConfig {
@@ -16,15 +23,13 @@ pub struct FieldConfig {
     pub must_understand: bool,
     pub bound: Option<usize>,
     /// Default value for the field when not present in serialized data (DDS-XTYPES @default)
-    pub default: Option<syn::Lit>,
+    pub default: Option<DefaultValue>,
     /// @external: field is stored as Box<T>, wire format is inline
     pub external: bool,
     /// @hashid: compute member_id from hash. None=not set, Some("")=use field name, Some("name")=use custom name
     pub hashid: Option<String>,
     /// @parent: this field represents an inherited base type (struct inheritance)
     pub parent: bool,
-    /// @position: bit position for bitmask variants
-    pub position: Option<u8>,
     /// @bitfield: bit width for bitset fields
     pub bitfield: Option<u8>,
     /// #[dds(char)]: storage is u8 / [u8; N] but TypeObject must register CHAR8.
@@ -35,11 +40,48 @@ pub struct FieldConfig {
     pub try_construct: TryConstructKind,
     /// @non_serialized: field is excluded from wire and from TypeObject.
     pub non_serialized: bool,
+    /// Keys as written, for per-context validation.
+    pub keys: Vec<syn::Path>,
+}
+
+/// Variant attribute configuration parsed from #[dds(...)] attributes
+#[derive(Debug, Clone, Default)]
+pub struct VariantConfig {
+    /// @value: enumerated literal value or union case label
+    pub value: Option<i64>,
+    /// @default_literal: default enumerated literal
+    pub default_literal: bool,
+    /// Bare `default`: union `default:` case
+    pub union_default: bool,
+    /// @position: bit position for bitmask flags
+    pub position: Option<u8>,
+    /// Keys as written, for per-context validation.
+    pub keys: Vec<syn::Path>,
+}
+
+const FIELD_KEYS: &str = "key, id, optional, must_understand, bound, default, external, hashid, \
+                          parent, bitfield, char, uint8, non_serialized, try_construct";
+const VARIANT_KEYS: &str = "value, default_literal, default, position";
+
+pub fn unknown_attribute(
+    meta: &syn::meta::ParseNestedMeta,
+    attr: &str,
+    expected: &str,
+) -> syn::Error {
+    let name = quote::ToTokens::to_token_stream(&meta.path).to_string().replace(' ', "");
+    meta.error(format!("unknown `{}` attribute `{}`; expected one of: {}", attr, name, expected))
+}
+
+pub fn default_value_tokens(value: &DefaultValue, ty: &syn::Type) -> proc_macro2::TokenStream {
+    match value {
+        DefaultValue::Lit(lit) => literal_to_tokens(lit, ty),
+        DefaultValue::Path(path) => quote::quote! { ::core::convert::Into::into(#path) },
+    }
 }
 
 /// Convert a literal to a TokenStream for code generation
 /// Handles type conversion for String (adds .to_string())
-pub fn literal_to_tokens(lit: &syn::Lit, ty: &syn::Type) -> proc_macro2::TokenStream {
+fn literal_to_tokens(lit: &syn::Lit, ty: &syn::Type) -> proc_macro2::TokenStream {
     use quote::quote;
 
     match lit {
@@ -70,14 +112,14 @@ pub fn literal_to_tokens(lit: &syn::Lit, ty: &syn::Type) -> proc_macro2::TokenSt
     }
 }
 
-/// Parse field attributes from #[dds(...)] annotations.
-/// Panics on mutually-exclusive combinations such as `@key` + `@non_serialized`.
-pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
+/// Parse field attributes from #[dds(...)] annotations, rejecting unknown keys, invalid
+/// values and mutually-exclusive combinations such as `@key` + `@non_serialized`.
+pub fn try_parse_field_attributes(field: &syn::Field) -> syn::Result<FieldConfig> {
     let mut config = FieldConfig::default();
 
     for attr in &field.attrs {
         if attr.path().is_ident("dds") {
-            let _ = attr.parse_nested_meta(|meta| {
+            attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("key") {
                     config.key = true;
                 } else if meta.path.is_ident("id") {
@@ -93,11 +135,18 @@ pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
                     let lit: syn::LitInt = value.parse()?;
                     config.bound = Some(lit.base10_parse::<usize>()?);
                 } else if meta.path.is_ident("default") {
-                    // Parse @default annotation: #[dds(default = <literal>)]
-                    // Supported literals: integer, float, bool, string, char
+                    // #[dds(default = <literal | path to a constant or enum variant>)]
                     let value = meta.value()?;
-                    let lit: syn::Lit = value.parse()?;
-                    config.default = Some(lit);
+                    config.default = Some(if value.fork().parse::<syn::Lit>().is_ok() {
+                        DefaultValue::Lit(value.parse()?)
+                    } else {
+                        DefaultValue::Path(value.parse().map_err(|err| {
+                            syn::Error::new(
+                                err.span(),
+                                "expected a literal or a path to a constant or enum variant",
+                            )
+                        })?)
+                    });
                 } else if meta.path.is_ident("external") {
                     config.external = true;
                 } else if meta.path.is_ident("hashid") {
@@ -110,10 +159,6 @@ pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
                     }
                 } else if meta.path.is_ident("parent") {
                     config.parent = true;
-                } else if meta.path.is_ident("position") {
-                    let value = meta.value()?;
-                    let lit: syn::LitInt = value.parse()?;
-                    config.position = Some(lit.base10_parse::<u8>()?);
                 } else if meta.path.is_ident("bitfield") {
                     let value = meta.value()?;
                     let lit: syn::LitInt = value.parse()?;
@@ -138,9 +183,12 @@ pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
                             )));
                         }
                     };
+                } else {
+                    return Err(unknown_attribute(&meta, "dds", FIELD_KEYS));
                 }
+                config.keys.push(meta.path.clone());
                 Ok(())
-            });
+            })?;
         }
     }
 
@@ -148,34 +196,88 @@ pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
         config.optional = true;
     }
 
+    let field_name =
+        field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<anon>".to_string());
+    let error = |message: String| {
+        let span = field
+            .ident
+            .as_ref()
+            .map_or_else(|| syn::spanned::Spanned::span(&field.ty), proc_macro2::Ident::span);
+        Err(syn::Error::new(span, message))
+    };
+
     if config.key && config.non_serialized {
-        let field_name =
-            field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<anon>".to_string());
-        panic!(
+        return error(format!(
             "Field '{}' cannot be both #[dds(key)] and #[dds(non_serialized)] (XTypes 7.3.1.2.1.14)",
             field_name
-        );
+        ));
     }
 
     if config.as_char && config.as_uint8 {
-        let field_name =
-            field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<anon>".to_string());
-        panic!(
+        return error(format!(
             "Field '{}' cannot be both #[dds(char)] and #[dds(uint8)]: a u8 maps to exactly one of CHAR8/UINT8/BYTE",
             field_name
-        );
+        ));
     }
 
     if config.key && config.optional {
-        let field_name =
-            field.ident.as_ref().map(ToString::to_string).unwrap_or_else(|| "<anon>".to_string());
-        panic!(
+        return error(format!(
             "Field '{}' cannot be both #[dds(key)] and optional: keyed members cannot be optional (XTypes 7.2.2.4.4.4.7)",
             field_name
-        );
+        ));
     }
 
-    config
+    if config.id.is_some() && config.hashid.is_some() {
+        return error(format!(
+            "Field '{}' cannot have both #[dds(id = ...)] and #[dds(hashid)] attributes",
+            field_name
+        ));
+    }
+
+    Ok(config)
+}
+
+/// Parse field attributes already checked by `try_parse_field_attributes`.
+pub fn parse_field_attributes(field: &syn::Field) -> FieldConfig {
+    try_parse_field_attributes(field).expect("#[dds] field attributes are validated before codegen")
+}
+
+/// Parse variant attributes from #[dds(...)] annotations, rejecting unknown keys and invalid values.
+pub fn try_parse_variant_attributes(variant: &syn::Variant) -> syn::Result<VariantConfig> {
+    let mut config = VariantConfig::default();
+
+    for attr in variant.attrs.iter().filter(|attr| attr.path().is_ident("dds")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("value") {
+                let lit: syn::LitInt = meta.value()?.parse()?;
+                config.value = Some(lit.base10_parse::<i64>()?);
+            } else if meta.path.is_ident("default_literal") {
+                config.default_literal = true;
+            } else if meta.path.is_ident("default") {
+                if meta.input.peek(syn::Token![=]) {
+                    return Err(meta.error(
+                        "variant `default` takes no value; it marks the union `default:` case",
+                    ));
+                }
+                config.union_default = true;
+            } else if meta.path.is_ident("position") {
+                let lit: syn::LitInt = meta.value()?.parse()?;
+                config.position = Some(lit.base10_parse::<u8>()?);
+            } else {
+                return Err(unknown_attribute(&meta, "dds", VARIANT_KEYS));
+            }
+            config.keys.push(meta.path.clone());
+            Ok(())
+        })?;
+    }
+
+    Ok(config)
+}
+
+/// Parse variant attributes already checked by `try_parse_variant_attributes`.
+pub fn parse_variant_attributes(variant: &syn::Variant) -> VariantConfig {
+    try_parse_variant_attributes(variant)
+        .expect("#[dds] variant attributes are validated before codegen")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,21 +571,8 @@ pub fn get_variant_type(variant: &syn::Variant) -> Option<&syn::Type> {
 /// 2. Rust `= N` discriminant syntax
 /// 3. Positional index
 pub fn get_discriminant_value(variant: &syn::Variant, index: usize) -> i64 {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut value: Option<i64> = None;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("value") {
-                    let parsed = meta.value()?;
-                    let lit: syn::LitInt = parsed.parse()?;
-                    value = Some(lit.base10_parse::<i64>()?);
-                }
-                Ok(())
-            });
-            if let Some(v) = value {
-                return v;
-            }
-        }
+    if let Some(v) = parse_variant_attributes(variant).value {
+        return v;
     }
     if let Some((_, expr)) = &variant.discriminant {
         if let syn::Expr::Lit(lit) = expr {
@@ -513,7 +602,8 @@ pub fn compute_enumerated_values(
     let mut values = Vec::with_capacity(variants.len());
     let mut next_implicit: i64 = 0;
     for (index, variant) in variants.iter().enumerate() {
-        let explicit = explicit_dds_value(variant).or_else(|| explicit_rust_discriminant(variant));
+        let explicit =
+            parse_variant_attributes(variant).value.or_else(|| explicit_rust_discriminant(variant));
         let resolved = match explicit {
             Some(v) => v,
             None => {
@@ -525,26 +615,6 @@ pub fn compute_enumerated_values(
         next_implicit = resolved + 1;
     }
     values
-}
-
-fn explicit_dds_value(variant: &syn::Variant) -> Option<i64> {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut found = None;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("value") {
-                    let parsed = meta.value()?;
-                    let lit: syn::LitInt = parsed.parse()?;
-                    found = Some(lit.base10_parse::<i64>()?);
-                }
-                Ok(())
-            });
-            if found.is_some() {
-                return found;
-            }
-        }
-    }
-    None
 }
 
 fn explicit_rust_discriminant(variant: &syn::Variant) -> Option<i64> {
@@ -569,63 +639,19 @@ fn explicit_rust_discriminant(variant: &syn::Variant) -> Option<i64> {
 
 /// Returns true if the variant is marked `#[dds(default_literal)]` (XTypes 7.3.1.2.1.10).
 pub fn variant_is_default_literal(variant: &syn::Variant) -> bool {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("default_literal") {
-                    found = true;
-                }
-                Ok(())
-            });
-            if found {
-                return true;
-            }
-        }
-    }
-    false
+    parse_variant_attributes(variant).default_literal
 }
 
 /// Returns true if the variant is marked `#[dds(default)]` — the union `default:`
 /// case selected by any discriminant that matches no other label.
 pub fn variant_is_union_default(variant: &syn::Variant) -> bool {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("default") && !meta.input.peek(syn::Token![=]) {
-                    found = true;
-                }
-                Ok(())
-            });
-            if found {
-                return true;
-            }
-        }
-    }
-    false
+    parse_variant_attributes(variant).union_default
 }
 
 /// Get bitmask position from variant attributes (#[dds(position = N)]).
 /// Falls back to variant index if not specified.
 pub fn get_bitmask_position(variant: &syn::Variant, index: usize) -> u8 {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut position = None;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("position") {
-                    let value = meta.value()?;
-                    let lit: syn::LitInt = value.parse()?;
-                    position = Some(lit.base10_parse::<u8>()?);
-                }
-                Ok(())
-            });
-            if let Some(pos) = position {
-                return pos;
-            }
-        }
-    }
-    index as u8
+    parse_variant_attributes(variant).position.unwrap_or(index as u8)
 }
 
 /// Emit `<crate_path>::xtypes::TryConstructKind::<Variant>` for MemberFlag construction.
@@ -670,14 +696,6 @@ pub fn resolve_member_id(
     index: usize,
     autoid: Option<AutoIdKind>,
 ) -> u32 {
-    // @id and @hashid are mutually exclusive
-    if field_config.id.is_some() && field_config.hashid.is_some() {
-        panic!(
-            "Field '{}' cannot have both #[dds(id = ...)] and #[dds(hashid)] attributes",
-            field_name
-        );
-    }
-
     // @id takes highest priority
     if let Some(id) = field_config.id {
         return id;

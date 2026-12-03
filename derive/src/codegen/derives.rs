@@ -2,7 +2,7 @@ use quote::quote;
 use syn::{Data, DeriveInput, Fields};
 
 use super::type_config::DdsTypeConfig;
-use super::utils::{literal_to_tokens, parse_field_attributes};
+use super::utils::{default_value_tokens, parse_field_attributes};
 
 /// Generate speedy Writable write_to field statements
 pub fn generate_speedy_write_fields(input: &DeriveInput) -> Vec<proc_macro2::TokenStream> {
@@ -48,8 +48,8 @@ pub fn generate_default_fields(input: &DeriveInput) -> Vec<proc_macro2::TokenStr
                     let name = field.ident.as_ref().unwrap();
                     let config = parse_field_attributes(field);
                     // @default is the member's default value (XTypes 1.3 §7.2.2.4.4.4.9)
-                    if let (Some(lit), false) = (&config.default, config.optional) {
-                        let value = literal_to_tokens(lit, &field.ty);
+                    if let (Some(default), false) = (&config.default, config.optional) {
+                        let value = default_value_tokens(default, &field.ty);
                         quote! { #name: #value }
                     } else if let syn::Type::Array(arr) = &field.ty {
                         let elem = &arr.elem;
@@ -134,6 +134,7 @@ pub fn generate_additional_derives(
         }
     }
 
+    let crate_path = &config.crate_path;
     let debug_fields = generate_debug_fields(input);
     let clone_fields = generate_clone_fields(input);
     let eq_fields = generate_eq_fields(input);
@@ -195,16 +196,16 @@ pub fn generate_additional_derives(
         #partialeq_impl
 
         #[automatically_derived]
-        impl<C: speedy::Context> speedy::Writable<C> for #name {
-            fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        impl<C: #crate_path::speedy::Context> #crate_path::speedy::Writable<C> for #name {
+            fn write_to<T: ?Sized + #crate_path::speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
                 #(#speedy_write_fields)*
                 Ok(())
             }
         }
 
         #[automatically_derived]
-        impl<'a, C: speedy::Context> speedy::Readable<'a, C> for #name {
-            fn read_from<R: speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+        impl<'a, C: #crate_path::speedy::Context> #crate_path::speedy::Readable<'a, C> for #name {
+            fn read_from<R: #crate_path::speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
                 Ok(Self {
                     #(#speedy_read_fields,)*
                 })
@@ -221,6 +222,7 @@ fn generate_tuple_struct_additional_derives(
 ) -> proc_macro2::TokenStream {
     if let Data::Struct(data) = &input.data {
         if let Fields::Unnamed(fields) = &data.fields {
+            let crate_path = &config.crate_path;
             let field_count = fields.unnamed.len();
 
             // Generate Debug impl
@@ -311,16 +313,16 @@ fn generate_tuple_struct_additional_derives(
                 #partialeq_impl
 
                 #[automatically_derived]
-                impl<C: speedy::Context> speedy::Writable<C> for #name {
-                    fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+                impl<C: #crate_path::speedy::Context> #crate_path::speedy::Writable<C> for #name {
+                    fn write_to<T: ?Sized + #crate_path::speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
                         #(#speedy_write_fields)*
                         Ok(())
                     }
                 }
 
                 #[automatically_derived]
-                impl<'a, C: speedy::Context> speedy::Readable<'a, C> for #name {
-                    fn read_from<R: speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+                impl<'a, C: #crate_path::speedy::Context> #crate_path::speedy::Readable<'a, C> for #name {
+                    fn read_from<R: #crate_path::speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
                         Ok(Self(#(#speedy_read_fields),*))
                     }
                 }
@@ -341,6 +343,7 @@ fn generate_enum_additional_derives(
     }
 
     if let Data::Enum(data) = &input.data {
+        let crate_path = &config.crate_path;
         let variants = &data.variants;
 
         // Generate Default impl only if no_default is false
@@ -538,8 +541,8 @@ fn generate_enum_additional_derives(
             #partialeq_impl
 
             #[automatically_derived]
-            impl<C: speedy::Context> speedy::Writable<C> for #name {
-                fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+            impl<C: #crate_path::speedy::Context> #crate_path::speedy::Writable<C> for #name {
+                fn write_to<T: ?Sized + #crate_path::speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
                     match self {
                         #(#speedy_write_arms)*
                     }
@@ -548,12 +551,12 @@ fn generate_enum_additional_derives(
             }
 
             #[automatically_derived]
-            impl<'a, C: speedy::Context> speedy::Readable<'a, C> for #name {
-                fn read_from<R: speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+            impl<'a, C: #crate_path::speedy::Context> #crate_path::speedy::Readable<'a, C> for #name {
+                fn read_from<R: #crate_path::speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
                     let discriminant: u32 = reader.read_value()?;
                     Ok(match discriminant {
                         #(#speedy_read_arms)*
-                        _ => return Err(speedy::Error::custom("Invalid enum discriminant").into()),
+                        _ => return Err(#crate_path::speedy::Error::custom("Invalid enum discriminant").into()),
                     })
                 }
             }

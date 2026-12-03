@@ -1397,6 +1397,8 @@ fn generate_cdr_mutable_deserialize_impl(
         impl #impl_generics #crate_path::serialize::cdr::CdrDeserialize for #name #ty_generics #where_clause {
             fn deserialize_cdr(deserializer: &mut #crate_path::serialize::cdr::CdrDeserializer) -> #crate_path::serialize::cdr::CdrResult<Self> {
                 use #crate_path::serialize::cdr::PlCdrMemberHeader;
+                #[allow(unused_imports)]
+                use #crate_path::serialize::DeserializerReader as _;
 
                 #(#field_declarations)*
 
@@ -1523,20 +1525,6 @@ fn generate_xcdr_serialize_impl(
                 }
             }
         };
-    }
-
-    if is_mutable && fields.iter().any(|f| parse_field_attributes(f).parent) {
-        let field_name_str = fields
-            .iter()
-            .find(|f| parse_field_attributes(f).parent)
-            .and_then(|f| f.ident.as_ref())
-            .map(|i| i.to_string())
-            .unwrap_or_default();
-        panic!(
-            "MUTABLE extensibility with #[dds(parent)] inheritance is not yet supported (field '{}'). \
-             Use APPENDABLE or FINAL extensibility for structs with parent inheritance.",
-            field_name_str
-        );
     }
 
     let field_calls: Vec<_> = fields
@@ -1957,10 +1945,10 @@ fn generate_mutable_deserialize_impl(
                 quote! {
                     #field_name
                 }
-            } else if let Some(ref default_lit) = field_config.default {
+            } else if let Some(ref default) = field_config.default {
                 // Field has @default annotation: use default value if not present
                 let default_value =
-                    crate::codegen::utils::literal_to_tokens(default_lit, field_type);
+                    crate::codegen::utils::default_value_tokens(default, field_type);
                 quote! {
                     #field_name.unwrap_or_else(|| #default_value)
                 }
@@ -1982,6 +1970,9 @@ fn generate_mutable_deserialize_impl(
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrDeserialize for #name #ty_generics #where_clause {
             fn deserialize_xcdr(deserializer: &mut #crate_path::serialize::xcdr::XcdrDeserializer) -> #crate_path::serialize::xcdr::XcdrResult<Self> {
+                #[allow(unused_imports)]
+                use #crate_path::serialize::DeserializerReader as _;
+
                 let (object_size, start_position) = deserializer.begin_struct()?;
                 let object_end = start_position + object_size as usize;
 

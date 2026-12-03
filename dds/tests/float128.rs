@@ -22,7 +22,7 @@ use int2dds::dcps::{
         sample_info::{InstanceStateKind, SampleStateKind, ViewStateKind},
     },
 };
-use int2dds::serialize::{DeserializerReader, Float128};
+use int2dds::serialize::Float128;
 use int2dds::{
     topic::{qos::TopicQos, type_support::DdsType},
     xtypes::{DynamicData, DynamicTypeSupport, DynamicValue},
