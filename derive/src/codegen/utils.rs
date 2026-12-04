@@ -493,8 +493,9 @@ pub enum BoundShape<'a> {
     Leaf(BoundKind),
 }
 
-/// The single rule for where `#[dds(bound)]` applies, shared by the TypeObject and the
-/// serialize/deserialize checks. `None`: the type takes no bound (arrays, aliases, structs, ...).
+/// The single rule for where `#[dds(bound)]` applies, shared by attribute validation, the
+/// TypeObject and the serialize/deserialize checks. `None`: the type takes no bound (arrays,
+/// aliases, structs, ...).
 pub fn bound_shape(ty: &syn::Type) -> Option<BoundShape<'_>> {
     let syn::Type::Path(type_path) = ty else {
         return None;

@@ -3,7 +3,7 @@ use syn::{Data, DeriveInput, Fields};
 
 use crate::codegen::type_config::{DdsTypeConfig, ExtensibilityKind};
 use crate::codegen::utils::{
-    is_c_style_enum, try_parse_field_attributes, try_parse_variant_attributes,
+    bound_kind, is_c_style_enum, try_parse_field_attributes, try_parse_variant_attributes,
 };
 use crate::codegen::{
     derive_enum_impl, derive_struct_impl, derive_tuple_struct_impl, parse_dds_type_attributes,
@@ -157,6 +157,18 @@ fn validate_struct_fields(
         };
         if let Some(key) = find_key(&field_config.keys, &["bitfield"]) {
             errors.push(key, "`bitfield` requires `#[dds_type(bitset)]`");
+        }
+        if let Some(key) = find_key(&field_config.keys, &["bound"]) {
+            if let Some(other) = find_key(&field_config.keys, &["non_serialized", "parent"]) {
+                errors
+                    .push(key, format!("`bound` is not supported on `{}` fields", key_name(other)));
+            } else if bound_kind(&field.ty).is_none() {
+                errors.push(
+                    key,
+                    "`bound` requires a String, WString, Vec, HashMap or BTreeMap member, \
+                     optionally inside Option or Box",
+                );
+            }
         }
         if field_config.parent && config.extensibility == Some(ExtensibilityKind::Mutable) {
             errors.push(

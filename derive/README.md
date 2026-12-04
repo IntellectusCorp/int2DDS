@@ -45,6 +45,7 @@ to opt out.
 | `HashMap<K, V>`, `BTreeMap<K, V>` | N entries |
 
 The bound applies through `Option<T>` and `Box<T>` to the type inside. `bound = 0` means unbounded.
+`bound` on any other member type, or on a `non_serialized` or `parent` field, is a compile error.
 
 Writing a sample with a member over its bound fails. A received member over its bound is handled by
 `try_construct`:
