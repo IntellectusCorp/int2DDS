@@ -605,7 +605,7 @@ impl TransportPlugin for QuicTransportPlugin {
     /// is logged: the participant runs on, reaching only the peers it names.
     fn register_bridge(&self, prefix: GuidPrefix) {
         let Some(bridge) = &self.bridge else { return };
-        let hosts = self
+        let advertised = self
             .advertised_quic_locators()
             .iter()
             .map(|l| SocketAddr::new(IpAddr::V4(l.to_ip_v4_addr()), l.port() as u16))
@@ -615,7 +615,7 @@ impl TransportPlugin for QuicTransportPlugin {
             server_name: bridge.server_name.clone(),
             domain: self.domain_id,
             prefix,
-            hosts,
+            advertised,
             name: bridge.name.clone(),
             peers: bridge.peers.clone(),
         };

@@ -41,7 +41,7 @@ pub(crate) struct BridgeTarget {
     pub domain: u32,
     pub prefix: GuidPrefix,
     /// The addresses this participant announces.
-    pub hosts: Vec<SocketAddr>,
+    pub advertised: Vec<SocketAddr>,
     pub name: Option<String>,
     pub peers: Vec<String>,
 }
@@ -409,14 +409,15 @@ impl QuicEngine {
         let name = target.name.as_deref().map(c_text).transpose()?;
         let peers = target.peers.iter().map(|peer| c_text(peer)).collect::<io::Result<Vec<_>>>()?;
         let peer_ptrs: Vec<*const c_char> = peers.iter().map(|peer| peer.as_ptr()).collect();
-        let hosts: Vec<abi::SockAddr> = target.hosts.iter().copied().map(c_addr).collect();
+        let advertised: Vec<abi::SockAddr> =
+            target.advertised.iter().copied().map(c_addr).collect();
         let bridge = abi::Bridge {
             addr: c_addr(target.addr),
             server_name: server_name.as_ptr(),
             domain: target.domain,
             prefix: target.prefix.as_ptr(),
-            hosts: hosts.as_ptr(),
-            hosts_len: hosts.len(),
+            advertised: advertised.as_ptr(),
+            advertised_len: advertised.len(),
             name: name.as_ref().map_or(ptr::null(), |name| name.as_ptr()),
             peers: peer_ptrs.as_ptr(),
             peers_len: peer_ptrs.len(),
