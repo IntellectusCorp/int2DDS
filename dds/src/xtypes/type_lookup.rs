@@ -21,7 +21,7 @@ use crate::serialize::cdr::{
 };
 use crate::serialize::DeserializerReader;
 
-use super::type_object::{TypeIdentifier, TypeIdentifierWithSize, TypeObject};
+use super::type_object::{EquivalenceHash, TypeIdentifier, TypeIdentifierWithSize, TypeObject};
 use super::type_object_xcdr::{deserialize_type_object_with_len, serialize_type_object};
 
 /// Operation discriminator for `getTypes`.
@@ -385,7 +385,10 @@ impl GetTypesOut {
         s.end_struct(top)
     }
 
-    fn read(d: &mut Xcdr2Deserializer) -> Result<Self, CdrError> {
+    fn read(
+        d: &mut Xcdr2Deserializer,
+        type_hashes: &mut Vec<EquivalenceHash>,
+    ) -> Result<Self, CdrError> {
         let mut types = Vec::new();
         let mut complete_to_minimal = Vec::new();
         let id_types = hashid("types");
@@ -394,6 +397,7 @@ impl GetTypesOut {
             if member_id == id_types {
                 let count = read_nonprimitive_seq_count(d)?;
                 types = Vec::new();
+                type_hashes.clear();
                 for _ in 0..count {
                     let type_id = read_type_identifier(d)?;
                     DeserializerReader::align(d, 4);
@@ -401,6 +405,7 @@ impl GetTypesOut {
                     let rest = d.get_data().get(pos..).ok_or(CdrError::InsufficientData)?;
                     let (type_object, consumed) = deserialize_type_object_with_len(rest)
                         .map_err(CdrError::DeserializationError)?;
+                    type_hashes.push(EquivalenceHash::compute(&rest[..consumed]));
                     d.set_position(pos + consumed);
                     types.push((type_id, type_object));
                 }
@@ -495,13 +500,18 @@ impl TypeLookupReturn {
         s.end_struct(top)
     }
 
-    fn read(d: &mut Xcdr2Deserializer) -> Result<Self, CdrError> {
+    fn read(
+        d: &mut Xcdr2Deserializer,
+        type_hashes: &mut Vec<EquivalenceHash>,
+    ) -> Result<Self, CdrError> {
         let (object_size, start) = d.begin_struct()?;
         let disc = d.deserialize_i32()?;
         let (result_size, result_start) = d.begin_struct()?;
         let _retcode = d.deserialize_i32()?;
         let value = match disc {
-            TYPE_LOOKUP_GETTYPES_HASH => TypeLookupReturn::GetTypes(GetTypesOut::read(d)?),
+            TYPE_LOOKUP_GETTYPES_HASH => {
+                TypeLookupReturn::GetTypes(GetTypesOut::read(d, type_hashes)?)
+            }
             TYPE_LOOKUP_GETTYPE_DEPENDENCIES_HASH => {
                 TypeLookupReturn::GetTypeDependencies(GetTypeDependenciesOut::read(d)?)
             }
@@ -565,10 +575,18 @@ impl TypeLookupReply {
     }
 
     pub fn deserialize(data: &[u8]) -> Result<Self, String> {
+        Self::deserialize_with_type_hashes(data).map(|(reply, _)| reply)
+    }
+
+    pub(crate) fn deserialize_with_type_hashes(
+        data: &[u8],
+    ) -> Result<(Self, Vec<EquivalenceHash>), String> {
         let mut d = Xcdr2Deserializer::new(data).map_err(|e| format!("{:?}", e))?;
         let header = ReplyHeader::read(&mut d).map_err(|e| format!("{:?}", e))?;
-        let data = TypeLookupReturn::read(&mut d).map_err(|e| format!("{:?}", e))?;
-        Ok(Self { header, data })
+        let mut type_hashes = Vec::new();
+        let data =
+            TypeLookupReturn::read(&mut d, &mut type_hashes).map_err(|e| format!("{:?}", e))?;
+        Ok((Self { header, data }, type_hashes))
     }
 }
 

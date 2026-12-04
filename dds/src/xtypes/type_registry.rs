@@ -53,6 +53,26 @@ impl TypeRegistry {
         self.try_derive_minimal(&hash);
     }
 
+    pub(crate) fn register_remote_type_object(
+        &mut self,
+        id: &TypeIdentifier,
+        content_hash: &EquivalenceHash,
+        type_obj: TypeObject,
+    ) -> bool {
+        let kind_matches = matches!(
+            (id, &type_obj),
+            (TypeIdentifier::CompleteTypeId(_), TypeObject::Complete(_))
+                | (TypeIdentifier::MinimalTypeId(_), TypeObject::Minimal(_))
+        );
+        if !kind_matches || id.equivalence_hash() != Some(content_hash) {
+            return false;
+        }
+        if !self.contains(content_hash) {
+            self.register_type_object_with_id(id, type_obj);
+        }
+        true
+    }
+
     /// Register a full type closure (root + nested), then derive and register the
     /// minimal equivalent of every complete entry, recording both directions of the
     /// complete<->minimal hash mapping. The single entry point local registration

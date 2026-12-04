@@ -8,7 +8,8 @@
 //! - replier: answers `getTypes`/`getTypeDependencies` from its
 //!   [`TypeRegistry`], returning the transitive closure it can resolve.
 //! - requester: on discovering a `TypeIdentifier` whose `TypeObject` is not
-//!   yet local, sends `getTypes` and registers whatever the reply carries.
+//!   yet local, sends `getTypes` and registers each reply object whose kind and
+//!   wire hash match its identifier.
 
 use std::sync::Arc;
 
@@ -40,8 +41,8 @@ use crate::{
 };
 
 use crate::xtypes::{
-    chunk_dependencies, GetTypeDependenciesIn, GetTypesIn, TypeIdentifier, TypeIdentifierWithSize,
-    TypeObject,
+    chunk_dependencies, EquivalenceHash, GetTypeDependenciesIn, GetTypesIn, TypeIdentifier,
+    TypeIdentifierWithSize, TypeObject,
 };
 
 impl SedpLogic {
@@ -97,8 +98,10 @@ impl SedpLogic {
                 }
             }
         } else {
-            match TypeLookupReply::deserialize(payload.as_ref()) {
-                Ok(reply) => self.handle_type_lookup_reply(remote_prefix, reply),
+            match TypeLookupReply::deserialize_with_type_hashes(payload.as_ref()) {
+                Ok((reply, type_hashes)) => {
+                    self.handle_type_lookup_reply(remote_prefix, reply, &type_hashes)
+                }
                 Err(e) => {
                     warn!("[TypeLookup] failed to parse reply: {}", e);
                     Ok(())
@@ -146,25 +149,33 @@ impl SedpLogic {
         &self,
         replier_prefix: GuidPrefix,
         reply: TypeLookupReply,
+        type_hashes: &[EquivalenceHash],
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
+        let related = &reply.header.related_request_id;
+        let is_dependencies_reply = matches!(reply.data, TypeLookupReturn::GetTypeDependencies(_));
+        let root = self.type_lookup_pending.lock().ok().and_then(|mut map| {
+            let (prefix, _, is_dependencies_request) = map.get(related)?;
+            if *prefix != replier_prefix || *is_dependencies_request != is_dependencies_reply {
+                return None;
+            }
+            map.remove(related).map(|(_, root, _)| root)
+        });
+        let Some(root) = root else {
+            warn!("[TypeLookup] reply with no matching outstanding request; dropping");
+            return Ok(());
+        };
         match reply.data {
             TypeLookupReturn::GetTypes(GetTypesOut { types, complete_to_minimal }) => {
-                let related = &reply.header.related_request_id;
-                let pending =
-                    self.type_lookup_pending.lock().ok().and_then(|mut map| map.remove(related));
-                if pending.is_none() {
-                    warn!(
-                        "[TypeLookup] getTypes reply with no matching outstanding request; dropping"
-                    );
-                    return Ok(());
-                }
-                let prefix = pending.map(|(p, _)| p).unwrap_or(replier_prefix);
-
                 let mut still_missing: Vec<TypeIdentifier> = Vec::new();
                 if let Ok(mut registry) = participant.type_registry().write() {
-                    for (type_id, type_object) in &types {
-                        registry.register_type_object_with_id(type_id, type_object.clone());
+                    for (i, (type_id, type_object)) in types.iter().enumerate() {
+                        let registered = type_hashes.get(i).is_some_and(|hash| {
+                            registry.register_remote_type_object(type_id, hash, type_object.clone())
+                        });
+                        if !registered {
+                            warn!("[TypeLookup] TypeObject does not match {:?}; dropping", type_id);
+                        }
                     }
 
                     let batch_hashes: Vec<_> =
@@ -185,8 +196,10 @@ impl SedpLogic {
                     // Preserve any COMPLETE->MINIMAL correspondences the replier sent
                     // (e.g. COMPLETE served for a MINIMAL request); ours take precedence.
                     for (complete, minimal) in &complete_to_minimal {
-                        if let (Some(c), Some(m)) =
-                            (complete.equivalence_hash(), minimal.equivalence_hash())
+                        if let (
+                            TypeIdentifier::CompleteTypeId(c),
+                            TypeIdentifier::MinimalTypeId(m),
+                        ) = (complete, minimal)
                         {
                             registry.note_complete_to_minimal(*c, *m);
                         }
@@ -205,20 +218,15 @@ impl SedpLogic {
                     still_missing.len()
                 );
                 if !still_missing.is_empty() {
-                    let _ = self.request_get_types(prefix, still_missing);
+                    let _ = self.request_get_types(replier_prefix, still_missing);
                 }
-                self.re_match_resolved_types(prefix);
+                self.re_match_resolved_types(replier_prefix);
                 Ok(())
             }
             TypeLookupReturn::GetTypeDependencies(GetTypeDependenciesOut {
                 dependent_typeids,
                 continuation_point,
             }) => {
-                let related = &reply.header.related_request_id;
-                let pending =
-                    self.type_lookup_pending.lock().ok().and_then(|mut map| map.remove(related));
-                let prefix = pending.as_ref().map(|(p, _)| *p).unwrap_or(replier_prefix);
-
                 debug!(
                     "[TypeLookup] getTypeDependencies reply: {} id(s), continuation {}B",
                     dependent_typeids.len(),
@@ -227,12 +235,8 @@ impl SedpLogic {
                 let mut needed: Vec<TypeIdentifier> = Vec::new();
                 if let Ok(registry) = participant.type_registry().read() {
                     for dep in &dependent_typeids {
-                        let unknown = dep
-                            .type_id
-                            .equivalence_hash()
-                            .map(|h| !registry.contains(h))
-                            .unwrap_or(true);
-                        if unknown && !needed.contains(&dep.type_id) {
+                        let Some(hash) = dep.type_id.equivalence_hash() else { continue };
+                        if !registry.contains(hash) && !needed.contains(&dep.type_id) {
                             needed.push(dep.type_id.clone());
                         }
                     }
@@ -240,17 +244,19 @@ impl SedpLogic {
 
                 if continuation_point.is_empty() {
                     // All dependencies enumerated: fetch them plus the root itself.
-                    if let Some((_, root)) = pending {
-                        if !needed.contains(&root) {
-                            needed.push(root);
-                        }
+                    if !needed.contains(&root) {
+                        needed.push(root);
                     }
-                } else if let Some((_, root)) = pending {
+                } else {
                     // More dependencies remain: page the next round for the same root.
-                    let _ = self.request_get_type_dependencies(prefix, root, continuation_point);
+                    let _ = self.request_get_type_dependencies(
+                        replier_prefix,
+                        root,
+                        continuation_point,
+                    );
                 }
 
-                let _ = self.request_get_types(prefix, needed);
+                let _ = self.request_get_types(replier_prefix, needed);
                 Ok(())
             }
         }
@@ -393,7 +399,7 @@ impl SedpLogic {
             Box::new(move |writer_guid, seq| {
                 let request_id = SampleIdentity::new(writer_guid, seq);
                 if let Ok(mut map) = pending.lock() {
-                    map.insert(request_id.clone(), (remote_prefix, root));
+                    map.insert(request_id.clone(), (remote_prefix, root, false));
                 }
                 let request = TypeLookupRequest {
                     header: RequestHeader {
@@ -421,7 +427,7 @@ impl SedpLogic {
             Box::new(move |writer_guid, seq| {
                 let request_id = SampleIdentity::new(writer_guid, seq);
                 if let Ok(mut map) = pending.lock() {
-                    map.insert(request_id.clone(), (remote_prefix, root));
+                    map.insert(request_id.clone(), (remote_prefix, root, true));
                 }
                 let request = TypeLookupRequest {
                     header: RequestHeader {
@@ -469,9 +475,9 @@ impl SedpLogic {
         &self,
         remote_prefix: GuidPrefix,
         type_identifier: Option<&TypeIdentifier>,
-        has_inline_object: bool,
+        inline_object_registered: bool,
     ) {
-        if has_inline_object {
+        if inline_object_registered {
             return;
         }
         let Some(type_id) = type_identifier else { return };
@@ -488,7 +494,7 @@ impl SedpLogic {
         let in_flight = self
             .type_lookup_pending
             .lock()
-            .map(|map| map.values().any(|(p, root)| *p == remote_prefix && root == type_id))
+            .map(|map| map.values().any(|(p, root, _)| *p == remote_prefix && root == type_id))
             .unwrap_or(false);
         if in_flight {
             return;

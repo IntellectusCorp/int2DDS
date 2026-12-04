@@ -112,6 +112,8 @@ enum MatchDecision {
     Defer,
 }
 
+type TypeLookupPending = HashMap<SampleIdentity, (GuidPrefix, TypeIdentifier, bool)>;
+
 const TYPE_LOOKUP_MATCH_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 
 /// First interval of the SEDP heartbeat to a remote; it backs off to `BUILTIN_SEDP_HB_PERIOD_MAX`.
@@ -144,8 +146,7 @@ pub(crate) struct SedpLogic {
     multicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
     unicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
     timer_handler: Arc<Mutex<TimerHandler>>,
-    pub(crate) type_lookup_pending:
-        Arc<Mutex<HashMap<SampleIdentity, (GuidPrefix, TypeIdentifier)>>>,
+    pub(crate) type_lookup_pending: Arc<Mutex<TypeLookupPending>>,
     deferred_type_matches: Arc<Mutex<HashMap<Guid, Instant>>>,
     /// (writer, reader) pairs already reported as type-inconsistent; re-matching must not
     /// count them again.
@@ -1011,7 +1012,7 @@ impl SedpLogic {
             );
         }
 
-        Self::register_discovered_type(
+        let registered = Self::register_discovered_type(
             &participant,
             subscription_builtin_topic_data.type_identifier(),
             subscription_builtin_topic_data.type_object(),
@@ -1019,7 +1020,7 @@ impl SedpLogic {
         self.maybe_request_discovered_type(
             endpoint_guid.prefix(),
             subscription_builtin_topic_data.type_identifier(),
-            subscription_builtin_topic_data.type_object().is_some(),
+            registered,
         );
 
         Ok(())
@@ -1432,15 +1433,23 @@ impl SedpLogic {
         participant: &Participant,
         type_identifier: Option<&TypeIdentifier>,
         type_object: Option<&TypeObject>,
-    ) {
+    ) -> bool {
         if let Some(type_object) = type_object {
             if let Ok(mut registry) = participant.type_registry().write() {
-                match type_identifier {
-                    Some(id) => registry.register_type_object_with_id(id, type_object.clone()),
-                    None => registry.register_type_object(type_object.clone()),
-                }
+                return match type_identifier {
+                    Some(id) => registry.register_remote_type_object(
+                        id,
+                        &type_object.compute_hash(),
+                        type_object.clone(),
+                    ),
+                    None => {
+                        registry.register_type_object(type_object.clone());
+                        true
+                    }
+                };
             }
         }
+        false
     }
 
     fn handle_publication_builtin_topic_data(
@@ -1531,7 +1540,7 @@ impl SedpLogic {
         // against, and this one counts even for a Subscriber that never matches it.
         participant.flush_subscriber_history_caches()?;
 
-        Self::register_discovered_type(
+        let registered = Self::register_discovered_type(
             &participant,
             publication_builtin_topic_data.type_identifier(),
             publication_builtin_topic_data.type_object(),
@@ -1539,7 +1548,7 @@ impl SedpLogic {
         self.maybe_request_discovered_type(
             endpoint_guid.prefix(),
             publication_builtin_topic_data.type_identifier(),
-            publication_builtin_topic_data.type_object().is_some(),
+            registered,
         );
 
         Ok(())
