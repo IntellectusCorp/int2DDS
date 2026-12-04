@@ -294,7 +294,7 @@ pub struct Xcdr2Deserializer<'a> {
     /// Whether the data uses XCDR2 encoding (affects alignment rules)
     /// XCDR2 limits maximum alignment to 4 bytes, while XCDR1 allows 8 bytes
     is_xcdr2: bool,
-    pub(super) empty_budget: usize,
+    pub(crate) empty_budget: usize,
 }
 
 impl<'a> Xcdr2Deserializer<'a> {
@@ -349,10 +349,9 @@ impl<'a> Xcdr2Deserializer<'a> {
     /// Check if enough data is available
     #[inline]
     pub(super) fn check_available(&self, size: usize) -> Result<(), CdrError> {
-        if self.position + size > self.data.len() {
-            Err(CdrError::InsufficientData)
-        } else {
-            Ok(())
+        match self.position.checked_add(size) {
+            Some(end) if end <= self.data.len() => Ok(()),
+            _ => Err(CdrError::InsufficientData),
         }
     }
 
@@ -370,7 +369,7 @@ impl<'a> Xcdr2Deserializer<'a> {
     /// Preallocation for a wire-declared count of `T`: clamped to the bytes left and to
     /// `MAX_PREALLOC_BYTES`, never an error (elements may take no bytes on the wire).
     #[inline]
-    pub(super) fn capacity_hint<T>(&self, count: usize) -> usize {
+    pub(crate) fn capacity_hint<T>(&self, count: usize) -> usize {
         let remaining = self.data.len().saturating_sub(self.position);
         count.min(remaining).min(super::MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1))
     }

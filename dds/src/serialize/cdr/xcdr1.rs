@@ -284,10 +284,9 @@ impl<'a> CdrDeserializer<'a> {
 
     #[inline]
     pub(super) fn check_available(&self, size: usize) -> Result<(), CdrError> {
-        if self.position + size > self.end {
-            Err(CdrError::InsufficientData)
-        } else {
-            Ok(())
+        match self.position.checked_add(size) {
+            Some(end) if end <= self.end => Ok(()),
+            _ => Err(CdrError::InsufficientData),
         }
     }
 

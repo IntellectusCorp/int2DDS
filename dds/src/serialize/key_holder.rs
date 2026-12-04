@@ -11,7 +11,8 @@
 //! proc-macro; primitives, strings, arrays and `Vec` implement it here.
 
 use crate::serialize::cdr::{
-    Xcdr2Deserializer, Xcdr2Serializer, XcdrDeserialize, XcdrResult, XcdrSerialize,
+    charge_empty_element, Xcdr2Deserializer, Xcdr2Serializer, XcdrDeserialize, XcdrResult,
+    XcdrSerialize,
 };
 use crate::serialize::core::SerializationError;
 use crate::serialize::{Float128, WString};
@@ -296,9 +297,13 @@ impl<T: KeyHolder> KeyHolder for Vec<T> {
             deserializer.read_dheader()?;
         }
         let len = <u32 as XcdrDeserialize>::deserialize_xcdr(deserializer)? as usize;
-        let mut values = Vec::with_capacity(len);
+        let mut values = Vec::with_capacity(deserializer.capacity_hint::<T>(len));
         for _ in 0..len {
+            let start = deserializer.position();
             values.push(T::deserialize_key_holder(deserializer)?);
+            if deserializer.position() == start {
+                charge_empty_element::<T>(&mut deserializer.empty_budget)?;
+            }
         }
         Ok(values)
     }

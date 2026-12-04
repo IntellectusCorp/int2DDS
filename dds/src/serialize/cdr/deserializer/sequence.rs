@@ -23,7 +23,9 @@ impl<'a> CdrDeserializer<'a> {
 
         let (endianness, pos) = (self.endianness, self.position);
         let input = &self.input;
-        let result = read_prim_vec::<T>(count, endianness, |dst| input.copy_to(pos, dst));
+        let result = read_prim_vec::<T>(count, endianness, |sink| {
+            input.for_each_slice(pos, count * elem_size, sink)
+        });
         self.position = pos + count * elem_size;
         Ok(result)
     }
@@ -117,7 +119,8 @@ impl<'a> CdrDeserializer<'a> {
     /// Deserialize string sequence with length prefix
     pub fn deserialize_string_sequence(&mut self) -> Result<Vec<String>, CdrError> {
         let length = self.deserialize_u32()? as usize;
-        let mut result = Vec::with_capacity(self.checked_capacity(length, 4)?);
+        let length = self.checked_capacity(length, 4)?;
+        let mut result = Vec::with_capacity(self.capacity_hint::<String>(length));
         for _ in 0..length {
             result.push(self.deserialize_string()?);
         }
@@ -172,7 +175,7 @@ impl<'a> Xcdr2Deserializer<'a> {
         let (endianness, pos) = (self.endianness, self.position);
         let len = count * elem_size;
         let src = &self.data[pos..pos + len];
-        let result = read_prim_vec::<T>(count, endianness, |dst| dst.copy_from_slice(src));
+        let result = read_prim_vec::<T>(count, endianness, |sink| sink(src));
         self.position = pos + len;
         Ok(result)
     }
@@ -252,7 +255,8 @@ impl<'a> Xcdr2Deserializer<'a> {
     pub fn deserialize_string_sequence(&mut self) -> Result<Vec<String>, CdrError> {
         self.read_dheader()?;
         let length = self.deserialize_u32()? as usize;
-        let mut result = Vec::with_capacity(self.checked_capacity(length, 4)?);
+        let length = self.checked_capacity(length, 4)?;
+        let mut result = Vec::with_capacity(self.capacity_hint::<String>(length));
         for _ in 0..length {
             result.push(self.deserialize_string()?);
         }
@@ -266,7 +270,8 @@ impl<'a> Xcdr2Deserializer<'a> {
     {
         self.read_dheader()?;
         let length = self.deserialize_u32()? as usize;
-        let mut result = Vec::with_capacity(self.checked_capacity(length, 1)?);
+        let length = self.checked_capacity(length, 1)?;
+        let mut result = Vec::with_capacity(self.capacity_hint::<T>(length));
         for _ in 0..length {
             result.push(deserialize_fn(self)?);
         }

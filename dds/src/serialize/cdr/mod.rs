@@ -109,7 +109,7 @@ impl MemberHeader {
     ) -> Result<(Self, usize), SerializationError> {
         use crate::serialize::from_bytes_u32;
 
-        if position + 4 > data.len() {
+        if data.len().saturating_sub(position) < 4 {
             return Err(SerializationError::InsufficientData);
         }
 
@@ -123,13 +123,19 @@ impl MemberHeader {
         let member_id = header & 0x0FFF_FFFF;
 
         let read_nextint = |buf: &[u8]| -> Result<u32, SerializationError> {
-            if position + 8 > buf.len() {
+            if buf.len().saturating_sub(position) < 8 {
                 return Err(SerializationError::InsufficientData);
             }
             let b: [u8; 4] = buf[position + 4..position + 8]
                 .try_into()
                 .map_err(|_| SerializationError::InsufficientData)?;
             Ok(from_bytes_u32(b, endianness))
+        };
+        let span = |k: u32| -> Result<u32, SerializationError> {
+            read_nextint(data)?
+                .checked_mul(k)
+                .and_then(|n| n.checked_add(4))
+                .ok_or(SerializationError::InvalidMemberHeader)
         };
 
         // LC=5/6/7: NEXTINT overlaps with payload's first 4 bytes (DDS-XTypes 7.4.3.4.2)
@@ -139,9 +145,9 @@ impl MemberHeader {
             2 => (4u32, 4usize),
             3 => (8u32, 4usize),
             4 => (read_nextint(data)?, 8usize),
-            5 => (4u32 + read_nextint(data)?, 4usize),
-            6 => (4u32 + 4 * read_nextint(data)?, 4usize),
-            7 => (4u32 + 8 * read_nextint(data)?, 4usize),
+            5 => (span(1)?, 4usize),
+            6 => (span(4)?, 4usize),
+            7 => (span(8)?, 4usize),
             _ => return Err(SerializationError::InvalidMemberHeader),
         };
 
@@ -173,7 +179,7 @@ const MAX_PREALLOC_BYTES: usize = 1 << 20;
 /// memory of a decode.
 const MAX_EMPTY_ELEMENT_BYTES: usize = 1 << 20;
 
-fn charge_empty_element<T>(budget: &mut usize) -> SerializationResult<()> {
+pub(crate) fn charge_empty_element<T>(budget: &mut usize) -> SerializationResult<()> {
     *budget = budget.checked_sub(std::mem::size_of::<T>().max(1)).ok_or_else(|| {
         SerializationError::DeserializationError(format!(
             "sequence elements without wire data exceed {MAX_EMPTY_ELEMENT_BYTES} bytes"
