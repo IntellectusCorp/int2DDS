@@ -33,6 +33,37 @@ The derive also implements `Debug`, `Clone`, `PartialEq`, `Default` and `speedy:
 Use `#[dds_type(no_default)]`, `#[dds_type(no_partialeq)]` or `#[dds_type(no_additional_derives)]`
 to opt out.
 
+### Bounded members
+
+`#[dds(bound = N)]` limits a member, and the TypeObject declares the bound:
+
+| Member type | Limit |
+| --- | --- |
+| `String` | N bytes (UTF-8) |
+| `WString` | N UTF-16 code units |
+| `Vec<T>` | N elements |
+| `HashMap<K, V>`, `BTreeMap<K, V>` | N entries |
+
+The bound applies through `Option<T>` and `Box<T>` to the type inside. `bound = 0` means unbounded.
+
+Writing a sample with a member over its bound fails. A received member over its bound is handled by
+`try_construct`:
+
+- `"discard"` (default): the sample is rejected.
+- `"use_default"`: the member takes its default value.
+- `"trim"`: the member is cut to the bound. A map is discarded instead, because which entries
+  remained would depend on iteration order.
+
+```rust,ignore
+#[derive(DdsType)]
+struct Device {
+    #[dds(bound = 32)]
+    name: String,
+    #[dds(bound = 8, try_construct = "trim")]
+    readings: Vec<f64>,
+}
+```
+
 For more examples and usage with int2DDS, see the [int2DDS repository](https://github.com/IntellectusCorp/int2DDS).
 
 ## License

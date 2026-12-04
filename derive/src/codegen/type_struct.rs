@@ -1214,57 +1214,65 @@ fn generate_cdr_deserialize_impl(
                 };
                 return match absent {
                     Some(absent) => quote! {
-                        let mut #field_name: #field_type =
+                        let #field_name: #field_type =
                             match deserializer.read_appendable_member(|deserializer| Ok(#read))? {
                                 Some(__value) => __value,
                                 None => #absent,
                             };
                     },
                     None => quote! {
-                        let mut #field_name: #field_type = #read;
+                        let #field_name: #field_type = #read;
                     },
                 };
             }
-            let post_check = crate::codegen::field_ops::gen_post_deserialize_bound_check(
-                field_name,
-                field_type,
-                field_config.bound,
-                field_config.try_construct,
-                crate_path,
-                crate::codegen::field_ops::DeserErrorKind::Serialization,
-            );
             let read = quote! {
                 <#field_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer)
             };
             match absent {
                 Some(absent) => quote! {
-                    let mut #field_name: #field_type =
+                    let #field_name: #field_type =
                         match deserializer.read_appendable_member(|deserializer| #read)? {
                             Some(__value) => __value,
                             None => #absent,
                         };
-                    #post_check
                 },
                 None => quote! {
-                    let mut #field_name = #read?;
-                    #post_check
+                    let #field_name = #read?;
                 },
             }
         })
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct =
+        checked_construction(quote! { #name { #(#field_names,)* } }, fields, crate_path);
 
     quote! {
         impl #impl_generics #crate_path::serialize::cdr::CdrDeserialize for #name #ty_generics #where_clause {
             fn deserialize_cdr(deserializer: &mut #crate_path::serialize::cdr::CdrDeserializer) -> #crate_path::serialize::cdr::CdrResult<Self> {
                 #(#field_deserializations)*
 
-                Ok(#name {
-                    #(#field_names,)*
-                })
+                #construct
             }
         }
+    }
+}
+
+/// `Ok(construct)` with the read-side `#[dds(bound)]` checks applied to the built value.
+fn checked_construction(
+    construct: proc_macro2::TokenStream,
+    fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
+    crate_path: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let checks =
+        crate::codegen::field_ops::gen_bound_read_checks(fields, quote! { __result }, crate_path);
+    if checks.is_empty() {
+        return quote! { Ok(#construct) };
+    }
+    quote! {
+        let mut __result = #construct;
+        #checks
+        Ok(__result)
     }
 }
 
@@ -1351,6 +1359,11 @@ fn generate_cdr_mutable_deserialize_impl(
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct = checked_construction(
+        quote! { #name { #(#field_names: #field_unwraps,)* } },
+        fields,
+        crate_path,
+    );
 
     quote! {
         impl #impl_generics #crate_path::serialize::cdr::CdrDeserialize for #name #ty_generics #where_clause {
@@ -1384,9 +1397,7 @@ fn generate_cdr_mutable_deserialize_impl(
                     }
                 }
 
-                Ok(#name {
-                    #(#field_names: #field_unwraps,)*
-                })
+                #construct
             }
         }
     }
@@ -1628,32 +1639,23 @@ fn generate_final_deserialize_impl(
                     };
                 }
             } else {
-                let post_check = crate::codegen::field_ops::gen_post_deserialize_bound_check(
-                    field_name,
-                    field_type,
-                    field_config.bound,
-                    field_config.try_construct,
-                    crate_path,
-                    crate::codegen::field_ops::DeserErrorKind::Serialization,
-                );
                 quote! {
-                    let mut #field_name = <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?;
-                    #post_check
+                    let #field_name = <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?;
                 }
             }
         })
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct =
+        checked_construction(quote! { #name { #(#field_names,)* } }, fields, crate_path);
 
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrDeserialize for #name #ty_generics #where_clause {
             fn deserialize_xcdr(deserializer: &mut #crate_path::serialize::xcdr::XcdrDeserializer) -> #crate_path::serialize::xcdr::XcdrResult<Self> {
                 #(#field_deserializations)*
 
-                Ok(#name {
-                    #(#field_names,)*
-                })
+                #construct
             }
         }
     }
@@ -1707,27 +1709,20 @@ fn generate_appendable_deserialize_impl(
                     };
                 }
             } else {
-                let post_check = crate::codegen::field_ops::gen_post_deserialize_bound_check(
-                    field_name,
-                    field_type,
-                    field_config.bound,
-                    field_config.try_construct,
-                    crate_path,
-                    crate::codegen::field_ops::DeserErrorKind::Serialization,
-                );
                 quote! {
-                    let mut #field_name: #field_type = if deserializer.position() >= __object_end {
+                    let #field_name: #field_type = if deserializer.position() >= __object_end {
                         #absent
                     } else {
                         <#field_type as #crate_path::serialize::xcdr::XcdrDeserialize>::deserialize_xcdr(deserializer)?
                     };
-                    #post_check
                 }
             }
         })
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct =
+        checked_construction(quote! { #name { #(#field_names,)* } }, fields, crate_path);
 
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrDeserialize for #name #ty_generics #where_clause {
@@ -1737,9 +1732,7 @@ fn generate_appendable_deserialize_impl(
                 #(#field_deserializations)*
                 deserializer.end_struct(__object_size, __start_position)?;
 
-                Ok(#name {
-                    #(#field_names,)*
-                })
+                #construct
             }
         }
     }
@@ -1854,6 +1847,11 @@ fn generate_mutable_deserialize_impl(
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct = checked_construction(
+        quote! { #name { #(#field_names: #field_unwraps,)* } },
+        fields,
+        crate_path,
+    );
 
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrDeserialize for #name #ty_generics #where_clause {
@@ -1888,9 +1886,7 @@ fn generate_mutable_deserialize_impl(
 
                 deserializer.end_struct(object_size, start_position)?;
 
-                Ok(#name {
-                    #(#field_names: #field_unwraps,)*
-                })
+                #construct
             }
         }
     }
@@ -1977,15 +1973,15 @@ fn generate_xcdr_deserialize_members_impl(
         .collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
+    let construct =
+        checked_construction(quote! { #name { #(#field_names,)* } }, fields, crate_path);
 
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrDeserializeMembers for #name #ty_generics #where_clause {
             fn deserialize_xcdr_members(deserializer: &mut #crate_path::serialize::xcdr::XcdrDeserializer) -> #crate_path::serialize::xcdr::XcdrResult<Self> {
                 use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
                 #(#field_deserializations)*
-                Ok(#name {
-                    #(#field_names,)*
-                })
+                #construct
             }
         }
     }

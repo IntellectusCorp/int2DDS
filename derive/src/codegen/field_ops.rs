@@ -1,8 +1,8 @@
 use quote::quote;
 
 use crate::codegen::utils::{
-    bound_shape, default_value_tokens, get_serialization_method, parse_field_attributes, BoundKind,
-    BoundShape, FieldConfig, SerializationMethod, TryConstructKind,
+    bound_shape, default_value_tokens, parse_field_attributes, BoundKind, BoundShape, FieldConfig,
+    TryConstructKind,
 };
 
 /// `Option<usize>` expression for the length `#[dds(bound)]` limits in `value`, a reference
@@ -129,142 +129,96 @@ fn type_default_result(
     }
 }
 
-/// Which Err(..) variant the generated bound-violation code should return.
-#[derive(Debug, Clone, Copy)]
-pub enum DeserErrorKind {
-    /// CdrDeserialize / XcdrDeserialize trait path returning `SerializationResult`.
-    Serialization,
+/// Statements cutting `value`, a `&mut` to `ty`, down to `bound`; `None` for a map, where
+/// which entries survive would depend on `HashMap` iteration order.
+fn bounded_trim(
+    ty: &syn::Type,
+    value: proc_macro2::TokenStream,
+    bound: usize,
+    crate_path: &proc_macro2::TokenStream,
+) -> Option<proc_macro2::TokenStream> {
+    Some(match bound_shape(ty)? {
+        BoundShape::Option(inner) => {
+            let trim = bounded_trim(inner, quote! { __v }, bound, crate_path)?;
+            quote! { if let Some(__v) = #value.as_mut() { #trim } }
+        }
+        BoundShape::Box(inner) => {
+            bounded_trim(inner, quote! { (&mut **#value) }, bound, crate_path)?
+        }
+        BoundShape::Leaf(BoundKind::String) => quote! {
+            while #value.len() > #bound {
+                #value.pop();
+            }
+        },
+        BoundShape::Leaf(BoundKind::WString) => quote! {
+            let mut __s = #value.as_str().to_string();
+            while __s.encode_utf16().count() > #bound {
+                __s.pop();
+            }
+            *#value = #crate_path::serialize::core::WString::new(__s);
+        },
+        BoundShape::Leaf(BoundKind::Sequence) => quote! { #value.truncate(#bound); },
+        BoundShape::Leaf(BoundKind::Map) => return None,
+    })
 }
 
-/// Post-deserialize bound enforcement for the given field (applies @try_construct).
-/// Emits nothing for types where bound is not applicable (primitives, arrays, maps, custom).
-/// Expects `#field_name` to be a `mut` binding in scope.
-pub fn gen_post_deserialize_bound_check(
+/// Read-side `#[dds(bound)]` check of `receiver.field_name`, applying `try_construct`: `discard`
+/// rejects the sample, `use_default` resets the member and `trim` cuts it to the bound (a map
+/// is discarded instead). A bound of 0 is unbounded.
+fn gen_bound_read_check(
     field_name: &syn::Ident,
     field_type: &syn::Type,
-    bound: Option<usize>,
-    try_construct: TryConstructKind,
+    config: &FieldConfig,
+    receiver: &proc_macro2::TokenStream,
     crate_path: &proc_macro2::TokenStream,
-    err_kind: DeserErrorKind,
 ) -> proc_macro2::TokenStream {
-    let Some(max_len) = bound else {
+    let Some(bound) = config.bound.filter(|&b| b > 0) else {
         return quote! {};
     };
-    let method = get_serialization_method(field_type);
-
-    match method {
-        SerializationMethod::String => {
-            let truncate = quote! {
-                while #field_name.len() > #max_len {
-                    #field_name.pop();
-                }
+    let Some((kind, len)) = bounded_len(field_type, quote! { __value }) else {
+        return quote! {};
+    };
+    let label = kind.label();
+    let discard = quote! {
+        return Err(#crate_path::serialize::cdr::CdrError::DeserializationError(format!(
+            "Deserialized {} field '{}' length {} exceeds maximum {}",
+            #label, stringify!(#field_name), __len, #bound
+        )));
+    };
+    let action = match config.try_construct {
+        TryConstructKind::Discard => discard,
+        TryConstructKind::UseDefault => quote! { #receiver.#field_name = Default::default(); },
+        TryConstructKind::Trim => {
+            bounded_trim(field_type, quote! { (&mut #receiver.#field_name) }, bound, crate_path)
+                .unwrap_or(discard)
+        }
+    };
+    quote! {
+        {
+            let __len: Option<usize> = {
+                let __value = &#receiver.#field_name;
+                #len
             };
-            let action = gen_bound_violation_action(
-                field_name,
-                "string field",
-                quote! { #field_name.len() },
-                quote! { #max_len },
-                crate_path,
-                try_construct,
-                err_kind,
-                truncate,
-            );
-            quote! {
-                if #field_name.len() > #max_len {
+            if let Some(__len) = __len {
+                if __len > #bound {
                     #action
                 }
             }
         }
-        SerializationMethod::WString => {
-            let truncate = quote! {
-                let mut __inner = #field_name.as_str().to_string();
-                while __inner.encode_utf16().count() > #max_len {
-                    __inner.pop();
-                }
-                #field_name = #crate_path::serialize::core::bounded_types::WString::new(__inner);
-            };
-            let action = gen_bound_violation_action(
-                field_name,
-                "WString field",
-                quote! { __utf16_len },
-                quote! { #max_len },
-                crate_path,
-                try_construct,
-                err_kind,
-                truncate,
-            );
-            quote! {
-                {
-                    let __utf16_len = #field_name.as_str().encode_utf16().count();
-                    if __utf16_len > #max_len {
-                        #action
-                    }
-                }
-            }
-        }
-        SerializationMethod::VecU8
-        | SerializationMethod::VecU16
-        | SerializationMethod::VecU32
-        | SerializationMethod::VecU64
-        | SerializationMethod::VecI8
-        | SerializationMethod::VecI16
-        | SerializationMethod::VecI32
-        | SerializationMethod::VecI64
-        | SerializationMethod::VecF32
-        | SerializationMethod::VecF64
-        | SerializationMethod::VecBool
-        | SerializationMethod::VecChar
-        | SerializationMethod::VecString => {
-            let truncate = quote! { #field_name.truncate(#max_len); };
-            let action = gen_bound_violation_action(
-                field_name,
-                "sequence field",
-                quote! { #field_name.len() },
-                quote! { #max_len },
-                crate_path,
-                try_construct,
-                err_kind,
-                truncate,
-            );
-            quote! {
-                if #field_name.len() > #max_len {
-                    #action
-                }
-            }
-        }
-        _ => quote! {},
     }
 }
 
-/// Emit the deserialize-side action for a bound violation according to @try_construct.
-/// `truncate` is the type-specific truncation code (ignored for Discard/UseDefault).
-#[allow(clippy::too_many_arguments)]
-fn gen_bound_violation_action(
-    field_name: &syn::Ident,
-    field_kind: &str,
-    len_expr: proc_macro2::TokenStream,
-    max_len: proc_macro2::TokenStream,
+/// `gen_bound_read_check` for every serialized field of `fields`.
+pub fn gen_bound_read_checks<'a>(
+    fields: impl IntoIterator<Item = &'a syn::Field>,
+    receiver: proc_macro2::TokenStream,
     crate_path: &proc_macro2::TokenStream,
-    try_construct: TryConstructKind,
-    err_kind: DeserErrorKind,
-    truncate: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    match try_construct {
-        TryConstructKind::Discard => {
-            let msg = quote! {
-                format!("Deserialized {} '{}' length {} exceeds maximum {}",
-                    #field_kind, stringify!(#field_name), #len_expr, #max_len)
-            };
-            let err_ctor = match err_kind {
-                DeserErrorKind::Serialization => quote! {
-                    #crate_path::serialize::cdr::CdrError::DeserializationError(#msg)
-                },
-            };
-            quote! { return Err(#err_ctor); }
-        }
-        TryConstructKind::UseDefault => quote! {
-            #field_name = Default::default();
-        },
-        TryConstructKind::Trim => truncate,
-    }
+    let checks = fields.into_iter().filter_map(|field| {
+        let config = parse_field_attributes(field);
+        let field_name = field.ident.as_ref()?;
+        (!config.non_serialized)
+            .then(|| gen_bound_read_check(field_name, &field.ty, &config, &receiver, crate_path))
+    });
+    quote! { #(#checks)* }
 }

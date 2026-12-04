@@ -4,6 +4,7 @@ pub enum TryConstructKind {
     #[default]
     Discard,
     UseDefault,
+    /// Cuts the member to its bound; a map is discarded instead.
     Trim,
 }
 
@@ -21,6 +22,7 @@ pub struct FieldConfig {
     pub id: Option<u32>,
     pub optional: bool,
     pub must_understand: bool,
+    /// `#[dds(bound = N)]`; 0 is unbounded.
     pub bound: Option<usize>,
     /// Default value for the field when not present in serialized data (DDS-XTYPES @default)
     pub default: Option<DefaultValue>,
