@@ -1101,13 +1101,37 @@ mod tests {
         (CoreQuicHost::new(policy, Arc::clone(&targets)), targets)
     }
 
-    /// An introduced peer is announced to on every round, over the
-    /// connection the engine is already dialing.
+    fn bridge_host_pruning_after(delay: Duration) -> (CoreQuicHost, Arc<Mutex<AnnounceTargets>>) {
+        let tls = tls_from(&generate_certs());
+        let policy = Arc::new(TlsPolicyHandle::new(&tls).expect("policy"));
+        let targets =
+            Arc::new(Mutex::new(AnnounceTargets::new(Vec::new(), Some(delay), Instant::now())));
+        (CoreQuicHost::new(policy, Arc::clone(&targets)), targets)
+    }
+
+    /// An introduced address is announced to like a guess: one that never
+    /// answers, as behind a router without hairpinning, is asked less and less
+    /// and then dropped, instead of being dialed for as long as the peer lives.
     #[test]
-    fn an_introduced_peer_is_announced_to() {
-        let (host, targets) = bridge_host();
+    fn an_introduced_address_is_announced_to_as_a_guess() {
+        let prune = Duration::from_secs(30);
+        let (host, targets) = bridge_host_pruning_after(prune);
 
         host.peer_introduced(&ROUTED_OWNER, &[public_addr()]);
+
+        let now = Instant::now();
+        assert_eq!(targets.lock().unwrap().due(now), vec![public_addr()]);
+        assert!(targets.lock().unwrap().due(now).is_empty(), "asked less often");
+        assert!(targets.lock().unwrap().due(now + prune).is_empty(), "then dropped");
+    }
+
+    /// The answer settles it: a participant found there keeps it announced to.
+    #[test]
+    fn an_introduced_address_a_participant_answers_at_is_announced_to_every_round() {
+        let (host, targets) = bridge_host_pruning_after(Duration::from_secs(30));
+        host.peer_introduced(&ROUTED_OWNER, &[public_addr()]);
+
+        targets.lock().unwrap().confirm(public_addr());
 
         let now = Instant::now();
         assert_eq!(targets.lock().unwrap().due(now), vec![public_addr()]);
@@ -1126,7 +1150,7 @@ mod tests {
 
     #[test]
     fn every_address_of_an_introduced_peer_is_announced_to() {
-        let (host, targets) = bridge_host();
+        let (host, targets) = bridge_host_pruning_after(Duration::from_secs(30));
         let hosts = [announced_addr(), "172.16.0.5:7410".parse().unwrap()];
 
         host.peer_introduced(&ROUTED_OWNER, &hosts);

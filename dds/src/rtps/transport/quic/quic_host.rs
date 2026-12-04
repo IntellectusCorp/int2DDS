@@ -127,11 +127,14 @@ impl QuicHost for CoreQuicHost {
         true
     }
 
-    /// Announced to from the next round on, over the connection being dialed.
+    /// Candidates the Bridge names are guesses until a participant answers at
+    /// one, so a candidate nobody answers at is given up on rather than dialed
+    /// for as long as the peer is there.
     fn peer_introduced(&self, _: &GuidPrefix, targets: &[SocketAddr]) {
+        let now = Instant::now();
         let mut announce_targets = self.announce_targets();
         for &target in targets {
-            announce_targets.confirm(target);
+            announce_targets.propose(target, now);
         }
     }
 
