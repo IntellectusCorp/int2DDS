@@ -168,6 +168,20 @@ pub type XcdrDeserializer<'a> = Xcdr2Deserializer<'a>;
 /// Upper bound on the bytes preallocated for a wire-declared element count.
 const MAX_PREALLOC_BYTES: usize = 1 << 20;
 
+/// Per-sample budget for sequence elements that consume no input, which the input length cannot
+/// bound. Each costs `max(size_of::<T>(), 1)`. This limits only those elements, not the total
+/// memory of a decode.
+const MAX_EMPTY_ELEMENT_BYTES: usize = 1 << 20;
+
+fn charge_empty_element<T>(budget: &mut usize) -> SerializationResult<()> {
+    *budget = budget.checked_sub(std::mem::size_of::<T>().max(1)).ok_or_else(|| {
+        SerializationError::DeserializationError(format!(
+            "sequence elements without wire data exceed {MAX_EMPTY_ELEMENT_BYTES} bytes"
+        ))
+    })?;
+    Ok(())
+}
+
 /// Trait for types that can be serialized using CDR
 pub trait CdrSerialize {
     /// Whether this type is a CDR primitive. Unused by classic CDR encoding
@@ -202,7 +216,11 @@ pub trait CdrDeserialize: Sized {
     ) -> CdrResult<Vec<Self>> {
         let mut result = Vec::with_capacity(deserializer.capacity_hint::<Self>(count));
         for _ in 0..count {
+            let start = deserializer.position;
             result.push(Self::deserialize_cdr(deserializer)?);
+            if deserializer.position == start {
+                charge_empty_element::<Self>(&mut deserializer.empty_budget)?;
+            }
         }
         Ok(result)
     }
@@ -314,7 +332,11 @@ pub trait XcdrDeserialize: Sized {
     ) -> XcdrResult<Vec<Self>> {
         let mut result = Vec::with_capacity(deserializer.capacity_hint::<Self>(count));
         for _ in 0..count {
+            let start = deserializer.position;
             result.push(Self::deserialize_xcdr(deserializer)?);
+            if deserializer.position == start {
+                charge_empty_element::<Self>(&mut deserializer.empty_budget)?;
+            }
         }
         Ok(result)
     }
@@ -379,7 +401,6 @@ impl<T: XcdrDeserialize> XcdrDeserialize for Vec<T> {
             deserializer.read_dheader()?;
         }
         let length = deserializer.deserialize_u32()? as usize;
-        deserializer.checked_capacity(length, 1)?;
         T::deserialize_xcdr_vec(length, deserializer)
     }
 }

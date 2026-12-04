@@ -294,6 +294,7 @@ pub struct Xcdr2Deserializer<'a> {
     /// Whether the data uses XCDR2 encoding (affects alignment rules)
     /// XCDR2 limits maximum alignment to 4 bytes, while XCDR1 allows 8 bytes
     is_xcdr2: bool,
+    pub(super) empty_budget: usize,
 }
 
 impl<'a> Xcdr2Deserializer<'a> {
@@ -301,7 +302,14 @@ impl<'a> Xcdr2Deserializer<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, CdrError> {
         let (endianness, header_size, is_xcdr2) = parse_encapsulation_header(data)?;
 
-        Ok(Self { endianness, data: &data[header_size..], position: 0, header_size, is_xcdr2 })
+        Ok(Self {
+            endianness,
+            data: &data[header_size..],
+            position: 0,
+            header_size,
+            is_xcdr2,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     /// Create deserializer without encapsulation header
@@ -313,6 +321,7 @@ impl<'a> Xcdr2Deserializer<'a> {
             position: 0,
             header_size: 0,
             is_xcdr2: true, // Default to XCDR2 behavior
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         }
     }
 

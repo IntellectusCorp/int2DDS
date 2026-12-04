@@ -194,6 +194,7 @@ pub struct CdrDeserializer<'a> {
     end: usize,
     // Up to 3 bytes of padding the sender did not record may precede `end`.
     padding_unknown: bool,
+    pub(super) empty_budget: usize,
 }
 
 // Body length without the trailing padding recorded in options[1] (XTypes 1.3 §7.6.3.1.2),
@@ -225,7 +226,14 @@ impl<'a> CdrDeserializer<'a> {
 
         let input = CdrInput::Contiguous(&data[4..]);
         let (end, padding_unknown) = body_end(&input, data[3]);
-        Ok(Self { endianness, input, position: 0, end, padding_unknown })
+        Ok(Self {
+            endianness,
+            input,
+            position: 0,
+            end,
+            padding_unknown,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     pub fn new_without_header(data: &'a [u8], little_endian: bool) -> Self {
@@ -235,6 +243,7 @@ impl<'a> CdrDeserializer<'a> {
             position: 0,
             end: data.len(),
             padding_unknown: true,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         }
     }
 
@@ -259,7 +268,14 @@ impl<'a> CdrDeserializer<'a> {
 
         let input = CdrInput::Chained { chunks, skip: 4 };
         let (end, padding_unknown) = body_end(&input, header[3]);
-        Ok(Self { endianness, input, position: 0, end, padding_unknown })
+        Ok(Self {
+            endianness,
+            input,
+            position: 0,
+            end,
+            padding_unknown,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     pub(super) fn align(&mut self, alignment: usize) {
