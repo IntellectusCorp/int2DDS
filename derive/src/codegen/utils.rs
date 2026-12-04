@@ -464,6 +464,70 @@ pub fn extract_option_inner_type(ty: &syn::Type) -> Option<syn::Type> {
     None
 }
 
+/// What `#[dds(bound = N)]` limits on a field type.
+#[derive(Debug, Clone, Copy)]
+pub enum BoundKind {
+    String,
+    WString,
+    Sequence,
+    Map,
+}
+
+impl BoundKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            BoundKind::String => "string",
+            BoundKind::WString => "wstring",
+            BoundKind::Sequence => "sequence",
+            BoundKind::Map => "map",
+        }
+    }
+}
+
+/// How a field type carries its bound: through a transparent `Option`/`Box`, or directly.
+pub enum BoundShape<'a> {
+    Option(&'a syn::Type),
+    Box(&'a syn::Type),
+    Leaf(BoundKind),
+}
+
+/// The single rule for where `#[dds(bound)]` applies, shared by the TypeObject and the
+/// serialize/deserialize checks. `None`: the type takes no bound (arrays, aliases, structs, ...).
+pub fn bound_shape(ty: &syn::Type) -> Option<BoundShape<'_>> {
+    let syn::Type::Path(type_path) = ty else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    let args = match &segment.arguments {
+        syn::PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    };
+    match segment.ident.to_string().as_str() {
+        "HashMap" | "BTreeMap" => {
+            let types = args?.iter().filter(|a| matches!(a, syn::GenericArgument::Type(_))).count();
+            (types >= 2).then_some(BoundShape::Leaf(BoundKind::Map))
+        }
+        wrapper @ ("Vec" | "Option" | "Box") => match args?.first()? {
+            syn::GenericArgument::Type(inner) => Some(match wrapper {
+                "Vec" => BoundShape::Leaf(BoundKind::Sequence),
+                "Option" => BoundShape::Option(inner),
+                _ => BoundShape::Box(inner),
+            }),
+            _ => None,
+        },
+        "String" => Some(BoundShape::Leaf(BoundKind::String)),
+        "WString" => Some(BoundShape::Leaf(BoundKind::WString)),
+        _ => None,
+    }
+}
+
+pub fn bound_kind(ty: &syn::Type) -> Option<BoundKind> {
+    match bound_shape(ty)? {
+        BoundShape::Option(inner) | BoundShape::Box(inner) => bound_kind(inner),
+        BoundShape::Leaf(kind) => Some(kind),
+    }
+}
+
 pub fn is_map_type(ty: &syn::Type) -> bool {
     if let syn::Type::Path(type_path) = ty {
         if let Some(segment) = type_path.path.segments.last() {

@@ -6,9 +6,9 @@ use quote::quote;
 
 use crate::codegen::type_config::DdsTypeConfig;
 use crate::codegen::utils::{
-    get_discriminant_value, get_serialization_method, get_variant_type, parse_field_attributes,
-    resolve_member_id, try_construct_to_tokens, variant_has_data, DiscriminantType,
-    SerializationMethod,
+    bound_kind, get_discriminant_value, get_serialization_method, get_variant_type,
+    parse_field_attributes, resolve_member_id, try_construct_to_tokens, variant_has_data,
+    DiscriminantType, SerializationMethod,
 };
 
 fn name_based_minimal_id(
@@ -81,6 +81,8 @@ fn type_to_identifier(
     bound: Option<usize>,
     minimal: bool,
 ) -> proc_macro2::TokenStream {
+    // Declare a bound only where `bound_kind` applies it, as the bound checks do.
+    let bound = bound.filter(|_| bound_kind(ty).is_some());
     if let syn::Type::Array(array) = ty {
         let inner_id =
             type_to_identifier(&array.elem, crate_path, as_char, as_uint8, None, minimal);

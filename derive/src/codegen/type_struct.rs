@@ -246,6 +246,7 @@ fn find_all_key_fields(
                     resolved_member_id,
                     must_understand: field_config.must_understand,
                     method: get_serialization_method(&field.ty),
+                    bound: field_config.bound,
                 })
             } else {
                 None
@@ -320,7 +321,13 @@ fn generate_key_holder_impl(
             }
         }
     });
+    let bound_checks = crate::codegen::field_ops::gen_bound_write_checks(
+        selected.iter().copied(),
+        quote! { self },
+        crate_path,
+    );
     let serialize_body = quote! {
+        #bound_checks
         #(#serialize_calls)*
         Ok(())
     };
@@ -1112,10 +1119,13 @@ fn generate_cdr_serialize_impl(
             }
         })
         .collect();
+    let bound_checks =
+        crate::codegen::field_ops::gen_bound_write_checks(fields, quote! { self }, crate_path);
 
     let body = if is_mutable {
         quote! {
             use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
+            #bound_checks
             #(#field_calls)*
             serializer.end_mutable_struct()?;
             Ok(())
@@ -1123,6 +1133,7 @@ fn generate_cdr_serialize_impl(
     } else {
         quote! {
             use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
+            #bound_checks
             #(#field_calls)*
             Ok(())
         }
@@ -1497,10 +1508,13 @@ fn generate_xcdr_serialize_impl(
             })
         })
         .collect();
+    let bound_checks =
+        crate::codegen::field_ops::gen_bound_write_checks(fields, quote! { self }, crate_path);
 
     let serialization_body = if !matches!(extensibility, Some(ExtensibilityKind::Final)) {
         quote! {
             use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
+            #bound_checks
             let size_pos = serializer.begin_struct()?;
             #(#field_calls)*
             serializer.end_struct(size_pos)?;
@@ -1509,6 +1523,7 @@ fn generate_xcdr_serialize_impl(
     } else {
         quote! {
             use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
+            #bound_checks
             #(#field_calls)*
             Ok(())
         }
@@ -1910,11 +1925,14 @@ fn generate_xcdr_serialize_members_impl(
             })
         })
         .collect();
+    let bound_checks =
+        crate::codegen::field_ops::gen_bound_write_checks(fields, quote! { self }, crate_path);
 
     quote! {
         impl #impl_generics #crate_path::serialize::xcdr::XcdrSerializeMembers for #name #ty_generics #where_clause {
             fn serialize_xcdr_members(&self, serializer: &mut #crate_path::serialize::xcdr::XcdrSerializer) -> #crate_path::serialize::xcdr::XcdrResult<()> {
                 use #crate_path::serialize::cdr::{PrimitiveSerialize, StringSerialize, ArraySerialize, SequenceSerialize};
+                #bound_checks
                 #(#field_calls)*
                 Ok(())
             }

@@ -10,6 +10,7 @@ pub struct KeyFieldInfo {
     pub resolved_member_id: u32,
     pub must_understand: bool,
     pub method: SerializationMethod,
+    pub bound: Option<usize>,
 }
 
 pub fn generate_key_methods(
@@ -92,6 +93,29 @@ fn generate_key_impls_from_fields(
             )
         })
         .collect();
+    let key_bound_checks: proc_macro2::TokenStream = sorted_fields
+        .iter()
+        .map(|f| {
+            crate::codegen::field_ops::gen_bound_write_check(
+                &f.ident,
+                &f.field_type,
+                f.bound,
+                &quote! { typed_data },
+                crate_path,
+            )
+        })
+        .collect();
+    let check_key_bounds = if key_bound_checks.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            (|| -> #crate_path::serialize::cdr::CdrResult<()> {
+                #key_bound_checks
+                Ok(())
+            })()
+            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+        }
+    };
     let is_single_unbounded_string =
         sorted_fields.len() == 1 && is_unbounded_string(&sorted_fields[0].field_type);
 
@@ -163,6 +187,7 @@ fn generate_key_impls_from_fields(
                             "Type mismatch for key payload serialization".to_string(),
                         )
                     })?;
+                    #check_key_bounds
                     let mut serializer = CdrSerializer::with_capacity(false, 64);
                     serializer.write_encapsulation_header()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
@@ -181,6 +206,7 @@ fn generate_key_impls_from_fields(
                             "Type mismatch for key payload serialization".to_string(),
                         )
                     })?;
+                    #check_key_bounds
                     let mut serializer = Xcdr2Serializer::with_capacity(true, *extensibility_kind, 64);
                     serializer.write_encapsulation_header()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;

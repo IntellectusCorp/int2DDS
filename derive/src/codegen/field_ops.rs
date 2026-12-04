@@ -1,9 +1,75 @@
 use quote::quote;
 
 use crate::codegen::utils::{
-    default_value_tokens, get_serialization_method, FieldConfig, SerializationMethod,
-    TryConstructKind,
+    bound_shape, default_value_tokens, get_serialization_method, parse_field_attributes, BoundKind,
+    BoundShape, FieldConfig, SerializationMethod, TryConstructKind,
 };
+
+/// `Option<usize>` expression for the length `#[dds(bound)]` limits in `value`, a reference
+/// to `ty`; `None` when an enclosing optional is absent. Also returns what the bound limits.
+fn bounded_len(
+    ty: &syn::Type,
+    value: proc_macro2::TokenStream,
+) -> Option<(BoundKind, proc_macro2::TokenStream)> {
+    match bound_shape(ty)? {
+        BoundShape::Option(inner) => {
+            let (kind, len) = bounded_len(inner, quote! { __v })?;
+            Some((kind, quote! { #value.as_ref().and_then(|__v| #len) }))
+        }
+        BoundShape::Box(inner) => bounded_len(inner, quote! { (&**#value) }),
+        BoundShape::Leaf(BoundKind::WString) => {
+            Some((BoundKind::WString, quote! { Some(#value.as_str().encode_utf16().count()) }))
+        }
+        BoundShape::Leaf(kind) => Some((kind, quote! { Some(#value.len()) })),
+    }
+}
+
+/// Write-side `#[dds(bound)]` check of `receiver.field_name`. A value over its bound is an
+/// error whatever `try_construct` says.
+pub fn gen_bound_write_check(
+    field_name: &syn::Ident,
+    field_type: &syn::Type,
+    bound: Option<usize>,
+    receiver: &proc_macro2::TokenStream,
+    crate_path: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let Some(bound) = bound.filter(|&b| b > 0) else {
+        return quote! {};
+    };
+    let Some((kind, len)) = bounded_len(field_type, quote! { __value }) else {
+        return quote! {};
+    };
+    let kind = kind.label();
+    quote! {
+        {
+            let __value = &#receiver.#field_name;
+            if let Some(__len) = #len {
+                if __len > #bound {
+                    return Err(#crate_path::serialize::cdr::CdrError::SerializationError(format!(
+                        "{} field '{}' length {} exceeds bound {}",
+                        #kind, stringify!(#field_name), __len, #bound
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// `gen_bound_write_check` for every serialized field of `fields`.
+pub fn gen_bound_write_checks<'a>(
+    fields: impl IntoIterator<Item = &'a syn::Field>,
+    receiver: proc_macro2::TokenStream,
+    crate_path: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let checks = fields.into_iter().filter_map(|field| {
+        let config = parse_field_attributes(field);
+        let field_name = field.ident.as_ref()?;
+        (!config.non_serialized).then(|| {
+            gen_bound_write_check(field_name, &field.ty, config.bound, &receiver, crate_path)
+        })
+    });
+    quote! { #(#checks)* }
+}
 
 /// Emit the local binding for a `@non_serialized` field. Uses `@default` literal if present,
 /// otherwise `Default::default()`.
