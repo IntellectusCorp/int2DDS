@@ -19,6 +19,8 @@
 // because primitive types need to implement HasTypeObject
 // but don't need full serialization support.
 
+pub(crate) const MAX_TYPE_IDENTIFIER_DEPTH: usize = 64;
+
 /// TypeIdentifier discriminator values (Table 7.23)
 pub mod type_kind {
     // Primitive types
@@ -471,9 +473,17 @@ impl TypeIdentifier {
     ///
     /// Returns the TypeIdentifier and the number of bytes consumed.
     pub fn deserialize(data: &[u8]) -> Result<(Self, usize), String> {
+        Self::deserialize_at_depth(data, 0)
+    }
+
+    fn deserialize_at_depth(data: &[u8], depth: usize) -> Result<(Self, usize), String> {
         if data.is_empty() {
             return Err("Empty data for TypeIdentifier".to_string());
         }
+        if depth > MAX_TYPE_IDENTIFIER_DEPTH {
+            return Err("TypeIdentifier nesting too deep".to_string());
+        }
+        let nested = |data: &[u8]| Self::deserialize_at_depth(data, depth + 1);
 
         let discriminator = data[0];
         let rest = &data[1..];
@@ -557,7 +567,7 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound = rest[2];
-                let (element_id, elem_len) = TypeIdentifier::deserialize(&rest[3..])?;
+                let (element_id, elem_len) = nested(&rest[3..])?;
                 Ok((
                     TypeIdentifier::PlainSequenceSmall {
                         header,
@@ -576,7 +586,7 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]);
-                let (element_id, elem_len) = TypeIdentifier::deserialize(&rest[6..])?;
+                let (element_id, elem_len) = nested(&rest[6..])?;
                 Ok((
                     TypeIdentifier::PlainSequenceLarge {
                         header,
@@ -597,11 +607,11 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound_count = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
-                if rest.len() < 6 + bound_count {
+                if rest.len() - 6 < bound_count {
                     return Err("Insufficient data for PlainArraySmall bounds".to_string());
                 }
                 let array_bound_seq: Vec<u8> = rest[6..6 + bound_count].to_vec();
-                let (element_id, elem_len) = TypeIdentifier::deserialize(&rest[6 + bound_count..])?;
+                let (element_id, elem_len) = nested(&rest[6 + bound_count..])?;
                 Ok((
                     TypeIdentifier::PlainArraySmall {
                         header,
@@ -620,7 +630,7 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound_count = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
-                if rest.len() < 6 + bound_count * 4 {
+                if (rest.len() - 6) / 4 < bound_count {
                     return Err("Insufficient data for PlainArrayLarge bounds".to_string());
                 }
                 let mut array_bound_seq = Vec::with_capacity(bound_count);
@@ -634,8 +644,7 @@ impl TypeIdentifier {
                     ]);
                     array_bound_seq.push(bound);
                 }
-                let (element_id, elem_len) =
-                    TypeIdentifier::deserialize(&rest[6 + bound_count * 4..])?;
+                let (element_id, elem_len) = nested(&rest[6 + bound_count * 4..])?;
                 Ok((
                     TypeIdentifier::PlainArrayLarge {
                         header,
@@ -657,13 +666,13 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound = rest[2];
-                let (element_id, elem_len) = TypeIdentifier::deserialize(&rest[3..])?;
+                let (element_id, elem_len) = nested(&rest[3..])?;
                 let kf_off = 3 + elem_len;
                 if rest.len() <= kf_off {
                     return Err("Insufficient data for PlainMapSmall key_flags".to_string());
                 }
                 let key_flags = CollectionElementFlag(rest[kf_off]);
-                let (key_id, key_len) = TypeIdentifier::deserialize(&rest[kf_off + 1..])?;
+                let (key_id, key_len) = nested(&rest[kf_off + 1..])?;
                 Ok((
                     TypeIdentifier::PlainMapSmall {
                         header,
@@ -684,13 +693,13 @@ impl TypeIdentifier {
                     element_flags: CollectionElementFlag(rest[1]),
                 };
                 let bound = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]);
-                let (element_id, elem_len) = TypeIdentifier::deserialize(&rest[6..])?;
+                let (element_id, elem_len) = nested(&rest[6..])?;
                 let kf_off = 6 + elem_len;
                 if rest.len() <= kf_off {
                     return Err("Insufficient data for PlainMapLarge key_flags".to_string());
                 }
                 let key_flags = CollectionElementFlag(rest[kf_off]);
-                let (key_id, key_len) = TypeIdentifier::deserialize(&rest[kf_off + 1..])?;
+                let (key_id, key_len) = nested(&rest[kf_off + 1..])?;
                 Ok((
                     TypeIdentifier::PlainMapLarge {
                         header,

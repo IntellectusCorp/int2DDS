@@ -65,15 +65,15 @@ pub fn deserialize_type_object(data: &[u8]) -> Result<TypeObject, String> {
 /// Deserialize a `TypeObject` and return the number of bytes consumed (DHEADER + value).
 pub fn deserialize_type_object_with_len(data: &[u8]) -> Result<(TypeObject, usize), String> {
     let mut r = R::new(data);
-    let end = r.begin_dheader()?;
+    let dh = r.begin_dheader()?;
     let ek = r.u8()?;
     let obj = match ek {
         EK_MINIMAL => TypeObject::Minimal(read_minimal_type_object(&mut r)?),
         EK_COMPLETE => TypeObject::Complete(read_complete_type_object(&mut r)?),
         _ => return Err(format!("unknown TypeObject EquivalenceKind: 0x{:02X}", ek)),
     };
-    r.set_pos(end);
-    Ok((obj, end))
+    r.end_dheader(dh);
+    Ok((obj, dh.end))
 }
 
 /// Compute the 14-byte EquivalenceHash = MD5(spec XCDR2 bytes)[0..14].
@@ -175,15 +175,18 @@ impl W {
 struct R<'a> {
     buf: &'a [u8],
     pos: usize,
+    limit: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Delimited {
+    end: usize,
+    outer_limit: usize,
 }
 
 impl<'a> R<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn set_pos(&mut self, pos: usize) {
-        self.pos = pos;
+        Self { buf, pos: 0, limit: buf.len() }
     }
 
     fn align(&mut self, a: usize) {
@@ -194,10 +197,9 @@ impl<'a> R<'a> {
     }
 
     fn need(&self, n: usize) -> Result<(), String> {
-        if self.pos + n > self.buf.len() {
-            Err("unexpected end of TypeObject buffer".to_string())
-        } else {
-            Ok(())
+        match self.pos.checked_add(n) {
+            Some(end) if end <= self.limit => Ok(()),
+            _ => Err("unexpected end of TypeObject buffer".to_string()),
         }
     }
 
@@ -288,14 +290,20 @@ impl<'a> R<'a> {
         Ok(String::from_utf16_lossy(&units))
     }
 
-    /// Read a DHEADER; return the absolute end offset of the delimited content.
-    fn begin_dheader(&mut self) -> Result<usize, String> {
+    /// Read a DHEADER and confine reads to the delimited content until `end_dheader`.
+    fn begin_dheader(&mut self) -> Result<Delimited, String> {
         let len = self.u32()? as usize;
         let end = self.pos.checked_add(len).ok_or("TypeObject DHEADER overflow")?;
-        if end > self.buf.len() {
+        if end > self.limit {
             return Err("TypeObject DHEADER overruns buffer".to_string());
         }
-        Ok(end)
+        let outer_limit = std::mem::replace(&mut self.limit, end);
+        Ok(Delimited { end, outer_limit })
+    }
+
+    fn end_dheader(&mut self, d: Delimited) {
+        self.pos = d.end;
+        self.limit = d.outer_limit;
     }
 
     /// Sequence element count sanity-capped against the buffer length so a corrupt
@@ -478,7 +486,15 @@ fn read_plain_collection_header(r: &mut R) -> Result<PlainCollectionHeader, Stri
 }
 
 fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
+    read_type_identifier_at_depth(r, 0)
+}
+
+fn read_type_identifier_at_depth(r: &mut R, depth: usize) -> Result<TypeIdentifier, String> {
     use type_kind as t;
+    if depth > MAX_TYPE_IDENTIFIER_DEPTH {
+        return Err("TypeIdentifier nesting too deep".to_string());
+    }
+    let nested = |r: &mut R| read_type_identifier_at_depth(r, depth + 1);
     let k = r.u8()?;
     let ti = match k {
         tk::NONE => TypeIdentifier::None,
@@ -518,7 +534,7 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
         TI_PLAIN_SEQUENCE_SMALL => {
             let header = read_plain_collection_header(r)?;
             let bound = r.u8()?;
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             TypeIdentifier::PlainSequenceSmall {
                 header,
                 bound,
@@ -528,7 +544,7 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
         TI_PLAIN_SEQUENCE_LARGE => {
             let header = read_plain_collection_header(r)?;
             let bound = r.u32()?;
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             TypeIdentifier::PlainSequenceLarge {
                 header,
                 bound,
@@ -539,7 +555,7 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
             let header = read_plain_collection_header(r)?;
             let n = r.count()?;
             let array_bound_seq = r.bytes(n)?.to_vec();
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             TypeIdentifier::PlainArraySmall {
                 header,
                 array_bound_seq,
@@ -553,7 +569,7 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
             for _ in 0..n {
                 array_bound_seq.push(r.u32()?);
             }
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             TypeIdentifier::PlainArrayLarge {
                 header,
                 array_bound_seq,
@@ -563,9 +579,9 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
         TI_PLAIN_MAP_SMALL => {
             let header = read_plain_collection_header(r)?;
             let bound = r.u8()?;
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             let key_flags = model_collection_element_flags(r.u16()?);
-            let key = read_type_identifier(r)?;
+            let key = nested(r)?;
             TypeIdentifier::PlainMapSmall {
                 header,
                 bound,
@@ -577,9 +593,9 @@ fn read_type_identifier(r: &mut R) -> Result<TypeIdentifier, String> {
         TI_PLAIN_MAP_LARGE => {
             let header = read_plain_collection_header(r)?;
             let bound = r.u32()?;
-            let element = read_type_identifier(r)?;
+            let element = nested(r)?;
             let key_flags = model_collection_element_flags(r.u16()?);
-            let key = read_type_identifier(r)?;
+            let key = nested(r)?;
             TypeIdentifier::PlainMapLarge {
                 header,
                 bound,
@@ -737,7 +753,7 @@ fn read_opt_ann_custom(r: &mut R) -> Result<Vec<AppliedAnnotation>, String> {
     for _ in 0..n {
         out.push(read_applied_annotation(r)?);
     }
-    r.set_pos(end);
+    r.end_dheader(end);
     Ok(out)
 }
 
@@ -772,12 +788,12 @@ fn read_applied_annotation(r: &mut R) -> Result<AppliedAnnotation, String> {
             let eend = r.begin_dheader()?;
             let name_hash = r.name_hash()?;
             let value = read_annotation_parameter_value(r)?;
-            r.set_pos(eend);
+            r.end_dheader(eend);
             param_seq.push((name_hash, value));
         }
-        r.set_pos(pend);
+        r.end_dheader(pend);
     }
-    r.set_pos(end);
+    r.end_dheader(end);
     Ok(AppliedAnnotation { annotation_typeid, param_seq })
 }
 
@@ -808,7 +824,7 @@ fn read_opt_member_ann_builtin(
     let min = read_opt_apv(r)?;
     let max = read_opt_apv(r)?;
     let hash_id = read_opt_string(r)?;
-    r.set_pos(end);
+    r.end_dheader(end);
     Ok(Some(AppliedBuiltinMemberAnnotations { unit, min, max, hash_id }))
 }
 
@@ -873,7 +889,7 @@ fn read_complete_type_detail(r: &mut R) -> Result<CompleteTypeDetail, String> {
     if r.bool()? {
         // Present builtin type annotations: skip via their DHEADER, store None.
         let end = r.begin_dheader()?;
-        r.set_pos(end);
+        r.end_dheader(end);
     }
     let ann_custom = read_opt_ann_custom(r)?;
     let type_name = r.string()?;
@@ -926,7 +942,7 @@ fn read_minimal_struct(r: &mut R) -> Result<MinimalStructType, String> {
     let struct_flags = model_type_flags(r.u16()?);
     let hend = r.begin_dheader()?;
     let base_type = read_base_type(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut member_seq = Vec::new();
@@ -934,10 +950,10 @@ fn read_minimal_struct(r: &mut R) -> Result<MinimalStructType, String> {
         let mend = r.begin_dheader()?;
         let common = read_common_struct_member(r)?;
         let name_hash = r.name_hash()?;
-        r.set_pos(mend);
+        r.end_dheader(mend);
         member_seq.push(MinimalStructMember { common, name_hash });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(MinimalStructType { struct_flags, header: MinimalStructHeader { base_type }, member_seq })
 }
 
@@ -964,7 +980,7 @@ fn read_complete_struct(r: &mut R) -> Result<CompleteStructType, String> {
     let hend = r.begin_dheader()?;
     let base_type = read_base_type(r)?;
     let detail = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut member_seq = Vec::new();
@@ -972,10 +988,10 @@ fn read_complete_struct(r: &mut R) -> Result<CompleteStructType, String> {
         let mend = r.begin_dheader()?;
         let common = read_common_struct_member(r)?;
         let detail = read_complete_member_detail(r)?;
-        r.set_pos(mend);
+        r.end_dheader(mend);
         member_seq.push(CompleteStructMember { common, detail });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(CompleteStructType {
         struct_flags,
         header: CompleteStructHeader { base_type, detail },
@@ -1040,10 +1056,10 @@ fn write_minimal_union(w: &mut W, u: &MinimalUnionType) {
 fn read_minimal_union(r: &mut R) -> Result<MinimalUnionType, String> {
     let union_flags = model_type_flags(r.u16()?);
     let hend = r.begin_dheader()?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let dend = r.begin_dheader()?;
     let discriminator = read_common_discriminator(r)?;
-    r.set_pos(dend);
+    r.end_dheader(dend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut member_seq = Vec::new();
@@ -1051,10 +1067,10 @@ fn read_minimal_union(r: &mut R) -> Result<MinimalUnionType, String> {
         let mend = r.begin_dheader()?;
         let common = read_common_union_member(r)?;
         let name_hash = r.name_hash()?;
-        r.set_pos(mend);
+        r.end_dheader(mend);
         member_seq.push(MinimalUnionMember { common, name_hash });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(MinimalUnionType { union_flags, discriminator, member_seq })
 }
 
@@ -1085,10 +1101,10 @@ fn read_complete_union(r: &mut R) -> Result<CompleteUnionType, String> {
     let union_flags = model_type_flags(r.u16()?);
     let hend = r.begin_dheader()?;
     let header = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let dend = r.begin_dheader()?;
     let discriminator = read_common_discriminator(r)?;
-    r.set_pos(dend);
+    r.end_dheader(dend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut member_seq = Vec::new();
@@ -1096,10 +1112,10 @@ fn read_complete_union(r: &mut R) -> Result<CompleteUnionType, String> {
         let mend = r.begin_dheader()?;
         let common = read_common_union_member(r)?;
         let detail = read_complete_member_detail(r)?;
-        r.set_pos(mend);
+        r.end_dheader(mend);
         member_seq.push(CompleteUnionMember { common, detail });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(CompleteUnionType { union_flags, discriminator, header, member_seq })
 }
 
@@ -1115,7 +1131,7 @@ fn read_common_enum_literal(r: &mut R) -> Result<CommonEnumeratedLiteral, String
     let cend = r.begin_dheader()?;
     let value = r.i32()?;
     let flags = model_literal_flags(r.u16()?);
-    r.set_pos(cend);
+    r.end_dheader(cend);
     Ok(CommonEnumeratedLiteral { value, flags })
 }
 
@@ -1140,7 +1156,7 @@ fn read_minimal_enum(r: &mut R) -> Result<MinimalEnumeratedType, String> {
     let enum_flags = model_type_flags(r.u16()?);
     let hend = r.begin_dheader()?;
     let bit_bound = r.u16()?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut literal_seq = Vec::new();
@@ -1148,10 +1164,10 @@ fn read_minimal_enum(r: &mut R) -> Result<MinimalEnumeratedType, String> {
         let lend = r.begin_dheader()?;
         let common = read_common_enum_literal(r)?;
         let name_hash = r.name_hash()?;
-        r.set_pos(lend);
+        r.end_dheader(lend);
         literal_seq.push(MinimalEnumeratedLiteral { common, name_hash });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(MinimalEnumeratedType {
         enum_flags,
         header: MinimalEnumeratedHeader { common: CommonEnumeratedHeader { bit_bound } },
@@ -1182,7 +1198,7 @@ fn read_complete_enum(r: &mut R) -> Result<CompleteEnumeratedType, String> {
     let hend = r.begin_dheader()?;
     let bit_bound = r.u16()?;
     let detail = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut literal_seq = Vec::new();
@@ -1190,10 +1206,10 @@ fn read_complete_enum(r: &mut R) -> Result<CompleteEnumeratedType, String> {
         let lend = r.begin_dheader()?;
         let common = read_common_enum_literal(r)?;
         let detail = read_complete_member_detail(r)?;
-        r.set_pos(lend);
+        r.end_dheader(lend);
         literal_seq.push(CompleteEnumeratedLiteral { common, detail });
     }
-    r.set_pos(send);
+    r.end_dheader(send);
     Ok(CompleteEnumeratedType {
         enum_flags,
         header: CompleteEnumeratedHeader { common: CommonEnumeratedHeader { bit_bound }, detail },
@@ -1226,10 +1242,10 @@ fn write_minimal_alias(w: &mut W, a: &MinimalAliasType) {
 fn read_minimal_alias(r: &mut R) -> Result<MinimalAliasType, String> {
     let _ = r.u16()?;
     let hend = r.begin_dheader()?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let bend = r.begin_dheader()?;
     let body = read_common_alias_body(r)?;
-    r.set_pos(bend);
+    r.end_dheader(bend);
     Ok(MinimalAliasType { alias_flags: TypeFlag::default(), body })
 }
 
@@ -1251,10 +1267,10 @@ fn read_complete_alias(r: &mut R) -> Result<CompleteAliasType, String> {
     let _ = r.u16()?;
     let hend = r.begin_dheader()?;
     let header = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let bend = r.begin_dheader()?;
     let body = read_common_alias_body(r)?;
-    r.set_pos(bend);
+    r.end_dheader(bend);
     Ok(CompleteAliasType { alias_flags: TypeFlag::default(), header, body })
 }
 
@@ -1283,7 +1299,7 @@ fn read_minimal_bitmask(r: &mut R) -> Result<MinimalBitmaskType, String> {
     let _ = r.u16()?;
     let hend = r.begin_dheader()?;
     let bit_bound = r.u16()?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut flag_seq = Vec::new();
@@ -1292,14 +1308,14 @@ fn read_minimal_bitmask(r: &mut R) -> Result<MinimalBitmaskType, String> {
         let position = r.u16()?;
         let _ = r.u16()?;
         let name_hash = r.name_hash()?;
-        r.set_pos(fend);
+        r.end_dheader(fend);
         flag_seq.push(MinimalBitflag {
             common: CommonBitflag { position, flags: MemberFlag::default() },
             name_hash,
         });
     }
-    r.set_pos(send);
-    r.set_pos(bend);
+    r.end_dheader(send);
+    r.end_dheader(bend);
     Ok(MinimalBitmaskType {
         bitmask_flags: TypeFlag::default(),
         header: CommonEnumeratedHeader { bit_bound },
@@ -1334,7 +1350,7 @@ fn read_complete_bitmask(r: &mut R) -> Result<CompleteBitmaskType, String> {
     let hend = r.begin_dheader()?;
     let bit_bound = r.u16()?;
     let detail = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut flag_seq = Vec::new();
@@ -1343,14 +1359,14 @@ fn read_complete_bitmask(r: &mut R) -> Result<CompleteBitmaskType, String> {
         let position = r.u16()?;
         let _ = r.u16()?;
         let detail = read_complete_member_detail(r)?;
-        r.set_pos(fend);
+        r.end_dheader(fend);
         flag_seq.push(CompleteBitflag {
             common: CommonBitflag { position, flags: MemberFlag::default() },
             detail,
         });
     }
-    r.set_pos(send);
-    r.set_pos(bend);
+    r.end_dheader(send);
+    r.end_dheader(bend);
     Ok(CompleteBitmaskType {
         bitmask_flags: TypeFlag::default(),
         header: CompleteEnumeratedHeader { common: CommonEnumeratedHeader { bit_bound }, detail },
@@ -1395,7 +1411,7 @@ fn read_minimal_bitset(r: &mut R) -> Result<MinimalBitsetType, String> {
     let bend = r.begin_dheader()?;
     let _ = r.u16()?;
     let hend = r.begin_dheader()?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut field_seq = Vec::new();
@@ -1403,11 +1419,11 @@ fn read_minimal_bitset(r: &mut R) -> Result<MinimalBitsetType, String> {
         let fend = r.begin_dheader()?;
         let common = read_common_bitfield(r)?;
         let name_hash = r.name_hash()?;
-        r.set_pos(fend);
+        r.end_dheader(fend);
         field_seq.push(MinimalBitfield { common, name_hash });
     }
-    r.set_pos(send);
-    r.set_pos(bend);
+    r.end_dheader(send);
+    r.end_dheader(bend);
     Ok(MinimalBitsetType { bitset_flags: TypeFlag::default(), field_seq })
 }
 
@@ -1435,7 +1451,7 @@ fn read_complete_bitset(r: &mut R) -> Result<CompleteBitsetType, String> {
     let _ = r.u16()?;
     let hend = r.begin_dheader()?;
     let header = read_complete_type_detail(r)?;
-    r.set_pos(hend);
+    r.end_dheader(hend);
     let send = r.begin_dheader()?;
     let n = r.count()?;
     let mut field_seq = Vec::new();
@@ -1443,11 +1459,11 @@ fn read_complete_bitset(r: &mut R) -> Result<CompleteBitsetType, String> {
         let fend = r.begin_dheader()?;
         let common = read_common_bitfield(r)?;
         let detail = read_complete_member_detail(r)?;
-        r.set_pos(fend);
+        r.end_dheader(fend);
         field_seq.push(CompleteBitfield { common, detail });
     }
-    r.set_pos(send);
-    r.set_pos(bend);
+    r.end_dheader(send);
+    r.end_dheader(bend);
     Ok(CompleteBitsetType { bitset_flags: TypeFlag::default(), header, field_seq })
 }
 
