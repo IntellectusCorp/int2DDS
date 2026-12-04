@@ -41,6 +41,7 @@ pub(crate) struct QuicConfig {
     pub send_queue_bytes: usize,
     pub initial_mtu: Option<u16>,
     pub ack_eliciting_threshold: u32,
+    pub udp_gro: bool,
     pub alpn: String,
     pub port_manager: PortManager,
     pub participant_id: Option<u32>,
@@ -109,6 +110,7 @@ impl TransportConfig for QuicConfig {
             initial_mtu: None,
             ack_eliciting_threshold: prop_parse::<u32>(property, PROP_QUIC_ACK_ELICITING_THRESHOLD)
                 .unwrap_or(1),
+            udp_gro: prop_parse::<bool>(property, PROP_QUIC_UDP_GRO).unwrap_or(true),
             alpn: "int2dds-rtps".to_string(),
             port_manager,
             participant_id,
@@ -202,6 +204,7 @@ mod tests {
         assert_eq!(cfg.peer_search_slots, DEFAULT_PARTICIPANTS_PER_HOST);
         assert_eq!(cfg.initial_mtu, None);
         assert_eq!(cfg.ack_eliciting_threshold, 1);
+        assert!(cfg.udp_gro);
         assert_eq!(cfg.send_queue_bytes, 8 * 1024 * 1024);
     }
 
@@ -249,11 +252,13 @@ mod tests {
         p.add_property(PROP_QUIC_BIND_PORT, "17400", false);
         p.add_property(PROP_QUIC_CONNECT_TIMEOUT_MS, "1500", false);
         p.add_property(PROP_QUIC_ACK_ELICITING_THRESHOLD, "0", false);
+        p.add_property(PROP_QUIC_UDP_GRO, "false", false);
 
         let cfg = QuicConfig::from_property(&p, 0);
         assert_eq!(cfg.bind_port, Some(17400));
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1500));
         assert_eq!(cfg.ack_eliciting_threshold, 0);
+        assert!(!cfg.udp_gro);
     }
 
     /// `0` disables the idle timer but must not disable the dial deadline: an

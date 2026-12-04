@@ -28,6 +28,9 @@ pub(crate) const PROP_QUIC_SEND_QUEUE_BYTES: &str = "int2dds.transport.QUICv4.se
 /// at once; one ACK then covers them all. Default `1`.
 pub(crate) const PROP_QUIC_ACK_ELICITING_THRESHOLD: &str =
     "int2dds.transport.QUICv4.ack_eliciting_threshold";
+/// Lets the kernel hand a peer's packets up several at a time (UDP GRO, Linux). Saves
+/// receive CPU on large samples; `false` cuts small-sample latency. Default `true`.
+pub(crate) const PROP_QUIC_UDP_GRO: &str = "int2dds.transport.QUICv4.udp_gro";
 /// int2DDS-Bridge to register with, `host:port` or `host` for port 7470. A
 /// name is resolved once, when the participant is created.
 pub(crate) const PROP_QUIC_BRIDGE: &str = "int2dds.transport.QUICv4.bridge";

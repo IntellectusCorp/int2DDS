@@ -57,6 +57,8 @@ pub(crate) struct EngineSettings {
     pub send_queue_bytes: usize,
     /// `false` for a participant without a listener: incoming handshakes are refused.
     pub accept_connections: bool,
+    /// `false` turns the socket's UDP GRO off.
+    pub udp_gro: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +308,7 @@ impl QuicEngine {
             dial_retry_interval_ms: millis(settings.dial_retry_interval),
             send_queue_bytes: settings.send_queue_bytes as u64,
             accept_connections: settings.accept_connections,
+            udp_gro: settings.udp_gro,
         };
         let credentials = CCredentials::new(&credentials);
         let host = host_callbacks(host);

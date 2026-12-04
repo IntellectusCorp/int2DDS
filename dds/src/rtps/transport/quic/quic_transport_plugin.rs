@@ -191,6 +191,7 @@ impl QuicTransportPlugin {
                 dial_retry_interval,
                 send_queue_bytes: quic_config.send_queue_bytes,
                 accept_connections: !dial_only,
+                udp_gro: quic_config.udp_gro,
             },
             credentials,
             Arc::new(CoreQuicHost::new(Arc::clone(&tls_policy), Arc::clone(&announce_targets))),

@@ -80,6 +80,7 @@ pub(crate) struct Config {
     pub dial_retry_interval_ms: OptU64,
     pub send_queue_bytes: u64,
     pub accept_connections: bool,
+    pub udp_gro: bool,
 }
 
 #[repr(C)]
