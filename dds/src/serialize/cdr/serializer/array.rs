@@ -85,8 +85,9 @@ pub trait ArraySerialize: CdrSerializerCommon + StringSerialize {
 
     /// Serialize fixed-size char array (no length prefix)
     fn serialize_char_array_fixed(&mut self, data: &[char]) -> Result<(), CdrError> {
+        self.buffer_mut().reserve(data.len());
         for &value in data {
-            self.buffer_mut().push(value as u8);
+            self.serialize_char(value)?;
         }
         Ok(())
     }
