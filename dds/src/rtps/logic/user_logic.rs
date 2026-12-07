@@ -2851,7 +2851,9 @@ impl UserLogic {
             if writer_proxy.expected_sn() != SequenceNumber::UNKNOWN {
                 return Ok(None);
             }
-            (Vec::new(), SequenceNumber::from_i64(0))
+            // A base below 1 is not a valid sequence number set, and a peer that checks drops
+            // the whole message; base 1 without the final flag still reads as preemptive.
+            (Vec::new(), SequenceNumber::from_i64(1))
         } else {
             let bitmap_base = writer_proxy.calculate_bitmap_base();
             let last_sn = writer_proxy.changes_from_writer_max();
@@ -7296,6 +7298,56 @@ mod tests {
         let cache = reader.reader_cache();
         let guard = cache.lock().expect("reader cache lock");
         assert_eq!(guard.get_seq_num_max(), Some(SequenceNumber::from_i64(sn.to_i64() + 4)));
+    }
+
+    /// A peer that validates the sequence number set drops a base below 1 as malformed, so the
+    /// writer never answers and a reader with nothing heard yet has no heartbeat to start from.
+    #[test]
+    fn a_user_data_preemptive_acknack_carries_a_valid_base() {
+        let (participant, user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        {
+            let proxies = reader.writer_proxies();
+            let mut guard = proxies.lock().expect("writer proxies lock");
+            guard
+                .iter_mut()
+                .find(|proxy| proxy.remote_writer_guid() == writer_guid)
+                .expect("the writer is matched")
+                .set_expected_sn(SequenceNumber::UNKNOWN);
+        }
+
+        user_logic
+            .send_acknacks(&[PendingAckNack {
+                reader_id: reader.guid().entity_id(),
+                remote_writer_guid: writer_guid,
+                final_flag: false,
+                is_preemptive: true,
+            }])
+            .expect("the preemptive ACKNACK is sent");
+
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut acknacks = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(participant.guid().prefix(), &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::AckNack(acknack) =
+                    &submessage.body
+                {
+                    acknacks.push((
+                        acknack.reader_sn_state.bitmap_base().to_i64(),
+                        acknack.reader_sn_state.num_bits(),
+                        submessage.header.final_flag().unwrap_or(false),
+                    ));
+                }
+            }
+        }
+
+        assert_eq!(acknacks.len(), 1, "exactly one preemptive ACKNACK goes out");
+        let (bitmap_base, num_bits, final_flag) = acknacks[0];
+        assert!(bitmap_base >= 1, "bitmapBase {bitmap_base} is not a valid sequence number set");
+        assert_eq!(num_bits, 0, "a preemptive ACKNACK asks for nothing");
+        assert!(!final_flag, "the missing final flag is what marks it preemptive");
     }
 
     /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.
