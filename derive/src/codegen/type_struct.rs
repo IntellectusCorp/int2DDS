@@ -1162,7 +1162,7 @@ fn generate_cdr_deserialize_impl(
     let where_clause = &gc.where_clause;
     let is_mutable = matches!(extensibility, Some(ExtensibilityKind::Mutable));
 
-    if fields.is_empty() {
+    if fields.is_empty() && !is_mutable {
         return quote! {
             impl #impl_generics #crate_path::serialize::cdr::CdrDeserialize for #name #ty_generics #where_clause {
                 fn deserialize_cdr(_deserializer: &mut #crate_path::serialize::cdr::CdrDeserializer) -> #crate_path::serialize::cdr::CdrResult<Self> {
@@ -1276,6 +1276,33 @@ fn checked_construction(
     }
 }
 
+fn mutable_member_value(
+    field: &syn::Field,
+    crate_path: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let field_name = field.ident.as_ref().unwrap();
+    let field_config = parse_field_attributes(field);
+    if field_config.non_serialized || field_config.optional {
+        return quote! { #field_name };
+    }
+    let absent = if field_config.key {
+        let field_name_str = field_name.to_string();
+        quote! {
+            return Err(#crate_path::serialize::core::SerializationError::DeserializationError(
+                format!("Missing key member: {}", #field_name_str)
+            ))
+        }
+    } else {
+        absent_member_value(field_name, &field.ty, &field_config, crate_path)
+    };
+    quote! {
+        match #field_name {
+            Some(__value) => __value,
+            None => #absent,
+        }
+    }
+}
+
 fn generate_cdr_mutable_deserialize_impl(
     name: &syn::Ident,
     fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
@@ -1339,24 +1366,8 @@ fn generate_cdr_mutable_deserialize_impl(
         })
         .collect();
 
-    let field_unwraps: Vec<_> = fields
-        .iter()
-        .map(|field| {
-            let field_name = field.ident.as_ref().unwrap();
-            let field_name_str = field_name.to_string();
-            let field_config = parse_field_attributes(field);
-            let is_optional = is_option_type(&field.ty);
-            if field_config.non_serialized || is_optional {
-                quote! { #field_name }
-            } else {
-                quote! {
-                    #field_name.ok_or_else(|| #crate_path::serialize::cdr::CdrError::DeserializationError(
-                        format!("Missing required field: {}", #field_name_str)
-                    ))?
-                }
-            }
-        })
-        .collect();
+    let field_unwraps: Vec<_> =
+        fields.iter().map(|field| mutable_member_value(field, crate_path)).collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
     let construct = checked_construction(
@@ -1374,18 +1385,22 @@ fn generate_cdr_mutable_deserialize_impl(
 
                 #(#field_declarations)*
 
-                while !deserializer.is_at_sentinel() {
-                    let __param_hdr = deserializer.read_parameter_header()?;
-                    let (member_id, member_length) = match __param_hdr {
+                loop {
+                    let (member_id, member_length, must_understand) = match deserializer.read_parameter_header()? {
                         PlCdrMemberHeader::Sentinel => break,
-                        PlCdrMemberHeader::Short { pid, length, .. } => (pid as u32, length as u32),
-                        PlCdrMemberHeader::Long { member_id, length, .. } => (member_id, length),
+                        PlCdrMemberHeader::Short { pid, length, must_understand } => (pid as u32, length as u32, must_understand),
+                        PlCdrMemberHeader::Long { member_id, length, .. } => (member_id, length, false),
                     };
 
                     let member_start = deserializer.get_position();
 
                     match member_id {
                         #(#field_match_arms)*
+                        _ if must_understand => {
+                            return Err(#crate_path::serialize::cdr::CdrError::DeserializationError(
+                                format!("Unknown required member with id {}", member_id)
+                            ));
+                        }
                         _ => {
                             deserializer.skip(member_length as usize)?;
                         }
@@ -1561,8 +1576,9 @@ fn generate_xcdr_deserialize_impl(
     let impl_generics = &gc.impl_generics;
     let ty_generics = &gc.ty_generics;
     let where_clause = &gc.where_clause;
+    let is_mutable = matches!(extensibility, Some(ExtensibilityKind::Mutable));
     // Handle empty struct case
-    if fields.is_empty() {
+    if fields.is_empty() && !is_mutable {
         let deserialization_body = if !matches!(extensibility, Some(ExtensibilityKind::Final)) {
             quote! {
                 let (object_size, start_position) = deserializer.begin_struct()?;
@@ -1583,8 +1599,6 @@ fn generate_xcdr_deserialize_impl(
             }
         };
     }
-
-    let is_mutable = matches!(extensibility, Some(ExtensibilityKind::Mutable));
 
     if is_mutable {
         generate_mutable_deserialize_impl(name, fields, crate_path, autoid, gc)
@@ -1811,40 +1825,8 @@ fn generate_mutable_deserialize_impl(
         .collect();
 
     // Generate field unwrapping for struct construction
-    let field_unwraps: Vec<_> = fields
-        .iter()
-        .map(|field| {
-            let field_name = field.ident.as_ref().unwrap();
-            let field_name_str = field_name.to_string();
-            let field_type = &field.ty;
-            let field_config = parse_field_attributes(field);
-
-            if field_config.non_serialized {
-                quote! { #field_name }
-            } else if field_config.optional {
-                // Optional fields: already Option<T>, just use the value
-                quote! {
-                    #field_name
-                }
-            } else if let Some(ref default) = field_config.default {
-                // Field has @default annotation: use default value if not present
-                let default_value =
-                    crate::codegen::utils::default_value_tokens(default, field_type);
-                quote! {
-                    #field_name.unwrap_or_else(|| #default_value)
-                }
-            } else {
-                // Required fields: must be Some, error if None
-                quote! {
-                    #field_name.ok_or_else(||
-                        #crate_path::serialize::core::SerializationError::DeserializationError(
-                            format!("Missing required field: {}", #field_name_str)
-                        )
-                    )?
-                }
-            }
-        })
-        .collect();
+    let field_unwraps: Vec<_> =
+        fields.iter().map(|field| mutable_member_value(field, crate_path)).collect();
 
     let field_names: Vec<_> = fields.iter().map(|f| f.ident.as_ref().unwrap()).collect();
     let construct = checked_construction(
@@ -1865,12 +1847,17 @@ fn generate_mutable_deserialize_impl(
                 #(#field_declarations)*
 
                 while deserializer.get_position() < object_end {
-                    let (member_id, member_length) = deserializer.read_member_header()?;
+                    let (member_id, member_length, must_understand) = deserializer.read_member_header_full()?;
 
                     let member_start = deserializer.get_position();
 
                     match member_id {
                         #(#field_match_arms)*
+                        _ if must_understand => {
+                            return Err(#crate_path::serialize::core::SerializationError::DeserializationError(
+                                format!("Unknown required member with id {}", member_id)
+                            ));
+                        }
                         _ => {
                             // Unknown member_id - skip for forward compatibility
                             deserializer.skip_member(member_length)?;

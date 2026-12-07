@@ -1058,7 +1058,7 @@ fn deserialize_struct_members_mutable_cdr(
     struct_desc: &StructDescriptor,
 ) -> DdsResult<HashMap<Arc<str>, DynamicValue>> {
     let mut values = HashMap::new();
-    while !deserializer.is_at_sentinel() {
+    loop {
         let (member_id, member_length, must_understand) =
             match deserializer.read_parameter_header().map_err(cdr_error)? {
                 PlCdrMemberHeader::Sentinel => break,
@@ -1237,7 +1237,9 @@ fn deserialize_struct_cdr(
         .ok_or_else(|| DdsError::Error("Expected struct type".to_string()))?;
 
     let values = if matches!(dynamic_type.extensibility(), ExtensibilityKind::Mutable) {
-        deserialize_struct_members_mutable_cdr(deserializer, struct_desc)?
+        let mut values = deserialize_struct_members_mutable_cdr(deserializer, struct_desc)?;
+        fill_absent_members(struct_desc, &mut values)?;
+        values
     } else {
         deserialize_struct_members_cdr(deserializer, struct_desc)?
     };
@@ -1716,11 +1718,29 @@ fn deserialize_struct_xcdr(
             values
         }
         ExtensibilityKind::Mutable => {
-            deserialize_struct_members_mutable_xcdr2(deserializer, struct_desc)?
+            let mut values = deserialize_struct_members_mutable_xcdr2(deserializer, struct_desc)?;
+            fill_absent_members(struct_desc, &mut values)?;
+            values
         }
     };
 
     Ok(DynamicData::with_values(dynamic_type.clone(), values))
+}
+
+fn fill_absent_members(
+    struct_desc: &StructDescriptor,
+    values: &mut HashMap<Arc<str>, DynamicValue>,
+) -> DdsResult<()> {
+    for member in struct_desc.members() {
+        if member.is_optional || values.contains_key(&member.name) {
+            continue;
+        }
+        if member.is_key {
+            return Err(DdsError::Error(format!("Missing key member: {}", member.name)));
+        }
+        values.insert(member.name.clone(), DynamicValue::default_for_kind(&member.member_type));
+    }
+    Ok(())
 }
 
 fn deserialize_struct_members_mutable_xcdr2(
