@@ -36,8 +36,13 @@ impl UserMulticastListeningTask {
             MessageSource::Shm { .. } => {
                 unreachable!("Shm is only used by user-data unicast")
             }
-            MessageSource::Stream { .. } => {
-                unreachable!("Stream is handled by the stream unicast listening task")
+            MessageSource::Tcp { .. } => {
+                unreachable!("TCP is handled by the stream unicast listening task")
+            }
+            MessageSource::Loop(..) => {
+                unreachable!(
+                    "a transport-owned loop is handled by the stream unicast listening task"
+                )
             }
         }
     }
