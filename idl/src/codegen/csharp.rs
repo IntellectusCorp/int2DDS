@@ -1367,7 +1367,9 @@ impl<'a> CsGen<'a> {
                 self.indent += 1;
                 self.line("var (_mid, _mlen, _mu, _sentinel) = r.ReadParameterHeader();");
                 self.line("if (_sentinel) break;");
+                self.line("int _mo = r.MemberV1Begin();");
                 self.emit_mutable_deser_dispatch_cs(&s.members);
+                self.line("r.MemberV1End(_mo);");
                 self.indent -= 1;
                 self.line("}");
                 self.indent -= 1;
@@ -1435,7 +1437,9 @@ impl<'a> CsGen<'a> {
                 self.indent += 1;
                 self.line("var (_mid, _mlen, _mu, _sentinel) = r.ReadParameterHeader();");
                 self.line("if (_sentinel) break;");
+                self.line("int _mo = r.MemberV1Begin();");
                 self.emit_mutable_deser_dispatch_cs(&s.members);
+                self.line("r.MemberV1End(_mo);");
                 self.indent -= 1;
                 self.line("}");
                 self.indent -= 1;

@@ -18,6 +18,7 @@ pub struct CdrSerializer {
     pub(super) endianness: Endianness,
     pub(super) buffer: Vec<u8>,
     pub(super) header_size: usize,
+    pub(super) origin: usize,
     pub(super) extensibility: ExtensibilityKind,
 }
 
@@ -27,6 +28,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Appendable,
         }
     }
@@ -36,6 +38,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Mutable,
         }
     }
@@ -45,6 +48,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::with_capacity(capacity),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Appendable,
         }
     }
@@ -54,6 +58,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility,
         }
     }
@@ -68,6 +73,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer,
             header_size: 0,
+            origin: 0,
             extensibility,
         }
     }
@@ -89,6 +95,7 @@ impl CdrSerializer {
         self.buffer.extend_from_slice(&encap_id.to_be_bytes());
         self.buffer.extend_from_slice(&0x0000u16.to_be_bytes());
         self.header_size = 4;
+        self.origin = 4;
 
         Ok(())
     }
@@ -135,7 +142,10 @@ impl CdrSerializer {
         }
 
         let content_start = self.buffer.len();
-        write_value(self)?;
+        let origin = std::mem::replace(&mut self.origin, content_start);
+        let written = write_value(self);
+        self.origin = origin;
+        written?;
         let content_len = self.buffer.len() - content_start;
 
         let flags: u16 = if must_understand { 0x4000 } else { 0 };
@@ -191,6 +201,7 @@ pub struct CdrDeserializer<'a> {
     pub(super) endianness: Endianness,
     pub(super) input: CdrInput<'a>,
     pub(super) position: usize,
+    origin: usize,
     end: usize,
     // Up to 3 bytes of padding the sender did not record may precede `end`.
     padding_unknown: bool,
@@ -230,6 +241,7 @@ impl<'a> CdrDeserializer<'a> {
             endianness,
             input,
             position: 0,
+            origin: 0,
             end,
             padding_unknown,
             empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
@@ -241,6 +253,7 @@ impl<'a> CdrDeserializer<'a> {
             endianness: endianness_from_bool(little_endian),
             input: CdrInput::Contiguous(data),
             position: 0,
+            origin: 0,
             end: data.len(),
             padding_unknown: true,
             empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
@@ -272,6 +285,7 @@ impl<'a> CdrDeserializer<'a> {
             endianness,
             input,
             position: 0,
+            origin: 0,
             end,
             padding_unknown,
             empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
@@ -279,7 +293,9 @@ impl<'a> CdrDeserializer<'a> {
     }
 
     pub(super) fn align(&mut self, alignment: usize) {
-        align_position_with_header_offset(&mut self.position, alignment, 0);
+        let mut offset = self.position - self.origin;
+        align_position_with_header_offset(&mut offset, alignment, 0);
+        self.position = self.origin + offset;
     }
 
     #[inline]
@@ -374,6 +390,16 @@ impl<'a> CdrDeserializer<'a> {
 
         self.position += 4;
         Ok(PlCdrMemberHeader::Short { pid: raw_pid, length, must_understand })
+    }
+
+    pub fn read_member_with_v1<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let origin = std::mem::replace(&mut self.origin, self.position);
+        let value = read(self);
+        self.origin = origin;
+        value
     }
 
     pub fn is_at_sentinel(&self) -> bool {

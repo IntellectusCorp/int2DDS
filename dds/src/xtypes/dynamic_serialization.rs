@@ -1030,11 +1030,13 @@ fn deserialize_struct_members_cdr(
                 PlCdrMemberHeader::Short { length: 0, .. }
                 | PlCdrMemberHeader::Long { length: 0, .. } => {}
                 PlCdrMemberHeader::Short { .. } | PlCdrMemberHeader::Long { .. } => {
-                    let value = deserialize_value_cdr(
-                        deserializer,
-                        &member.member_type,
-                        member.try_construct,
-                    )?;
+                    let value = deserializer.read_member_with_v1(|deserializer| {
+                        deserialize_value_cdr(
+                            deserializer,
+                            &member.member_type,
+                            member.try_construct,
+                        )
+                    })?;
                     values.insert(member.name.clone(), value);
                 }
                 PlCdrMemberHeader::Sentinel => {
@@ -1072,8 +1074,9 @@ fn deserialize_struct_members_mutable_cdr(
 
         let member_start = deserializer.get_position();
         if let Some(member) = struct_desc.get_member_by_id(member_id) {
-            let value =
-                deserialize_value_cdr(deserializer, &member.member_type, member.try_construct)?;
+            let value = deserializer.read_member_with_v1(|deserializer| {
+                deserialize_value_cdr(deserializer, &member.member_type, member.try_construct)
+            })?;
             values.insert(member.name.clone(), value);
         } else if must_understand {
             return Err(DdsError::Error(format!("Unknown required member with id {}", member_id)));

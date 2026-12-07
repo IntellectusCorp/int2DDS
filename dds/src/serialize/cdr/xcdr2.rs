@@ -290,7 +290,6 @@ pub struct Xcdr2Deserializer<'a> {
     pub(super) endianness: Endianness,
     pub(super) data: &'a [u8],
     pub(super) position: usize,
-    header_size: usize,
     /// Whether the data uses XCDR2 encoding (affects alignment rules)
     /// XCDR2 limits maximum alignment to 4 bytes, while XCDR1 allows 8 bytes
     is_xcdr2: bool,
@@ -306,7 +305,6 @@ impl<'a> Xcdr2Deserializer<'a> {
             endianness,
             data: &data[header_size..],
             position: 0,
-            header_size,
             is_xcdr2,
             empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         })
@@ -319,7 +317,6 @@ impl<'a> Xcdr2Deserializer<'a> {
             endianness: endianness_from_bool(little_endian),
             data,
             position: 0,
-            header_size: 0,
             is_xcdr2: true, // Default to XCDR2 behavior
             empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         }
@@ -334,7 +331,7 @@ impl<'a> Xcdr2Deserializer<'a> {
         self.data
     }
 
-    /// Align position to boundary (accounting for removed header)
+    /// Align position to boundary, relative to the body after the removed header
     /// XCDR2 limits maximum alignment to 4 bytes to reduce padding
     /// XCDR1 (CDR) allows full alignment (up to 8 bytes for double/i64/u64)
     pub(super) fn align(&mut self, alignment: usize) {
@@ -343,7 +340,7 @@ impl<'a> Xcdr2Deserializer<'a> {
         } else {
             alignment // XCDR1: no alignment limit
         };
-        align_position_with_header_offset(&mut self.position, actual_alignment, self.header_size);
+        align_position_with_header_offset(&mut self.position, actual_alignment, 0);
     }
 
     /// Check if enough data is available

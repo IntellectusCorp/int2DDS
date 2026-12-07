@@ -100,7 +100,7 @@ typedef struct Int2DdsCdrWriter {
     uint8_t        *buf;
     size_t          capacity;
     size_t          pos;
-    size_t          header_size;    /**< 0 or 4 (alignment offset for encap header) */
+    size_t          origin;         /**< alignment origin: 0 or 4 (encap header), or the XCDR1 member value start */
     bool            little_endian;
     bool            xcdr2;          /**< true: max alignment capped at 4 bytes */
     Int2DdsCdrError error;          /**< sticky error */
@@ -114,7 +114,7 @@ typedef struct Int2DdsCdrReader {
     const uint8_t  *buf;
     size_t          len;
     size_t          pos;
-    size_t          header_size;
+    size_t          origin;
     bool            little_endian;
     bool            xcdr2;
     Int2DdsCdrError error;
@@ -227,6 +227,8 @@ INT2DDS_CDR_DEF bool int2dds_cdr_skip_bytes(Int2DdsCdrReader *r, size_t nbytes);
 
 /* PL_CDR1 (XCDR1 mutable) parameter headers */
 INT2DDS_CDR_DEF bool int2dds_cdr_read_pid_header(Int2DdsCdrReader *r, uint32_t *member_id_out, uint32_t *data_length_out, bool *sentinel_out);
+INT2DDS_CDR_DEF void int2dds_cdr_read_pid_begin(Int2DdsCdrReader *r, size_t *token_out);
+INT2DDS_CDR_DEF void int2dds_cdr_read_pid_end(Int2DdsCdrReader *r, size_t token);
 
 /* Enum (i32 wrapper) */
 INT2DDS_CDR_DEF bool int2dds_cdr_read_enum(Int2DdsCdrReader *r, int32_t *discriminant_out);
@@ -367,7 +369,7 @@ INT2DDS_CDR_DEF void int2dds_cdr_writer_init(Int2DdsCdrWriter *w, uint8_t *buf, 
     w->buf           = buf;
     w->capacity      = capacity;
     w->pos           = 0;
-    w->header_size   = 0;
+    w->origin        = 0;
     w->little_endian = little_endian;
     w->xcdr2         = xcdr2;
     w->error         = INT2DDS_CDR_OK;
@@ -375,7 +377,7 @@ INT2DDS_CDR_DEF void int2dds_cdr_writer_init(Int2DdsCdrWriter *w, uint8_t *buf, 
 
 INT2DDS_CDR_DEF void int2dds_cdr_writer_reset(Int2DdsCdrWriter *w) {
     w->pos         = 0;
-    w->header_size = 0;
+    w->origin      = 0;
     w->error       = INT2DDS_CDR_OK;
 }
 
@@ -396,8 +398,8 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_align(Int2DdsCdrWriter *w, size_t alignme
     /* XCDR2: max alignment capped at 4 */
     size_t actual = w->xcdr2 ? (alignment < 4 ? alignment : 4) : alignment;
 
-    /* Alignment relative to data start (after encapsulation header) */
-    size_t stream_pos = w->pos - w->header_size;
+    /* Alignment relative to data start (after encapsulation header), or to the XCDR1 member value start */
+    size_t stream_pos = w->pos - w->origin;
     size_t aligned    = (stream_pos + actual - 1) & ~(actual - 1);
     size_t padding    = aligned - stream_pos;
 
@@ -442,7 +444,7 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_encapsulation(Int2DdsCdrWriter *w, int ex
     w->buf[w->pos + 2] = 0; /* options */
     w->buf[w->pos + 3] = 0;
     w->pos += 4;
-    w->header_size = 4;
+    w->origin = 4;
     return true;
 }
 
@@ -660,9 +662,10 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_pid_begin(Int2DdsCdrWriter *w, uint32_t m
     if (!int2dds_cdr_write_align(w, 4)) return false;
     size_t reserve = (member_id <= INT2DDS_CDR_PID_MAX_SHORT_ID) ? 4 : 12;
     if (!_int2dds_cdr_w_ensure(w, reserve)) return false;
-    *token_out = w->pos;
     memset(w->buf + w->pos, 0, reserve);
     w->pos += reserve;
+    *token_out = w->origin;
+    w->origin = w->pos;
     return true;
 }
 
@@ -670,23 +673,26 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_pid_finalize(Int2DdsCdrWriter *w, uint32_
     if (!_int2dds_cdr_w_ok(w)) return false;
     uint16_t flags = must_understand ? 0x4000 : 0;
     bool short_hdr = member_id <= INT2DDS_CDR_PID_MAX_SHORT_ID;
-    size_t content_len = w->pos - token - (short_hdr ? 4 : 12);
+    size_t content_start = w->origin;
+    size_t header_pos = content_start - (short_hdr ? 4 : 12);
+    size_t content_len = w->pos - content_start;
+    w->origin = token;
 
     if (short_hdr && content_len <= 0xFFFF) {
-        _int2dds_put_u16(w->buf + token, (uint16_t)(flags | (member_id & 0x3FFFu)), w->little_endian);
-        _int2dds_put_u16(w->buf + token + 2, (uint16_t)content_len, w->little_endian);
+        _int2dds_put_u16(w->buf + header_pos, (uint16_t)(flags | (member_id & 0x3FFFu)), w->little_endian);
+        _int2dds_put_u16(w->buf + header_pos + 2, (uint16_t)content_len, w->little_endian);
         return true;
     }
     if (short_hdr) {
         /* Length outgrew the short header: widen to the extended form in place */
         if (!_int2dds_cdr_w_ensure(w, 8)) return false;
-        memmove(w->buf + token + 12, w->buf + token + 4, content_len);
+        memmove(w->buf + header_pos + 12, w->buf + header_pos + 4, content_len);
         w->pos += 8;
     }
-    _int2dds_put_u16(w->buf + token, (uint16_t)(flags | INT2DDS_CDR_PID_EXTENDED), w->little_endian);
-    _int2dds_put_u16(w->buf + token + 2, 8, w->little_endian);
-    _int2dds_put_u32(w->buf + token + 4, member_id, w->little_endian);
-    _int2dds_put_u32(w->buf + token + 8, (uint32_t)content_len, w->little_endian);
+    _int2dds_put_u16(w->buf + header_pos, (uint16_t)(flags | INT2DDS_CDR_PID_EXTENDED), w->little_endian);
+    _int2dds_put_u16(w->buf + header_pos + 2, 8, w->little_endian);
+    _int2dds_put_u32(w->buf + header_pos + 4, member_id, w->little_endian);
+    _int2dds_put_u32(w->buf + header_pos + 8, (uint32_t)content_len, w->little_endian);
     return true;
 }
 
@@ -738,7 +744,7 @@ INT2DDS_CDR_DEF Int2DdsCdrError int2dds_cdr_reader_init(Int2DdsCdrReader *r, con
         return INT2DDS_CDR_ERR_INVALID_ENCAP;
     }
 
-    r->header_size = 4;
+    r->origin = 4;
     r->pos = 4; /* skip encapsulation header */
     return INT2DDS_CDR_OK;
 }
@@ -747,7 +753,7 @@ INT2DDS_CDR_DEF void int2dds_cdr_reader_init_no_header(Int2DdsCdrReader *r, cons
     r->buf           = buf;
     r->len           = len;
     r->pos           = 0;
-    r->header_size   = 0;
+    r->origin        = 0;
     r->little_endian = little_endian;
     r->xcdr2         = xcdr2;
     r->error         = INT2DDS_CDR_OK;
@@ -773,9 +779,9 @@ INT2DDS_CDR_DEF bool int2dds_cdr_read_align(Int2DdsCdrReader *r, size_t alignmen
 
     size_t actual = r->xcdr2 ? (alignment < 4 ? alignment : 4) : alignment;
 
-    size_t stream_pos = r->pos - r->header_size;
+    size_t stream_pos = r->pos - r->origin;
     size_t aligned    = (stream_pos + actual - 1) & ~(actual - 1);
-    size_t new_pos    = aligned + r->header_size;
+    size_t new_pos    = aligned + r->origin;
 
     if (new_pos > r->len) {
         r->error = INT2DDS_CDR_ERR_UNDERFLOW;
@@ -1076,6 +1082,15 @@ INT2DDS_CDR_DEF bool int2dds_cdr_read_pid_header(Int2DdsCdrReader *r, uint32_t *
     *member_id_out = raw;
     *data_length_out = len;
     return true;
+}
+
+INT2DDS_CDR_DEF void int2dds_cdr_read_pid_begin(Int2DdsCdrReader *r, size_t *token_out) {
+    *token_out = r->origin;
+    r->origin = r->pos;
+}
+
+INT2DDS_CDR_DEF void int2dds_cdr_read_pid_end(Int2DdsCdrReader *r, size_t token) {
+    r->origin = token;
 }
 
 INT2DDS_CDR_DEF bool int2dds_cdr_skip_bytes(Int2DdsCdrReader *r, size_t nbytes) {

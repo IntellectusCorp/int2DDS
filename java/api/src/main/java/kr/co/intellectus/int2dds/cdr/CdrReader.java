@@ -26,7 +26,7 @@ public final class CdrReader {
     private final ByteBuffer data;
     private final int limit;
     private final boolean xcdr2;
-    private final int headerSize;
+    private int origin;
     private int pos;
 
     private CdrReader(ByteBuffer data, boolean littleEndian, boolean xcdr2, int headerSize) {
@@ -34,7 +34,7 @@ public final class CdrReader {
         this.data.order(littleEndian ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN);
         this.limit = this.data.remaining();
         this.xcdr2 = xcdr2;
-        this.headerSize = headerSize;
+        this.origin = headerSize;
         this.pos = headerSize;
     }
 
@@ -115,9 +115,9 @@ public final class CdrReader {
             return;
         }
         int actual = xcdr2 ? Math.min(alignment, 4) : alignment;
-        int streamPos = pos - headerSize;
+        int streamPos = pos - origin;
         int aligned = (streamPos + actual - 1) & ~(actual - 1);
-        int newPos = aligned + headerSize;
+        int newPos = aligned + origin;
         if (newPos > limit) {
             throw new CdrUnderflowException("Alignment would exceed buffer.");
         }
@@ -428,8 +428,8 @@ public final class CdrReader {
 
     /** True when the next word is the XCDR2 sentinel. Does not consume. */
     public boolean isSentinel() {
-        int streamPos = pos - headerSize;
-        int aligned = ((streamPos + 3) & ~3) + headerSize;
+        int streamPos = pos - origin;
+        int aligned = ((streamPos + 3) & ~3) + origin;
         if (aligned + 4 > limit) {
             return false;
         }
@@ -478,5 +478,15 @@ public final class CdrReader {
             return new ParameterHeader(fullId, fullLen, mustUnderstand, false);
         }
         return new ParameterHeader(id, len, mustUnderstand, false);
+    }
+
+    public int memberV1Begin() {
+        int token = origin;
+        origin = pos;
+        return token;
+    }
+
+    public void memberV1End(int token) {
+        origin = token;
     }
 }

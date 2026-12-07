@@ -1511,7 +1511,10 @@ impl<'a> PyGen<'a> {
                 self.indent += 1;
                 self.line("break");
                 self.indent -= 1;
+                self.line("with r.member_v1():");
+                self.indent += 1;
                 self.emit_mutable_member_dispatch(&members);
+                self.indent -= 1;
                 self.indent -= 1;
                 self.indent -= 1;
             }
@@ -1598,7 +1601,10 @@ impl<'a> PyGen<'a> {
                 self.indent += 1;
                 self.line("break");
                 self.indent -= 1;
+                self.line("with r.member_v1():");
+                self.indent += 1;
                 self.emit_mutable_member_dispatch(&members);
+                self.indent -= 1;
                 self.indent -= 1;
                 self.indent -= 1;
             }

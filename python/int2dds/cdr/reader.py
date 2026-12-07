@@ -5,6 +5,8 @@ CDR/XCDR2 Reader for deserializing DDS data types.
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from int2dds.cdr.float128 import Float128
@@ -60,7 +62,7 @@ class CdrReader:
         >>> message = reader.read_string()
     """
 
-    __slots__ = ("_buf", "_pos", "_le", "_xcdr2", "_header_size")
+    __slots__ = ("_buf", "_pos", "_le", "_xcdr2", "_origin")
 
     def __init__(self, data: bytes | bytearray | memoryview) -> None:
         """
@@ -97,7 +99,7 @@ class CdrReader:
         else:
             raise CdrInvalidEncapsulationError(f"Unknown encapsulation ID: 0x{encap_id:04X}")
 
-        self._header_size = 4
+        self._origin = 4
         self._pos = 4  # Skip encapsulation header
 
     @classmethod
@@ -121,7 +123,7 @@ class CdrReader:
         reader = object.__new__(cls)
         reader._buf = memoryview(data) if not isinstance(data, memoryview) else data
         reader._pos = 0
-        reader._header_size = 0
+        reader._origin = 0
         reader._le = little_endian
         reader._xcdr2 = xcdr2
         return reader
@@ -141,8 +143,9 @@ class CdrReader:
         # XCDR2: max alignment capped at 4 bytes
         actual = min(alignment, 4) if self._xcdr2 else alignment
 
-        # Alignment is relative to data start (after encapsulation header)
-        stream_pos = self._pos - self._header_size
+        # Alignment is relative to data start (after encapsulation header),
+        # or to the XCDR1 member value start
+        stream_pos = self._pos - self._origin
         padding = (actual - (stream_pos % actual)) % actual
         new_pos = self._pos + padding
 
@@ -484,3 +487,10 @@ class CdrReader:
 
         self._pos += 4
         return ("short", raw_pid, length, must_understand)
+
+    @contextmanager
+    def member_v1(self) -> Iterator[None]:
+        origin = self._origin
+        self._origin = self._pos
+        yield
+        self._origin = origin

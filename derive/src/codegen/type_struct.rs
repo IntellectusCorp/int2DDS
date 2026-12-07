@@ -1203,7 +1203,7 @@ fn generate_cdr_deserialize_impl(
                         | #crate_path::serialize::cdr::PlCdrMemberHeader::Long { length: 0, .. } => None,
                         #crate_path::serialize::cdr::PlCdrMemberHeader::Short { .. }
                         | #crate_path::serialize::cdr::PlCdrMemberHeader::Long { .. } => Some(
-                            <#inner_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer)?
+                            deserializer.read_member_with_v1(<#inner_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr)?
                         ),
                         #crate_path::serialize::cdr::PlCdrMemberHeader::Sentinel => {
                             return Err(#crate_path::serialize::cdr::CdrError::DeserializationError(
@@ -1353,13 +1353,13 @@ fn generate_cdr_mutable_deserialize_impl(
                 let inner_type = extract_option_inner_type(&field.ty).unwrap_or_else(|| field.ty.clone());
                 Some(quote! {
                     #member_id => {
-                        #field_name = Some(<#inner_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer)?);
+                        #field_name = Some(deserializer.read_member_with_v1(<#inner_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr)?);
                     }
                 })
             } else {
                 Some(quote! {
                     #member_id => {
-                        #field_name = Some(<#field_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr(deserializer)?);
+                        #field_name = Some(deserializer.read_member_with_v1(<#field_type as #crate_path::serialize::cdr::CdrDeserialize>::deserialize_cdr)?);
                     }
                 })
             }
