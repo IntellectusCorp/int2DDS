@@ -21,6 +21,16 @@ const WRITER_ID_IN_DATA: usize = 2 + 2 + ENTITY_ID_LEN;
 /// whose kind byte silently fails the builtin test. A message that carries no
 /// `writerId` at all counts as user traffic.
 pub(crate) fn carries_builtin_writer(message: &[u8]) -> bool {
+    first_endpoint_submessage(message)
+        .is_some_and(|(_, writer_id)| writer_id[ENTITY_ID_LEN - 1] & 0xF0 == ENTITY_KIND_BUILT_IN)
+}
+
+/// Returns the first submessage that names a writer, with its `writerId`. In
+/// ACKNACK and NACK_FRAG that is the remote writer being answered, not a
+/// local endpoint.
+pub(crate) fn first_endpoint_submessage(
+    message: &[u8],
+) -> Option<(SubmessageId, [u8; ENTITY_ID_LEN])> {
     let mut offset = RTPS_HEADER_LENGTH as usize;
 
     while offset + SUBMESSAGE_HEADER_LEN <= message.len() {
@@ -45,21 +55,20 @@ pub(crate) fn carries_builtin_writer(message: &[u8]) -> bool {
         };
 
         if let Some(writer_id_offset) = writer_id_offset {
-            // An EntityId is an octet array, so the kind byte keeps its
-            // position regardless of the submessage endianness.
-            let kind_index = body + writer_id_offset + ENTITY_ID_LEN - 1;
-            return message.get(kind_index).is_some_and(|kind| kind & 0xF0 == ENTITY_KIND_BUILT_IN);
+            let start = body + writer_id_offset;
+            let writer_id = message.get(start..start + ENTITY_ID_LEN)?;
+            return Some((submessage_id, writer_id.try_into().ok()?));
         }
 
         // A zero length means the submessage runs to the end of the message,
         // so nothing further can be walked.
         if octets_to_next_header == 0 {
-            return false;
+            return None;
         }
         offset = body + octets_to_next_header;
     }
 
-    false
+    None
 }
 
 #[cfg(test)]
@@ -137,5 +146,50 @@ mod tests {
         let mut truncated = message(&data(0xC2));
         truncated.truncate(RTPS_HEADER_LENGTH as usize + 10);
         assert!(!carries_builtin_writer(&truncated));
+    }
+
+    fn acknack(reader_kind: u8, writer_kind: u8) -> Vec<u8> {
+        let mut bytes = vec![SubmessageId::ACKNACK.as_u8(), 0x01, 24, 0];
+        bytes.extend_from_slice(&[0, 0, 4, reader_kind]);
+        bytes.extend_from_slice(&[0, 0, 9, writer_kind]);
+        bytes.extend_from_slice(&[0; 16]);
+        bytes
+    }
+
+    #[test]
+    fn the_first_endpoint_submessage_names_its_writer() {
+        assert_eq!(
+            first_endpoint_submessage(&message(&data(0x02))),
+            Some((SubmessageId::DATA, [0, 1, 0, 0x02]))
+        );
+        assert_eq!(
+            first_endpoint_submessage(&message(&heartbeat(0x03))),
+            Some((SubmessageId::HEARTBEAT, [0, 0, 3, 0x03]))
+        );
+        assert_eq!(
+            first_endpoint_submessage(&message(&acknack(0x04, 0x02))),
+            Some((SubmessageId::ACKNACK, [0, 0, 9, 0x02]))
+        );
+    }
+
+    #[test]
+    fn only_the_first_endpoint_submessage_counts() {
+        let mut submessages = info_dst(0xAB);
+        submessages.extend_from_slice(&data(0x02));
+        submessages.extend_from_slice(&heartbeat(0x03));
+        assert_eq!(
+            first_endpoint_submessage(&message(&submessages)),
+            Some((SubmessageId::DATA, [0, 1, 0, 0x02]))
+        );
+    }
+
+    #[test]
+    fn a_message_without_an_endpoint_submessage_names_no_writer() {
+        assert_eq!(first_endpoint_submessage(&message(&info_dst(0x01))), None);
+        assert_eq!(first_endpoint_submessage(&message(&[])), None);
+
+        let mut truncated = message(&data(0x02));
+        truncated.truncate(RTPS_HEADER_LENGTH as usize + 14);
+        assert_eq!(first_endpoint_submessage(&truncated), None);
     }
 }

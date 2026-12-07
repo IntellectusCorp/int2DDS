@@ -37,11 +37,11 @@ const MAX_CACHED_BUFFERS: usize = 16;
 /// `Bytes` clone held by RTPS processing has been dropped. Every entry point
 /// checks `MAX_PAYLOAD_SIZE` first, so a cached buffer cannot outgrow a frame.
 #[derive(Default)]
-pub(crate) struct TcpBufferPool {
+pub(crate) struct FrameBufferPool {
     buffers: Mutex<Vec<Vec<u8>>>,
 }
 
-impl TcpBufferPool {
+impl FrameBufferPool {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -87,7 +87,7 @@ impl TcpBufferPool {
 
 struct PooledBuffer {
     data: Vec<u8>,
-    pool: Arc<TcpBufferPool>,
+    pool: Arc<FrameBufferPool>,
 }
 
 impl AsRef<[u8]> for PooledBuffer {
@@ -106,7 +106,7 @@ impl Drop for PooledBuffer {
 /// side recovers it from the message content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub(crate) enum TcpFrameKind {
+pub(crate) enum FrameKind {
     Discovery = 0x01,
     UserData = 0x02,
 }
@@ -114,32 +114,32 @@ pub(crate) enum TcpFrameKind {
 /// Fully decoded TCP frame. The payload is moved to the RTPS listener channel
 /// without another copy.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct TcpFrame {
-    pub(crate) kind: TcpFrameKind,
+pub(crate) struct Frame {
+    pub(crate) kind: FrameKind,
     pub(crate) payload: Bytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TcpReadOutcome {
+pub(crate) enum ReadOutcome {
     WouldBlock,
     Closed,
 }
 
 #[derive(Default)]
-pub(crate) struct TcpFrameReadState {
+pub(crate) struct FrameReadState {
     prefix: [u8; STREAM_HEADER_SIZE],
     prefix_len: usize,
     frame: Option<PooledBuffer>,
     frame_len: usize,
 }
 
-impl TcpFrameReadState {
+impl FrameReadState {
     pub(crate) fn read_available<R>(
         &mut self,
         stream: &mut R,
-        pool: &Arc<TcpBufferPool>,
-        frames: &mut Vec<TcpFrame>,
-    ) -> io::Result<TcpReadOutcome>
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+    ) -> io::Result<ReadOutcome>
     where
         R: Read + ?Sized,
     {
@@ -147,7 +147,7 @@ impl TcpFrameReadState {
             if self.frame.is_none() {
                 while self.prefix_len < STREAM_HEADER_SIZE {
                     match stream.read(&mut self.prefix[self.prefix_len..]) {
-                        Ok(0) if self.prefix_len == 0 => return Ok(TcpReadOutcome::Closed),
+                        Ok(0) if self.prefix_len == 0 => return Ok(ReadOutcome::Closed),
                         Ok(0) => {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
@@ -157,42 +157,13 @@ impl TcpFrameReadState {
                         Ok(read) => self.prefix_len += read,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            return Ok(TcpReadOutcome::WouldBlock);
+                            return Ok(ReadOutcome::WouldBlock);
                         }
                         Err(error) => return Err(error),
                     }
                 }
 
-                if self.prefix[..PROTOCOL_RTPS.len()] != PROTOCOL_RTPS {
-                    return Err(transport_io_error(
-                        TransportErrorCode::TcpFrameInvalidMagic,
-                        format!("stream is not RTPS: {:02x?}", &self.prefix[..PROTOCOL_RTPS.len()]),
-                    ));
-                }
-                if self.prefix[RTPS_HEADER_SIZE] != SubmessageId::MSG_LEN.as_u8() {
-                    return Err(transport_io_error(
-                        TransportErrorCode::TcpFrameMissingMsgLen,
-                        format!("leading submessage is 0x{:02x}", self.prefix[RTPS_HEADER_SIZE]),
-                    ));
-                }
-
-                let length_bytes: [u8; 4] =
-                    self.prefix[RTPS_HEADER_SIZE + 4..].try_into().expect("four-byte length");
-                let total_len = if self.prefix[RTPS_HEADER_SIZE + 1] & 0x01 != 0 {
-                    u32::from_le_bytes(length_bytes)
-                } else {
-                    u32::from_be_bytes(length_bytes)
-                } as usize;
-                if total_len < STREAM_HEADER_SIZE {
-                    return Err(transport_io_error(
-                        TransportErrorCode::TcpFrameInvalidLength,
-                        format!(
-                            "message too short: {total_len} bytes (minimum {STREAM_HEADER_SIZE})"
-                        ),
-                    ));
-                }
-                validate_payload_size(total_len - MSG_LEN_SIZE)?;
-
+                let total_len = frame_length(&self.prefix)?;
                 let mut owner = pool.take_owner(total_len);
                 owner.data[..STREAM_HEADER_SIZE].copy_from_slice(&self.prefix);
                 self.frame = Some(owner);
@@ -215,7 +186,7 @@ impl TcpFrameReadState {
                     Ok(read) => self.frame_len += read,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return Ok(TcpReadOutcome::WouldBlock);
+                        return Ok(ReadOutcome::WouldBlock);
                     }
                     Err(error) => return Err(error),
                 }
@@ -224,15 +195,112 @@ impl TcpFrameReadState {
             let owner = self.frame.take().expect("complete frame");
             self.prefix_len = 0;
             self.frame_len = 0;
-            let payload = Bytes::from_owner(owner);
-            let kind = if carries_builtin_writer(&payload) {
-                TcpFrameKind::Discovery
-            } else {
-                TcpFrameKind::UserData
-            };
-            frames.push(TcpFrame { kind, payload });
+            frames.push(Frame::new(Bytes::from_owner(owner)));
         }
     }
+
+    /// Take one chunk of an already-buffered stream. A frame that lies whole
+    /// inside the chunk is handed out as a slice of it, with no copy; only a
+    /// frame split across chunks is assembled in a pooled buffer.
+    pub(crate) fn read_chunk(
+        &mut self,
+        mut chunk: Bytes,
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+    ) -> io::Result<()> {
+        while !chunk.is_empty() {
+            let idle = self.prefix_len == 0 && self.frame.is_none();
+            if idle && chunk.len() >= STREAM_HEADER_SIZE {
+                let prefix = chunk[..STREAM_HEADER_SIZE].try_into().expect("stream header");
+                let total_len = frame_length(prefix)?;
+                if chunk.len() >= total_len {
+                    frames.push(Frame::new(chunk.split_to(total_len)));
+                    continue;
+                }
+            }
+
+            // Only the bytes the frame in progress still lacks are offered, so
+            // the frames after it return to the slicing path above.
+            let wanted = match &self.frame {
+                Some(owner) => owner.data.len() - self.frame_len,
+                None if idle => chunk.len(),
+                None => STREAM_HEADER_SIZE - self.prefix_len,
+            };
+            let mut reader = ChunkBytes { bytes: &chunk[..wanted.min(chunk.len())], read: 0 };
+            self.read_available(&mut reader, pool, frames)?;
+            let consumed = reader.read;
+            let _ = chunk.split_to(consumed);
+        }
+        Ok(())
+    }
+
+    /// Whether the stream stopped inside a frame, which makes its end an error.
+    pub(crate) fn is_mid_frame(&self) -> bool {
+        self.prefix_len > 0 || self.frame.is_some()
+    }
+}
+
+/// A slice that reports running dry as `WouldBlock` rather than as the end of
+/// the stream, since more chunks may follow.
+struct ChunkBytes<'a> {
+    bytes: &'a [u8],
+    read: usize,
+}
+
+impl Read for ChunkBytes<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rest = &self.bytes[self.read..];
+        if rest.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let len = rest.len().min(buf.len());
+        buf[..len].copy_from_slice(&rest[..len]);
+        self.read += len;
+        Ok(len)
+    }
+}
+
+impl Frame {
+    fn new(payload: Bytes) -> Self {
+        let kind = if carries_builtin_writer(&payload) {
+            FrameKind::Discovery
+        } else {
+            FrameKind::UserData
+        };
+        Self { kind, payload }
+    }
+}
+
+/// Validate a stream header and return the length of the whole frame it opens.
+fn frame_length(prefix: &[u8; STREAM_HEADER_SIZE]) -> io::Result<usize> {
+    if prefix[..PROTOCOL_RTPS.len()] != PROTOCOL_RTPS {
+        return Err(transport_io_error(
+            TransportErrorCode::TcpFrameInvalidMagic,
+            format!("stream is not RTPS: {:02x?}", &prefix[..PROTOCOL_RTPS.len()]),
+        ));
+    }
+    if prefix[RTPS_HEADER_SIZE] != SubmessageId::MSG_LEN.as_u8() {
+        return Err(transport_io_error(
+            TransportErrorCode::TcpFrameMissingMsgLen,
+            format!("leading submessage is 0x{:02x}", prefix[RTPS_HEADER_SIZE]),
+        ));
+    }
+
+    let length_bytes: [u8; 4] =
+        prefix[RTPS_HEADER_SIZE + 4..].try_into().expect("four-byte length");
+    let total_len = if prefix[RTPS_HEADER_SIZE + 1] & 0x01 != 0 {
+        u32::from_le_bytes(length_bytes)
+    } else {
+        u32::from_be_bytes(length_bytes)
+    } as usize;
+    if total_len < STREAM_HEADER_SIZE {
+        return Err(transport_io_error(
+            TransportErrorCode::TcpFrameInvalidLength,
+            format!("message too short: {total_len} bytes (minimum {STREAM_HEADER_SIZE})"),
+        ));
+    }
+    validate_payload_size(total_len - MSG_LEN_SIZE)?;
+    Ok(total_len)
 }
 
 pub(crate) fn validate_payload_size(size: usize) -> io::Result<()> {
@@ -305,6 +373,63 @@ mod tests {
     const USER_WRITER: u8 = 0x02;
 
     #[test]
+    fn chunked_stream_yields_the_same_frames_at_every_split_point() {
+        let discovery = test_framed(&test_message(BUILTIN_WRITER, b"discovery"));
+        let user = test_framed(&test_message(USER_WRITER, &[7u8; 300]));
+        let stream: Vec<u8> = [discovery.clone(), user.clone(), discovery.clone()].concat();
+        let pool = FrameBufferPool::new();
+
+        for first in 0..=stream.len() {
+            for second in first..=stream.len() {
+                let mut state = FrameReadState::default();
+                let mut frames = Vec::new();
+                let whole = Bytes::from(stream.clone());
+                for chunk in
+                    [whole.slice(..first), whole.slice(first..second), whole.slice(second..)]
+                {
+                    state.read_chunk(chunk, &pool, &mut frames).unwrap();
+                }
+
+                let payloads: Vec<&[u8]> = frames.iter().map(|f| f.payload.as_ref()).collect();
+                assert_eq!(payloads, [&discovery[..], &user[..], &discovery[..]]);
+                let kinds: Vec<FrameKind> = frames.iter().map(|f| f.kind).collect();
+                assert_eq!(
+                    kinds,
+                    [FrameKind::Discovery, FrameKind::UserData, FrameKind::Discovery]
+                );
+                assert!(!state.is_mid_frame());
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_whole_inside_a_chunk_is_handed_out_without_a_copy() {
+        let user = test_framed(&test_message(USER_WRITER, b"user"));
+        let chunk = Bytes::from([user.clone(), user[..10].to_vec()].concat());
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
+        let mut frames = Vec::new();
+
+        state.read_chunk(chunk.clone(), &pool, &mut frames).unwrap();
+
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].payload.as_ptr(), chunk.as_ptr());
+        assert!(state.is_mid_frame());
+    }
+
+    #[test]
+    fn chunk_reader_rejects_a_stream_that_is_not_rtps() {
+        let mut garbage = test_framed(&test_message(USER_WRITER, b"user"));
+        garbage[0] = b'X';
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
+
+        let error = state.read_chunk(Bytes::from(garbage), &pool, &mut Vec::new()).unwrap_err();
+
+        assert!(error.to_string().contains("not RTPS"), "{error}");
+    }
+
+    #[test]
     fn nonblocking_reader_resumes_partial_frames_and_reports_stream_end() {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -312,12 +437,12 @@ mod tests {
         let (mut server, _) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
 
-        let pool = TcpBufferPool::new();
-        let mut state = TcpFrameReadState::default();
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
         let mut frames = Vec::new();
         assert_eq!(
             state.read_available(&mut server, &pool, &mut frames).unwrap(),
-            TcpReadOutcome::WouldBlock
+            ReadOutcome::WouldBlock
         );
 
         let discovery = test_framed(&test_message(BUILTIN_WRITER, b"discovery"));
@@ -325,7 +450,7 @@ mod tests {
         client.write_all(&discovery[..10]).unwrap();
         assert_eq!(
             state.read_available(&mut server, &pool, &mut frames).unwrap(),
-            TcpReadOutcome::WouldBlock
+            ReadOutcome::WouldBlock
         );
         assert!(frames.is_empty());
 
@@ -336,13 +461,13 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out reading complete frames");
             assert_eq!(
                 state.read_available(&mut server, &pool, &mut frames).unwrap(),
-                TcpReadOutcome::WouldBlock
+                ReadOutcome::WouldBlock
             );
             std::thread::yield_now();
         }
-        assert_eq!(frames[0].kind, TcpFrameKind::Discovery);
+        assert_eq!(frames[0].kind, FrameKind::Discovery);
         assert_eq!(frames[0].payload.as_ref(), discovery.as_slice());
-        assert_eq!(frames[1].kind, TcpFrameKind::UserData);
+        assert_eq!(frames[1].kind, FrameKind::UserData);
         assert_eq!(frames[1].payload.as_ref(), user.as_slice());
 
         client.shutdown(Shutdown::Write).unwrap();
@@ -350,8 +475,8 @@ mod tests {
         loop {
             assert!(Instant::now() < deadline, "timed out waiting for stream closure");
             match state.read_available(&mut server, &pool, &mut frames).unwrap() {
-                TcpReadOutcome::WouldBlock => std::thread::yield_now(),
-                TcpReadOutcome::Closed => break,
+                ReadOutcome::WouldBlock => std::thread::yield_now(),
+                ReadOutcome::Closed => break,
             }
         }
 
@@ -361,14 +486,14 @@ mod tests {
         partial_client.write_all(&discovery[..10]).unwrap();
         partial_client.shutdown(Shutdown::Write).unwrap();
 
-        let mut partial_state = TcpFrameReadState::default();
+        let mut partial_state = FrameReadState::default();
         let mut partial_frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(1);
         let error = loop {
             assert!(Instant::now() < deadline, "timed out waiting for partial-frame EOF");
             match partial_state.read_available(&mut partial_server, &pool, &mut partial_frames) {
-                Ok(TcpReadOutcome::WouldBlock) => std::thread::yield_now(),
-                Ok(TcpReadOutcome::Closed) => panic!("partial frame reported a clean closure"),
+                Ok(ReadOutcome::WouldBlock) => std::thread::yield_now(),
+                Ok(ReadOutcome::Closed) => panic!("partial frame reported a clean closure"),
                 Err(error) => break error,
             }
         };
@@ -383,9 +508,9 @@ mod tests {
     }
 
     /// Decode every frame a finished byte stream carries.
-    fn decode_frames(wire: Vec<u8>) -> io::Result<Vec<TcpFrame>> {
-        let pool = TcpBufferPool::new();
-        let mut state = TcpFrameReadState::default();
+    fn decode_frames(wire: Vec<u8>) -> io::Result<Vec<Frame>> {
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
         let mut frames = Vec::new();
         state.read_available(&mut Cursor::new(wire), &pool, &mut frames)?;
         Ok(frames)
@@ -394,7 +519,7 @@ mod tests {
     #[test]
     fn round_trip_recovers_the_kind_from_the_message() {
         for (writer_kind, expected) in
-            [(BUILTIN_WRITER, TcpFrameKind::Discovery), (USER_WRITER, TcpFrameKind::UserData)]
+            [(BUILTIN_WRITER, FrameKind::Discovery), (USER_WRITER, FrameKind::UserData)]
         {
             let message = test_message(writer_kind, b"payload");
             let mut wire = Vec::new();
@@ -492,11 +617,11 @@ mod tests {
 
     #[test]
     fn pooled_payload_returns_after_last_bytes_clone_drops() {
-        let pool = TcpBufferPool::new();
+        let pool = FrameBufferPool::new();
         let mut wire = Vec::new();
         encode_frame(&test_message(USER_WRITER, b"pooled"), &mut wire).unwrap();
 
-        let mut state = TcpFrameReadState::default();
+        let mut state = FrameReadState::default();
         let mut frames = Vec::new();
         state.read_available(&mut Cursor::new(wire), &pool, &mut frames).unwrap();
         let frame = frames.pop().unwrap();

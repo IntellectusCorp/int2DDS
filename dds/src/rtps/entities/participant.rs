@@ -126,6 +126,7 @@ pub struct Participant {
     liveliness_monitor: Arc<Mutex<Option<LivelinessMonitor>>>,
     working_ips: Vec<String>,
     remote_same_host: Arc<DashMap<GuidPrefix, bool>>,
+    remote_quic_source: Arc<DashMap<GuidPrefix, SocketAddr>>,
     pinned_egress_ipv4: OnceLock<Ipv4Addr>,
     identity: OnceLock<[u8; IDENTITY_LEN]>,
     tls_policy: OnceLock<Arc<TlsPolicyHandle>>,
@@ -247,6 +248,7 @@ impl Participant {
             type_registry: new_shared_registry(),
             working_ips,
             remote_same_host: Arc::new(DashMap::new()),
+            remote_quic_source: Arc::new(DashMap::new()),
             pinned_egress_ipv4: OnceLock::new(),
             identity: OnceLock::new(),
             tls_policy: OnceLock::new(),
@@ -559,6 +561,38 @@ impl Participant {
                 .or_insert_with(|| is_same_host(from_addr)),
             None => self.remote_same_host.get(&remote_prefix).is_some_and(|held| *held),
         }
+    }
+
+    /// Record the address the peer's last QUIC message came from. The latest
+    /// one wins, since a NAT may move the peer to a new mapping.
+    pub(crate) fn note_quic_source(&self, remote_prefix: GuidPrefix, source: SocketAddr) {
+        self.remote_quic_source.insert(remote_prefix, source);
+        if let Some(transport) = self.transport.get() {
+            transport.note_quic_source(remote_prefix, source);
+        }
+    }
+
+    /// Where the peer was last heard from over QUIC, if it ever was.
+    pub(crate) fn quic_source(&self, remote_prefix: GuidPrefix) -> Option<SocketAddr> {
+        self.remote_quic_source.get(&remote_prefix).map(|entry| *entry)
+    }
+
+    /// The locators `owner` announced, as the transport reaches them; as
+    /// announced until `init_logics` hands this participant its transport.
+    pub(crate) fn routed_locators(
+        &self,
+        owner: GuidPrefix,
+        locators: Vec<Locator>,
+    ) -> Vec<Locator> {
+        match self.transport.get() {
+            Some(transport) => transport.routed_locators(owner, locators),
+            None => locators,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transport_for_tests(&self, transport: Arc<dyn TransportPlugin>) {
+        let _ = self.transport.set(transport);
     }
 
     /// Record the certificate identity this participant's GUID prefix is bound to.
@@ -1445,6 +1479,7 @@ impl Participant {
         }
 
         self.remote_same_host.remove(&remote_prefix);
+        self.remote_quic_source.remove(&remote_prefix);
 
         // The peer is gone, so it will never answer to release what is charged against it, and
         // the entry would sit there until the backstop -- or for good, since a peer that
@@ -1883,6 +1918,50 @@ mod tests {
             "the restarted peer still lives at this address: {disconnected:?}"
         );
 
+        TimerHandler::get_instance(participant.guid().prefix())
+            .lock()
+            .expect("timer handler")
+            .terminate();
+    }
+
+    #[test]
+    fn a_quic_source_is_kept_per_remote_prefix() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+        let source: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+
+        participant.note_quic_source([1u8; 12], source);
+
+        assert_eq!(participant.quic_source([1u8; 12]), Some(source));
+        assert_eq!(participant.quic_source([2u8; 12]), None);
+    }
+
+    #[test]
+    fn a_later_quic_source_replaces_the_earlier_one() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+        let rebound: SocketAddr = "203.0.113.5:40002".parse().unwrap();
+
+        participant.note_quic_source([1u8; 12], "203.0.113.5:40001".parse().unwrap());
+        participant.note_quic_source([1u8; 12], rebound);
+
+        assert_eq!(participant.quic_source([1u8; 12]), Some(rebound));
+    }
+
+    #[test]
+    fn unmatching_a_participant_forgets_its_quic_source() {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let prefix: GuidPrefix = [1u8; 12];
+        participant.add_remote_participant_proxy_data(SPDPDiscoveredParticipantData::new(
+            0,
+            prefix,
+            Participant::init_builtin_endpoints(),
+        ));
+        participant.note_quic_source(prefix, "203.0.113.5:40001".parse().unwrap());
+
+        participant
+            .unmatch_with_remote_participant(&Guid::new(prefix, EntityId::PARTICIPANT))
+            .expect("unmatch");
+
+        assert_eq!(participant.quic_source(prefix), None);
         TimerHandler::get_instance(participant.guid().prefix())
             .lock()
             .expect("timer handler")
