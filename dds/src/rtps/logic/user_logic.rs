@@ -60,6 +60,7 @@ use crate::rtps::messages::submessages::{gap, heartbeat};
 use crate::rtps::task::sending_handler::{MessageType, SendingHandler};
 use crate::rtps::task::user_traffic::user_multicast_listening_task::UserMulticastListeningTask;
 use crate::rtps::task::user_traffic::user_unicast_listening_task::UserUnicastListeningTask;
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::{
     entities::participant::Participant, messages::message_receiver::MessageReceiver,
@@ -67,7 +68,6 @@ use crate::rtps::{
 use crate::serialize::pl_cdr::InlineQosParameters;
 use crate::utils::timer::{timer_handler::TimerHandler, timer_id::TimerId};
 use dashmap::DashMap;
-use mio::Waker;
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -690,13 +690,13 @@ pub(crate) struct UserLogic {
     /// fresh window. Released when that peer answers, aged out by `SEND_CREDIT_BACKSTOP`.
     send_credit: Arc<DashMap<GuidPrefix, SendCredit>>,
     unicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    unicast_listening_waker: Arc<OnceLock<Arc<Waker>>>,
+    unicast_listening_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
     multicast_listeners: Arc<Mutex<HashMap<Ipv4Addr, MulticastListener>>>,
 }
 
 struct MulticastListener {
     handle: JoinHandle<()>,
-    waker: Arc<OnceLock<Arc<Waker>>>,
+    waker: Arc<OnceLock<Arc<mio::Waker>>>,
     stop: Arc<AtomicBool>,
 }
 

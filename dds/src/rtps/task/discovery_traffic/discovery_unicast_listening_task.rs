@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::common::instance_handle::InstanceHandle;
 use crate::rtps::common::guid::{Guid, GuidPrefix};
-use crate::rtps::common::locator::udp_locator_kind;
+use crate::rtps::common::locator::{udp_locator_kind, LOCATOR_KIND_QUIC_V4};
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
 use crate::rtps::common::types::DomainId;
 use crate::rtps::entities::entity::Entity;
@@ -12,6 +12,7 @@ use crate::rtps::logic::message_processor::unicast_message_processor::UnicastMes
 use crate::rtps::logic::sedp_logic::SedpLogic;
 use crate::rtps::logic::spdp_logic::SpdpLogic;
 use crate::rtps::messages::message_receiver::MessageReceiver;
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::MessageSource;
 use crate::rtps::transport::socket::MAX_EVENTS;
 use crate::rtps::transport::tls::identity::IDENTITY_LEN;
@@ -30,7 +31,7 @@ pub(crate) struct DiscoveryUnicastListeningTask {
     participant: Weak<Participant>,
     spdp_logic: Arc<Option<SpdpLogic>>,
     sedp_logic: Arc<Option<SedpLogic>>,
-    shutdown_waker: Arc<OnceLock<Arc<Waker>>>,
+    shutdown_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
     identity_required: bool,
     tls_policy: Option<Arc<TlsPolicyHandle>>,
 }
@@ -55,7 +56,7 @@ impl DiscoveryUnicastListeningTask {
         }
     }
 
-    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<Waker>>>) {
+    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<dyn LoopWaker>>>) {
         self.shutdown_waker = handle;
     }
 
@@ -65,8 +66,13 @@ impl DiscoveryUnicastListeningTask {
             MessageSource::Shm { .. } => {
                 unreachable!("Shm is only used by user-data unicast")
             }
-            MessageSource::Stream { .. } => {
-                unreachable!("Stream is handled by the stream unicast listening task")
+            MessageSource::Tcp { .. } => {
+                unreachable!("TCP is handled by the stream unicast listening task")
+            }
+            MessageSource::Loop(..) => {
+                unreachable!(
+                    "a transport-owned loop is handled by the stream unicast listening task"
+                )
             }
         }
     }
@@ -160,7 +166,11 @@ impl DiscoveryUnicastListeningTask {
         // announcement that one carries: a SEDP can arrive before any SPDP, and
         // what is derived from it is never revisited.
         if let Some(participant) = self.participant.upgrade() {
-            participant.remote_is_same_host(rtps_message.header.guid_prefix(), Some(from_addr));
+            let remote_prefix = rtps_message.header.guid_prefix();
+            participant.remote_is_same_host(remote_prefix, Some(from_addr));
+            if locator_kind == LOCATOR_KIND_QUIC_V4 {
+                participant.note_quic_source(remote_prefix, from_addr);
+            }
         }
 
         // Check if this is an SPDP message (TCP mode sends SPDP via unicast)
@@ -245,11 +255,25 @@ impl DiscoveryUnicastListeningTask {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::Arc;
 
+    use bytes::Bytes;
+
+    use super::DiscoveryUnicastListeningTask;
+    use crate::rtps::common::guid::Guid;
+    use crate::rtps::common::locator::{Locator, LOCATOR_KIND_TCP_V4};
+    use crate::rtps::common::rtps_error_code::RtpsErrorCode;
     use crate::rtps::common::types::DomainId;
+    use crate::rtps::entities::entity::Entity;
     use crate::rtps::entities::participant::Participant;
+    use crate::rtps::logic::spdp_logic::SpdpLogic;
+    use crate::rtps::task::sending_handler::SendingHandler;
+    use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
     use crate::rtps::transport::socket::Socket;
+    use crate::rtps::transport::tls::identity::IDENTITY_LEN;
+    use crate::rtps::transport::tls::policy::TlsPolicyHandle;
+    use crate::rtps::transport::tls::test_pki::{LeafSpec, TestCa};
 
     #[test]
     #[ignore]
@@ -268,5 +292,120 @@ mod tests {
         // let source = transport.take_discovery_source();
         // let mut task = DiscoveryUnicastListeningTask::new(participant);
         // let _ = task.unicast_listening(source);
+    }
+
+    struct NullTransport;
+
+    impl TransportPlugin for NullTransport {
+        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn advertised_default_multicast_locators(
+            &self,
+            _groups: Vec<std::net::Ipv4Addr>,
+        ) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn ensure_user_multicast_listener(
+            &self,
+            _group: std::net::Ipv4Addr,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    fn with_spdp_logic(participant: Participant) -> Arc<Participant> {
+        let participant = Arc::new(participant);
+        let transport: Arc<dyn TransportPlugin> = Arc::new(NullTransport);
+        participant.set_spdp_logic(Arc::new(Some(SpdpLogic::new(
+            participant.clone(),
+            transport,
+            Vec::new(),
+        ))));
+        participant.set_sedp_logic(Arc::new(None));
+        participant.set_user_logic(Arc::new(None));
+        participant
+    }
+
+    fn spdp_of(participant: &Arc<Participant>) -> Vec<u8> {
+        let (spdp_logic, _, _) = participant.get_logics();
+        let spdp_logic = spdp_logic.as_ref().as_ref().unwrap();
+        spdp_logic.create_spdp_message().unwrap().unwrap().as_ref().clone()
+    }
+
+    #[test]
+    fn an_spdp_announcing_another_participant_is_refused_and_reported() {
+        const SENDER_IDENTITY: [u8; IDENTITY_LEN] = [1, 2, 3, 4, 5, 6];
+        let dir = tempfile::tempdir().unwrap();
+        let ca = TestCa::root("ca");
+        let config = ca.issue(LeafSpec::named("receiver")).config(dir.path(), &[&ca]);
+        let policy = Arc::new(TlsPolicyHandle::new(&config).unwrap());
+        let from_addr: SocketAddr = "127.0.0.1:7410".parse().unwrap();
+
+        let receiver = with_spdp_logic(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        receiver.set_tls_policy(Arc::clone(&policy));
+        let mut task = DiscoveryUnicastListeningTask::new(receiver.clone());
+
+        let sender_prefix = Guid::guid_prefix_from_identity(SENDER_IDENTITY);
+        let sender = with_spdp_logic(Participant::with_guid_prefix(
+            0,
+            1,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            sender_prefix,
+        ));
+        let victim = with_spdp_logic(Participant::new(0, 2, Vec::new(), Vec::new(), Vec::new()));
+
+        let mut forged = spdp_of(&victim);
+        forged[8..20].copy_from_slice(&sender_prefix);
+        let error = task
+            .process_rtps_message(
+                Bytes::from(forged),
+                from_addr,
+                LOCATOR_KIND_TCP_V4,
+                Some(SENDER_IDENTITY),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, RtpsErrorCode::UnauthenticatedSource);
+        assert_eq!(policy.take_forged_peers(), [from_addr]);
+
+        SendingHandler::get_instance(receiver.clone(), Some(0));
+        let honest = spdp_of(&sender);
+        task.process_rtps_message(
+            Bytes::from(honest),
+            from_addr,
+            LOCATOR_KIND_TCP_V4,
+            Some(SENDER_IDENTITY),
+        )
+        .unwrap();
+        assert!(policy.take_forged_peers().is_empty());
+
+        SendingHandler::remove_map_guard(&receiver.guid());
     }
 }
