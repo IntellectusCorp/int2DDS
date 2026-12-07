@@ -311,7 +311,9 @@ impl<TReq: DdsRpcType, TRep: DdsRpcType> DataReaderListener
                             },
                             data: reply_data,
                         };
-                        let _ = self.reply_writer.write(&reply, InstanceHandle::NIL);
+                        if let Err(e) = self.reply_writer.write(&reply, InstanceHandle::NIL) {
+                            log::error!("Failed to send reply for request {:?}: {}", request_id, e);
+                        }
                     }
                 }
             }
