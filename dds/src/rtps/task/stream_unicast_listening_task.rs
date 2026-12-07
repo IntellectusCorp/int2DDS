@@ -8,16 +8,20 @@ use crate::rtps::common::locator::tcp_locator_kind;
 use crate::rtps::entities::participant::Participant;
 use crate::rtps::task::discovery_traffic::discovery_unicast_listening_task::DiscoveryUnicastListeningTask;
 use crate::rtps::task::user_traffic::user_unicast_listening_task::UserUnicastListeningTask;
-use crate::rtps::transport::plugin::MessageSource;
+use crate::rtps::transport::framing::FrameKind;
+use crate::rtps::transport::plugin::{
+    DeliveryKind, IncomingMessage, ListenLoopHandler, LoopWaker, MessageSource,
+};
 use crate::rtps::transport::socket::MAX_EVENTS;
-use crate::rtps::transport::tcp::framing::TcpFrameKind;
+use crate::rtps::transport::tcp::connection_registry::ConnectionRegistry;
+use crate::rtps::transport::tcp::tcp_listener::TcpListener;
 use crate::rtps::transport::tokens::ListenerToken;
 
 pub(crate) struct StreamUnicastListeningTask {
     participant: Weak<Participant>,
     discovery_task: DiscoveryUnicastListeningTask,
     user_task: UserUnicastListeningTask,
-    shutdown_waker: Arc<OnceLock<Arc<Waker>>>,
+    shutdown_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
 }
 
 impl StreamUnicastListeningTask {
@@ -30,14 +34,28 @@ impl StreamUnicastListeningTask {
         }
     }
 
-    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<Waker>>>) {
+    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<dyn LoopWaker>>>) {
         self.shutdown_waker = handle;
     }
 
     pub(crate) fn stream_listening(&mut self, source: MessageSource) -> std::io::Result<()> {
-        let MessageSource::Stream { mut listener, shared } = source else {
-            unreachable!("stream listening requires a stream message source")
-        };
+        match source {
+            MessageSource::Tcp { listener, shared } => self.listen_tcp(listener, shared),
+            MessageSource::Loop(listen_loop) => {
+                let _ = self.shutdown_waker.set(listen_loop.shutdown_waker());
+                listen_loop.run(self)
+            }
+            MessageSource::Udp { .. } | MessageSource::Shm { .. } => {
+                unreachable!("stream listening requires a stream message source")
+            }
+        }
+    }
+
+    fn listen_tcp(
+        &mut self,
+        mut listener: TcpListener,
+        shared: Arc<ConnectionRegistry>,
+    ) -> std::io::Result<()> {
         let participant = self
             .participant
             .upgrade()
@@ -45,7 +63,7 @@ impl StreamUnicastListeningTask {
         let mut poll = Poll::new()?;
         let mut events = Events::with_capacity(MAX_EVENTS);
         let waker = Arc::new(Waker::new(poll.registry(), ListenerToken::Shutdown.to_mio())?);
-        let _ = self.shutdown_waker.set(Arc::clone(&waker));
+        let _ = self.shutdown_waker.set(Arc::clone(&waker) as Arc<dyn LoopWaker>);
         shared.set_self_delivery_waker(waker);
         let listener_token = match listener.register(poll.registry()) {
             Ok(token) => token,
@@ -114,7 +132,7 @@ impl StreamUnicastListeningTask {
                             let locator_kind = tcp_locator_kind(&message.source.ip());
 
                             match message.kind {
-                                TcpFrameKind::Discovery => {
+                                FrameKind::Discovery => {
                                     let _ = self.discovery_task.process_rtps_message(
                                         message.data,
                                         message.source,
@@ -122,7 +140,7 @@ impl StreamUnicastListeningTask {
                                         message.peer_identity,
                                     );
                                 }
-                                TcpFrameKind::UserData => {
+                                FrameKind::UserData => {
                                     self.user_task.process_rtps_message(
                                         message.data,
                                         message.source,
@@ -141,5 +159,32 @@ impl StreamUnicastListeningTask {
                 }
             }
         }
+    }
+}
+
+impl ListenLoopHandler for StreamUnicastListeningTask {
+    fn deliver(&mut self, kind: DeliveryKind, locator_kind: i32, message: IncomingMessage) {
+        match kind {
+            DeliveryKind::Discovery => {
+                let _ = self.discovery_task.process_rtps_message(
+                    message.data,
+                    message.source,
+                    locator_kind,
+                    message.peer_identity,
+                );
+            }
+            DeliveryKind::UserData => {
+                self.user_task.process_rtps_message(
+                    message.data,
+                    message.source,
+                    locator_kind,
+                    message.peer_identity,
+                );
+            }
+        }
+    }
+
+    fn keep_running(&self) -> bool {
+        self.participant.upgrade().is_some_and(|participant| !participant.is_terminated())
     }
 }

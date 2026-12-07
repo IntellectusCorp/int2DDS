@@ -8,6 +8,7 @@ use crate::rtps::entities::participant::Participant;
 use crate::rtps::logic::message_processor::unicast_message_processor::UnicastMessageProcessor as _;
 use crate::rtps::logic::user_logic::UserLogic;
 use crate::rtps::messages::message_receiver::MessageReceiver;
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::MessageSource;
 use crate::rtps::transport::shm::shm_listener::ShmListener;
 use crate::rtps::transport::socket::MAX_EVENTS;
@@ -24,7 +25,7 @@ pub(crate) struct UserUnicastListeningTask {
     guid_prefix: GuidPrefix,
     participant: Weak<Participant>,
     user_logic: Arc<Option<UserLogic>>,
-    shutdown_waker: Arc<OnceLock<Arc<Waker>>>,
+    shutdown_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
     identity_required: bool,
     tls_policy: Option<Arc<TlsPolicyHandle>>,
 }
@@ -46,7 +47,7 @@ impl UserUnicastListeningTask {
         }
     }
 
-    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<Waker>>>) {
+    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<dyn LoopWaker>>>) {
         self.shutdown_waker = handle;
     }
 
@@ -56,8 +57,13 @@ impl UserUnicastListeningTask {
             MessageSource::Shm { mut listener, mut shm } => {
                 self.listen_mio_poll_with_shm(&mut listener, &mut shm)
             }
-            MessageSource::Stream { .. } => {
-                unreachable!("Stream is handled by the stream unicast listening task")
+            MessageSource::Tcp { .. } => {
+                unreachable!("TCP is handled by the stream unicast listening task")
+            }
+            MessageSource::Loop(..) => {
+                unreachable!(
+                    "a transport-owned loop is handled by the stream unicast listening task"
+                )
             }
         }
     }

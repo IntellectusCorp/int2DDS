@@ -31,10 +31,14 @@
 #![allow(unused_variables)]
 
 pub(crate) mod error;
+pub(crate) mod framing;
 pub(crate) mod hybrid_transport_plugin;
+pub(crate) mod peer_candidates;
+pub(crate) mod peer_gate;
 pub(crate) mod peer_spec;
 pub(crate) mod plugin;
 pub(crate) mod port_manager;
+pub(crate) mod quic;
 pub(crate) mod shm;
 pub(crate) mod socket;
 pub(crate) mod tcp;
@@ -62,6 +66,9 @@ pub enum TransportType {
     Hybrid,
     /// Shared Memory transport
     SHM,
+    /// QUIC transport: mutual-TLS unicast over UDP, no multicast discovery.
+    /// Carried by the enterprise library.
+    Quic,
 }
 
 impl std::fmt::Display for TransportType {
@@ -71,6 +78,7 @@ impl std::fmt::Display for TransportType {
             TransportType::TCP => write!(f, "tcp"),
             TransportType::Hybrid => write!(f, "hybrid"),
             TransportType::SHM => write!(f, "shm"),
+            TransportType::Quic => write!(f, "quic"),
         }
     }
 }
@@ -84,9 +92,10 @@ impl std::str::FromStr for TransportType {
             "tcp" => Ok(TransportType::TCP),
             "hybrid" => Ok(TransportType::Hybrid),
             "shm" => Ok(TransportType::SHM),
+            "quic" => Ok(TransportType::Quic),
             _ => Err(format!(
-                "Invalid transport type: {}. Valid options are 'udp', 'tcp', 'hybrid', or 'shm'",
-                s
+                "Invalid transport type: {s}. Valid options are 'udp', 'tcp', 'hybrid', 'shm', \
+                 or 'quic'"
             )),
         }
     }
@@ -105,4 +114,26 @@ pub fn get_transport_type() -> TransportType {
         log::info!("[Transport] Using transport type: {:?}", transport);
         transport
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rejection names what this build accepts, so a value it offers must
+    /// also parse. Only the option list is read: the rejected value is echoed
+    /// back in the same string.
+    #[test]
+    fn every_transport_the_rejection_offers_can_be_parsed() {
+        let error = "no-such-transport".parse::<TransportType>().unwrap_err();
+        let (_, offered) = error.split_once("Valid options are ").expect("an option list");
+
+        for option in offered.replace("or ", "").split(", ") {
+            let name = option.trim().trim_matches('\'');
+            assert!(
+                name.parse::<TransportType>().is_ok(),
+                "the rejection offers '{name}' but this build cannot parse it: {error}"
+            );
+        }
+    }
 }
