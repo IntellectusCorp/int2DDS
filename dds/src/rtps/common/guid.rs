@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dcps::topic::type_support::DdsType;
@@ -68,7 +69,40 @@ impl Guid {
         prefix[0] = 0x01;
         prefix[1] = 0x19;
 
-        // Generate 10 bytes by hashing time + PID + address
+        let (hash, now) = Self::local_hash();
+
+        // Hash → 64 bits + partial timestamp → total 10 bytes generated
+        for i in 0..8 {
+            prefix[i + 2] = ((hash >> (i * 8)) & 0xFF) as u8;
+        }
+
+        // Remaining 2 bytes use high bits of timestamp
+        let ts_high = (now >> 56) as u16;
+        prefix[10] = (ts_high & 0xFF) as u8;
+        prefix[11] = (ts_high >> 8) as u8;
+
+        prefix
+    }
+
+    /// Bytes 2..8 carry `identity` verbatim so a peer can check them against the
+    /// authenticated sender, and only the last 4 bytes separate participants
+    /// sharing one identity.
+    pub fn guid_prefix_from_identity(identity: [u8; 6]) -> GuidPrefix {
+        let mut prefix = [0u8; 12];
+
+        // Vendor ID (INT2)
+        prefix[0] = 0x01;
+        prefix[1] = 0x19;
+
+        prefix[2..8].copy_from_slice(&identity);
+        let (hash, _) = Self::local_hash();
+        prefix[8..12].copy_from_slice(&(hash as u32).to_le_bytes());
+
+        prefix
+    }
+
+    /// Hashes time + PID + address, and returns the time alongside the hash.
+    fn local_hash() -> (u64, u128) {
         let mut hasher = DefaultHasher::new();
 
         // Current time
@@ -82,18 +116,12 @@ impl Guid {
         let local = 0u8;
         (&local as *const u8 as usize).hash(&mut hasher);
 
-        // Hash → 64 bits + partial timestamp → total 10 bytes generated
-        let hash = hasher.finish();
-        for i in 0..8 {
-            prefix[i + 2] = ((hash >> (i * 8)) & 0xFF) as u8;
-        }
+        // Participants born in the same process within one clock tick would
+        // otherwise hash identically.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        COUNTER.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
 
-        // Remaining 2 bytes use high bits of timestamp
-        let ts_high = (now >> 56) as u16;
-        prefix[10] = (ts_high & 0xFF) as u8;
-        prefix[11] = (ts_high >> 8) as u8;
-
-        prefix
+        (hasher.finish(), now)
     }
 
     pub fn guid_prefix_to_string(prefix: &GuidPrefix) -> String {
@@ -121,13 +149,39 @@ struct EntityIdSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupDigest([u8; 4]);
 impl GroupDigest {
+    // The empty group, which is the zero value rather than a hash.
+    pub const EMPTY: Self = Self([0; 4]);
+
     pub fn new(bytes: [u8; 4]) -> Self {
         Self(bytes)
     }
 
-    pub fn from_entity_ids() -> Self {
-        todo!()
-        // DDSI-RTPS v2.5 9.3.2.5 GroupDigest_t (p.150)
+    // Leading 4 octets of the MD5 over the big-endian CDR EntityIdSet_t, ids sorted as
+    // little-endian i32. The empty set is all zeros, not a hash.
+    pub fn from_entity_ids(entity_ids: &[EntityId]) -> Self {
+        // The empty group is the zero value, not the hash of an empty sequence.
+        if entity_ids.is_empty() {
+            return Self([0; 4]);
+        }
+
+        // Sort ascending by the 4 octets reinterpreted as a little-endian int32.
+        let mut sorted_ids: Vec<[u8; 4]> = entity_ids.iter().map(EntityId::to_bytes).collect();
+        sorted_ids.sort_by_key(|bytes| i32::from_le_bytes(*bytes));
+
+        // CDR big-endian EntityIdSet_t: sequence length, then each EntityId_t as 4 octets.
+        let mut serialized_set = Vec::with_capacity(4 + 4 * sorted_ids.len());
+        serialized_set.extend_from_slice(&(sorted_ids.len() as u32).to_be_bytes());
+        for bytes in &sorted_ids {
+            serialized_set.extend_from_slice(bytes);
+        }
+
+        // MD5 over the serialized set, keeping the leading 4 octets.
+        let md5_digest = md5::compute(&serialized_set).0;
+        Self([md5_digest[0], md5_digest[1], md5_digest[2], md5_digest[3]])
+    }
+
+    pub fn to_bytes(&self) -> [u8; 4] {
+        self.0
     }
 }
 impl std::fmt::Display for GroupDigest {
@@ -144,6 +198,44 @@ mod tests {
     use crate::rtps::common::entity_kind::EntityKind;
 
     use super::*;
+
+    #[test]
+    fn group_digest_of_empty_set_is_zero() {
+        assert_eq!(GroupDigest::from_entity_ids(&[]).to_bytes(), [0; 4]);
+    }
+
+    #[test]
+    fn group_digest_matches_fixed_vectors() {
+        let first = EntityId::from_bytes([0x00, 0x00, 0x01, 0x02]);
+        let second = EntityId::from_bytes([0x00, 0x00, 0x02, 0x02]);
+
+        assert_eq!(GroupDigest::from_entity_ids(&[first]).to_bytes(), [0xfe, 0x84, 0xc0, 0x2b]);
+        assert_eq!(
+            GroupDigest::from_entity_ids(&[first, second]).to_bytes(),
+            [0x6f, 0x62, 0x13, 0x62]
+        );
+    }
+
+    #[test]
+    fn group_digest_ignores_input_order() {
+        let first = EntityId::from_bytes([0x00, 0x00, 0x01, 0x02]);
+        let second = EntityId::from_bytes([0x00, 0x00, 0x02, 0x02]);
+
+        let ascending = GroupDigest::from_entity_ids(&[first, second]);
+        assert_eq!(GroupDigest::from_entity_ids(&[second, first]), ascending);
+    }
+
+    #[test]
+    fn group_digest_sorts_ids_as_little_endian_i32() {
+        // As little-endian i32, [01 00 01 02] (0x02010001) sorts before [00 00 02 02] (0x02020000),
+        // the reverse of a big-endian or lexicographic comparison.
+        let lexicographically_first = EntityId::from_bytes([0x00, 0x00, 0x02, 0x02]);
+        let little_endian_first = EntityId::from_bytes([0x01, 0x00, 0x01, 0x02]);
+
+        let digest = GroupDigest::from_entity_ids(&[lexicographically_first, little_endian_first]);
+        assert_eq!(digest.to_bytes(), [0x8b, 0x40, 0x2c, 0x2e]);
+        assert_ne!(digest.to_bytes(), [0xfb, 0x55, 0x00, 0x43], "must not sort lexicographically");
+    }
 
     #[test]
     fn test_entity_kind_to_bytes() {
@@ -306,5 +398,26 @@ mod tests {
         );
         let reconstructed = Guid::from_bytes(bytes);
         assert_eq!(alt_guid, reconstructed);
+    }
+
+    #[test]
+    fn identity_lands_in_prefix_bytes_2_to_8() {
+        let identity = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let first = Guid::guid_prefix_from_identity(identity);
+        let second = Guid::guid_prefix_from_identity(identity);
+
+        assert_eq!(&first[0..2], &[0x01, 0x19]);
+        assert_eq!(&first[2..8], &identity);
+        assert_eq!(&first[0..8], &second[0..8]);
+        assert_ne!(first[8..12], second[8..12]);
+    }
+
+    #[test]
+    fn prefix_without_identity_is_unique_past_the_vendor_id() {
+        let first = Guid::generate_unique_guid_prefix();
+        let second = Guid::generate_unique_guid_prefix();
+
+        assert_eq!(&first[0..2], &[0x01, 0x19]);
+        assert_ne!(first[2..12], second[2..12]);
     }
 }

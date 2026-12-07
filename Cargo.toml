@@ -1,5 +1,5 @@
 [workspace]
-members = ["dds", "derive", "ffi", "rpc", "idl"]
+members = ["dds", "derive", "ffi", "rpc", "idl", "java/native"]
 default-members = ["dds", "derive", "ffi", "rpc", "idl"]
 resolver = "2"
 
@@ -7,7 +7,7 @@ resolver = "2"
 # Single source of truth for the product version. Every workspace crate inherits
 # this via `version.workspace = true`; the C# binding reads it from this file in
 # csharp/Directory.Build.props, and ffi/build.rs derives the .so SONAME from it.
-version = "0.1.4"
+version = "1.0.1"
 authors = ["Intellectus Corp"]
 license = "Apache-2.0"
 repository = "https://github.com/IntellectusCorp/int2DDS"
@@ -15,5 +15,27 @@ homepage = "https://github.com/IntellectusCorp/int2DDS"
 edition = "2021"
 rust-version = "1.89.0"
 
+# Internal crates. crates.io drops `path` on publish, so each needs `version`;
+# keep it equal to workspace.package.version when bumping.
+[workspace.dependencies]
+int2dds = { path = "dds", version = "1.0.1" }
+int2dds-derive = { path = "derive", version = "1.0.1" }
+int2dds-ffi = { path = "ffi", version = "1.0.1" }
+
 [profile.dev]
 opt-level = 1
+
+# Thin LTO lets int2dds-ffi's C-ABI functions inline into the JNI forwarders in
+# java/native, so the C ABI hop largely disappears from the machine code.
+#
+# Do NOT raise this to `lto = "fat"` with `codegen-units = 1`. That combination
+# makes rustc 1.89.0 die with SIGSEGV while compiling the `int2dds` core crate
+# on aarch64 — a stack overflow in the LLVM codegen thread, not memory pressure
+# (reproduced on a host with 111 GiB free). Thin LTO builds the same crate in
+# about 55 seconds.
+#
+# A cargo profile cannot be scoped to one crate, so this also applies to the
+# `int2dds_ffi` artifact that the C# and Python bindings ship. That is intended
+# and was accepted deliberately.
+[profile.release]
+lto = "thin"

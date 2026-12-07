@@ -26,8 +26,12 @@ use crate::{
             types::ChangeKind,
         },
         entities::writer::Writer as _,
-        logic::{common::ParticipantAccessor as _, sedp_logic::SedpLogic},
+        logic::{
+            common::ParticipantAccessor as _,
+            sedp_logic::{SedpLogic, BUILTIN_SEDP_HB_PERIOD},
+        },
         messages::{header::Header, submessages::data::Data},
+        task::sending_handler::MessageType,
     },
     xtypes::{
         GetTypeDependenciesOut, GetTypesOut, ReplyHeader, RequestHeader, SampleIdentity,
@@ -64,6 +68,23 @@ impl SedpLogic {
         } else {
             participant.type_lookup_reply_reader()
         };
+        // A repeat (repair, or direct send plus pump) was already handled; answering it again
+        // multiplies replies. An unmatched writer (its SPDP not yet processed) has nowhere to
+        // record the sample, so it is dropped; the writer's heartbeat recovers it after matching.
+        let received = reader.writer_proxies().lock().ok().and_then(|proxies| {
+            proxies
+                .iter()
+                .find(|p| p.remote_writer_guid() == writer_guid)
+                .map(|p| p.has_received(data.writer_sn))
+        });
+        match received {
+            Some(false) => {}
+            Some(true) => return Ok(()),
+            None => {
+                debug!("[TypeLookup] DATA from unmatched writer {}; dropping", writer_guid);
+                return Ok(());
+            }
+        }
         let _ = self.mark_as_received_in_writer_proxy(&reader, writer_guid, data.writer_sn);
 
         let payload = data.serialized_data();
@@ -198,6 +219,11 @@ impl SedpLogic {
                     self.type_lookup_pending.lock().ok().and_then(|mut map| map.remove(related));
                 let prefix = pending.as_ref().map(|(p, _)| *p).unwrap_or(replier_prefix);
 
+                debug!(
+                    "[TypeLookup] getTypeDependencies reply: {} id(s), continuation {}B",
+                    dependent_typeids.len(),
+                    continuation_point.len()
+                );
                 let mut needed: Vec<TypeIdentifier> = Vec::new();
                 if let Ok(registry) = participant.type_registry().read() {
                     for dep in &dependent_typeids {
@@ -358,6 +384,7 @@ impl SedpLogic {
         if type_ids.is_empty() {
             return Ok(());
         }
+        debug!("[TypeLookup] getTypes request to {:?}: {} id(s)", remote_prefix, type_ids.len());
         let pending = self.type_lookup_pending.clone();
         let root = type_ids[0].clone();
         let call = TypeLookupCall::GetTypes(GetTypesIn { type_ids });
@@ -369,7 +396,10 @@ impl SedpLogic {
                     map.insert(request_id.clone(), (remote_prefix, root));
                 }
                 let request = TypeLookupRequest {
-                    header: RequestHeader { request_id, instance_name: String::new() },
+                    header: RequestHeader {
+                        request_id,
+                        instance_name: type_lookup_instance_name(remote_prefix),
+                    },
                     data: call,
                 };
                 request.serialize()
@@ -383,6 +413,7 @@ impl SedpLogic {
         root: TypeIdentifier,
         continuation_point: Vec<u8>,
     ) -> RtpsResult<()> {
+        debug!("[TypeLookup] getTypeDependencies request to {:?}", remote_prefix);
         let pending = self.type_lookup_pending.clone();
         let input = GetTypeDependenciesIn { type_ids: vec![root.clone()], continuation_point };
         self.send_type_lookup_request(
@@ -393,7 +424,10 @@ impl SedpLogic {
                     map.insert(request_id.clone(), (remote_prefix, root));
                 }
                 let request = TypeLookupRequest {
-                    header: RequestHeader { request_id, instance_name: String::new() },
+                    header: RequestHeader {
+                        request_id,
+                        instance_name: type_lookup_instance_name(remote_prefix),
+                    },
                     data: TypeLookupCall::GetTypeDependencies(input),
                 };
                 request.serialize()
@@ -410,17 +444,19 @@ impl SedpLogic {
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
         let writer = participant.type_lookup_request_writer();
-        let change = writer.new_change_with_rpc_callback(
+        let remote_reader_guid = Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REQUEST_READER);
+        let mut change = writer.new_change_with_rpc_callback(
             ChangeKind::Alive,
             InstanceHandle::NIL,
             Some(RtpsTime::now()),
             data_fn,
         );
+        change.set_directed_to(Some(remote_reader_guid));
         let cache_change = Arc::new(change);
         if let Ok(mut cache) = writer.writer_cache().lock() {
             let _ = cache.add_change_builtin(cache_change.clone(), writer.as_ref());
         }
-        let remote_reader_guid = Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REQUEST_READER);
+        self.arm_type_lookup_heartbeat(remote_prefix, EntityId::TYPE_LOOKUP_REQUEST_WRITER);
         self.send_sedp_data_message(
             cache_change,
             remote_reader_guid,
@@ -448,7 +484,18 @@ impl SedpLogic {
         if already {
             return;
         }
-        let _ = self.request_get_type_dependencies(remote_prefix, type_id.clone(), Vec::new());
+        // SEDP re-announcements must not issue a second request while one is outstanding.
+        let in_flight = self
+            .type_lookup_pending
+            .lock()
+            .map(|map| map.values().any(|(p, root)| *p == remote_prefix && root == type_id))
+            .unwrap_or(false);
+        if in_flight {
+            return;
+        }
+        // getTypes first: some vendors (e.g. Cyclone) do not implement getTypeDependencies.
+        // Missing dependencies of the reply are fetched by further getTypes rounds.
+        let _ = self.request_get_types(remote_prefix, vec![type_id.clone()]);
     }
 
     /// Build a CacheChange for `payload`, track it on `writer`, and send it.
@@ -460,16 +507,18 @@ impl SedpLogic {
         writer_entity_id: EntityId,
         payload: Vec<u8>,
     ) -> RtpsResult<()> {
-        let change = writer.new_change(
+        let mut change = writer.new_change(
             ChangeKind::Alive,
             payload,
             InstanceHandle::NIL,
             Some(RtpsTime::now()),
         );
+        change.set_directed_to(Some(remote_reader_guid));
         let cache_change = Arc::new(change);
         if let Ok(mut cache) = writer.writer_cache().lock() {
             let _ = cache.add_change_builtin(cache_change.clone(), writer.as_ref());
         }
+        self.arm_type_lookup_heartbeat(remote_reader_guid.prefix(), writer_entity_id);
         self.send_sedp_data_message(
             cache_change,
             remote_reader_guid,
@@ -477,4 +526,30 @@ impl SedpLogic {
             writer_entity_id,
         )
     }
+
+    /// A sample sent to one remote alone is repaired only if that remote hears a heartbeat;
+    /// arms the per-remote heartbeat SEDP uses, which backs off and settles once the remote acks.
+    fn arm_type_lookup_heartbeat(&self, remote_prefix: GuidPrefix, writer_entity_id: EntityId) {
+        let _ = self.register_periodic_send_timer(
+            remote_prefix,
+            writer_entity_id,
+            BUILTIN_SEDP_HB_PERIOD,
+            MessageType::PeriodicBuiltinHeartbeat(
+                None,
+                BUILTIN_SEDP_HB_PERIOD,
+                Arc::new(remote_prefix),
+                writer_entity_id,
+            ),
+        );
+    }
+}
+
+/// `instance_name` addressing the TypeLookup service of `prefix` (XTypes 1.3 §7.6.3.3.4).
+fn type_lookup_instance_name(prefix: GuidPrefix) -> String {
+    let hex: String = Guid::new(prefix, EntityId::PARTICIPANT)
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("dds.builtin.TOS.{hex}")
 }

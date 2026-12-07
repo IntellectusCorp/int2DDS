@@ -25,11 +25,15 @@ pub(crate) struct UdpTransportPlugin {
     participant_id: u32,
     working_ips: Vec<String>,
     multicast_if_ip: Ipv4Addr,
+    multicast_enabled: bool,
+    port_manager: PortManager,
 
     // Listeners created during construction, taken once during init.
     discovery_multicast_listener: Mutex<Option<UdpListener>>,
     discovery_unicast_listener: Mutex<Option<UdpListener>>,
     user_unicast_listener: Mutex<Option<UdpListener>>,
+    discovery_unicast_port: u16,
+    user_unicast_port: u16,
 
     // One listener per joined group, created on demand and handed out once.
     // `joined_user_multicast_groups` outlives the handout, so a group that
@@ -48,7 +52,7 @@ impl UdpTransportPlugin {
     /// Listeners are created with ports calculated from domain_id and participant_id.
     pub(crate) fn new(
         domain_id: u32,
-        mut participant_id: u32,
+        participant_id: u32,
         bind_ip: String,
         multicast_if_ip: String,
         working_ips: Vec<String>,
@@ -61,53 +65,58 @@ impl UdpTransportPlugin {
             )
         })?;
         let sender = UdpSender::new(bind_ip, multicast_if_ip, udp_config)?;
+        let port_manager = udp_config.port_manager;
 
-        let discovery_mc_port = PortManager::get_discovery_traffic_multicast_port(domain_id);
-        let discovery_mc =
-            UdpListener::new_discovery_multicast(discovery_mc_port, &working_ips, Some(egress_if))
-                .ok();
+        // Discovery multicast uses a shared port, so there is no per-participant collision.
+        let multicast_enabled = udp_config.multicast_enabled;
+        let discovery_mc = if multicast_enabled {
+            let discovery_mc_port =
+                port_manager.calculate_discovery_traffic_multicast_port(domain_id)?;
+            Some(UdpListener::new_discovery_multicast(
+                discovery_mc_port,
+                &working_ips,
+                Some(egress_if),
+            )?)
+        } else {
+            log::info!(
+                "SPDP multicast off (domain={}): announcing to initial peers only, multicast group not joined",
+                domain_id
+            );
+            None
+        };
 
         // Create unicast listeners — both discovery_uc and user_uc must bind at
-        // the same participant_id (matches develop's Socket contract). If either
-        // fails, close any partial bind, increment participant_id, and retry.
+        // the same participant_id (matches develop's Socket contract).
         // Listener stays bound (no probe-and-release race).
-        let (discovery_uc, user_uc) = loop {
-            let disc_port =
-                PortManager::get_discovery_traffic_unicast_port(domain_id, participant_id);
-            let user_port = PortManager::get_user_traffic_unicast_port(domain_id, participant_id);
-
-            match UdpListener::new(disc_port) {
-                Ok(disc_listener) => match UdpListener::new(user_port) {
-                    Ok(user_listener) => break (Some(disc_listener), Some(user_listener)),
-                    Err(_) => {
-                        log::info!(
-                            "[UdpTransportPlugin] User port {} in use, closing discovery and trying participant_id {}",
-                            user_port,
-                            participant_id + 1
-                        );
-                        let mut disc_listener = disc_listener;
-                        disc_listener.close();
-                        participant_id += 1;
-                    }
-                },
-                Err(_) => {
-                    log::info!(
-                        "[UdpTransportPlugin] Discovery port {} in use, trying participant_id {}",
-                        disc_port,
-                        participant_id + 1
-                    );
-                    participant_id += 1;
-                }
-            }
+        let (first_participant_id, is_participant_id_fixed) = match udp_config.participant_id {
+            // int2dds.participant_id property: only this id is tried
+            Some(fixed_participant_id) => (fixed_participant_id, true),
+            // No property: search upwards from the id the caller passed in (0 from Socket)
+            None => (participant_id, false),
         };
+        let (discovery_uc, user_uc, participant_id) =
+            UdpListener::bind_discovery_and_user_unicast_listeners(
+                &port_manager,
+                domain_id,
+                first_participant_id,
+                is_participant_id_fixed,
+            )?;
+        let discovery_unicast_port = discovery_uc.port();
+        let user_unicast_port = user_uc.port();
 
         // The two unicast sockets are bound moments apart under the same sysctl,
         // so they normally agree; take the minimum in case a port-conflict retry
         // left them different.
-        let advertised_receive_buffer_size = [&discovery_uc, &user_uc]
-            .into_iter()
-            .filter_map(|listener| listener.as_ref().and_then(UdpListener::recv_buffer_size))
-            .min();
+        let advertised_receive_buffer_size =
+            [&discovery_uc, &user_uc].into_iter().filter_map(UdpListener::recv_buffer_size).min();
+
+        log::info!(
+            "[UdpTransportPlugin] Created (domain={}, pid={}, discovery_port={}, user_port={})",
+            domain_id,
+            participant_id,
+            discovery_unicast_port,
+            user_unicast_port
+        );
 
         Ok(Self {
             sender,
@@ -115,9 +124,13 @@ impl UdpTransportPlugin {
             participant_id,
             working_ips,
             multicast_if_ip: egress_if,
+            multicast_enabled,
+            port_manager,
             discovery_multicast_listener: Mutex::new(discovery_mc),
-            discovery_unicast_listener: Mutex::new(discovery_uc),
-            user_unicast_listener: Mutex::new(user_uc),
+            discovery_unicast_listener: Mutex::new(Some(discovery_uc)),
+            user_unicast_listener: Mutex::new(Some(user_uc)),
+            discovery_unicast_port,
+            user_unicast_port,
             user_multicast_listeners: Mutex::new(HashMap::new()),
             joined_user_multicast_groups: Mutex::new(HashSet::new()),
             advertised_receive_buffer_size,
@@ -149,8 +162,10 @@ impl TransportPlugin for UdpTransportPlugin {
     fn send(&self, data: &[u8], target: &SendTarget) -> io::Result<()> {
         match target {
             SendTarget::SPDPDiscovery { initial_peers } => {
-                // Discovery always uses UDP multicast, plus fan-out to initial_peers.
-                let _ = self.sender.send_multicast(self.domain_id, data);
+                // UDP multicast unless turned off, plus fan-out to initial_peers.
+                if self.multicast_enabled {
+                    let _ = self.sender.send_multicast(self.domain_id, data);
+                }
                 for peer_addr in *initial_peers {
                     let _ = self.sender.send(peer_addr, data);
                 }
@@ -177,20 +192,19 @@ impl TransportPlugin for UdpTransportPlugin {
     }
 
     fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
-        let port =
-            PortManager::get_discovery_traffic_unicast_port(self.domain_id, self.participant_id)
-                as u32;
-        self.udp_locators(port)
+        self.udp_locators(self.discovery_unicast_port as u32)
     }
 
     fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
-        let port =
-            PortManager::get_user_traffic_unicast_port(self.domain_id, self.participant_id) as u32;
-        self.udp_locators(port)
+        self.udp_locators(self.user_unicast_port as u32)
     }
 
     fn advertised_default_multicast_locators(&self, groups: Vec<Ipv4Addr>) -> Vec<Locator> {
-        let port = PortManager::get_user_traffic_multicast_port(self.domain_id) as u32;
+        let Ok(port) = self.port_manager.calculate_user_traffic_multicast_port(self.domain_id)
+        else {
+            return Vec::new();
+        };
+        let port = port as u32;
         groups.iter().map(|group| Locator::from_ip_v4_addr_and_port(group, port)).collect()
     }
 
@@ -217,7 +231,7 @@ impl TransportPlugin for UdpTransportPlugin {
         let mut listeners = self.user_multicast_listeners.lock().expect("lock poisoned");
         let group = *listeners.keys().next()?;
         let listener = listeners.remove(&group)?;
-        let port = PortManager::get_user_traffic_multicast_port(self.domain_id) as u32;
+        let port = listener.port() as u32;
         Some((Locator::from_ip_v4_addr_and_port(&group, port), MessageSource::Udp { listener }))
     }
 
@@ -229,7 +243,8 @@ impl TransportPlugin for UdpTransportPlugin {
 
         // A group nobody can receive on is worse than a refused DataReader, so a
         // failed join on the sending interface is fatal here.
-        let user_mc_port = PortManager::get_user_traffic_multicast_port(self.domain_id);
+        let user_mc_port =
+            self.port_manager.calculate_user_traffic_multicast_port(self.domain_id)?;
         let listener = UdpListener::new_user_multicast(
             user_mc_port,
             &group,
@@ -296,6 +311,7 @@ impl TransportPlugin for UdpTransportPlugin {
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +320,30 @@ mod tests {
     use crate::rtps::transport::transport_config::TransportConfig;
     use crate::test_utils::unique_domain_id;
 
-    fn plugin(domain_id: u32) -> UdpTransportPlugin {
+    const DOMAIN: u32 = 229;
+
+    fn config(multicast_enabled: bool) -> UdpConfig {
+        let mut config = UdpConfig::from_property(&PropertyQosPolicy::default(), DOMAIN);
+        config.multicast_enabled = multicast_enabled;
+        config
+    }
+
+    fn create(config: UdpConfig) -> io::Result<UdpTransportPlugin> {
+        UdpTransportPlugin::new(
+            DOMAIN,
+            0,
+            "0.0.0.0".into(),
+            "0.0.0.0".into(),
+            vec!["127.0.0.1".into()],
+            config,
+        )
+    }
+
+    fn plugin(multicast_enabled: bool) -> UdpTransportPlugin {
+        create(config(multicast_enabled)).expect("udp plugin")
+    }
+
+    fn plugin_on_host_interfaces(domain_id: u32) -> UdpTransportPlugin {
         let socket = Socket::new(domain_id);
         UdpTransportPlugin::new(
             domain_id,
@@ -312,16 +351,44 @@ mod tests {
             socket.get_sender_bind_addr(),
             socket.get_sender_multicast_if_addr(None),
             socket.working_ips(),
-            UdpConfig::from_property(&PropertyQosPolicy::default()),
+            UdpConfig::from_property(&PropertyQosPolicy::default(), domain_id),
         )
         .unwrap()
     }
 
     #[test]
+    fn discovery_multicast_listener_exists_by_default() {
+        let plugin = plugin(true);
+        assert!(plugin.take_discovery_multicast_source().is_some());
+        plugin.close();
+    }
+
+    #[test]
+    fn disabling_multicast_skips_the_discovery_multicast_listener() {
+        let plugin = plugin(false);
+        assert!(plugin.take_discovery_multicast_source().is_none());
+        assert!(plugin.take_discovery_unicast_source().is_some());
+        plugin.close();
+    }
+
+    #[test]
+    fn multicast_ports_are_not_computed_when_multicast_is_off() {
+        let mut off = config(false);
+        off.port_manager.discovery_multicast_offset = 70_000;
+        off.port_manager.user_multicast_offset = 70_000;
+        create(off).expect("multicast ports are unused when multicast is off").close();
+
+        let mut on = off;
+        on.multicast_enabled = true;
+        assert!(create(on).is_err());
+    }
+
+    #[test]
     fn each_group_gets_its_own_labelled_listener() {
         let domain_id = unique_domain_id() as u32;
-        let plugin = plugin(domain_id);
-        let port = PortManager::get_user_traffic_multicast_port(domain_id) as u32;
+        let plugin = plugin_on_host_interfaces(domain_id);
+        let port =
+            plugin.port_manager.calculate_user_traffic_multicast_port(domain_id).unwrap() as u32;
         let first = Ipv4Addr::new(239, 255, 13, 1);
         let second = Ipv4Addr::new(239, 255, 13, 2);
 
@@ -349,7 +416,7 @@ mod tests {
     #[test]
     fn readers_sharing_a_group_share_one_listener() {
         let domain_id = unique_domain_id() as u32;
-        let plugin = plugin(domain_id);
+        let plugin = plugin_on_host_interfaces(domain_id);
         let group = Ipv4Addr::new(239, 255, 13, 3);
 
         plugin.ensure_user_multicast_listener(group).unwrap();
@@ -369,7 +436,7 @@ mod tests {
     #[test]
     fn a_group_that_cannot_be_joined_is_refused() {
         let domain_id = unique_domain_id() as u32;
-        let plugin = plugin(domain_id);
+        let plugin = plugin_on_host_interfaces(domain_id);
         let not_a_group = Ipv4Addr::new(10, 0, 0, 1);
 
         assert!(plugin.ensure_user_multicast_listener(not_a_group).is_err());

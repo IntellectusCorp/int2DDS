@@ -1,8 +1,9 @@
-/// XML type-representation backend (XTypes 7.3.2).
-///
-/// Emits the dialect consumed by `int2dds::config::xml::XmlTypeRegistry`, mirroring
-/// the resolved model 1:1 so the XML -> TypeObject path stays byte-identical to the
-/// IDL -> Rust -> derive path.
+//! XML type-representation backend (XTypes 7.3.2).
+//!
+//! Emits the dialect consumed by `int2dds::config::xml::XmlTypeRegistry`, mirroring
+//! the resolved model 1:1 so the XML -> TypeObject path stays byte-identical to the
+//! IDL -> Rust -> derive path.
+
 use std::collections::HashMap;
 
 use crate::naming;
@@ -182,6 +183,9 @@ impl<'a> XmlGen<'a> {
             open.push_str(" autoid=\"hash\"");
         }
         open.push('>');
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::Xml) {
+            self.line(&l);
+        }
         self.line(&open);
         self.indent += 1;
         for m in &s.members {
@@ -212,6 +216,9 @@ impl<'a> XmlGen<'a> {
         }
         if m.must_understand {
             extra.push_str(" mustUnderstand=\"true\"");
+        }
+        for l in super::render_comments(&m.comments, "", super::CommentTarget::Xml) {
+            self.line(&l);
         }
         self.emit_member_named(&m.name, &m.resolved_type, &extra)
     }
@@ -313,7 +320,7 @@ impl<'a> XmlGen<'a> {
         match key {
             ResolvedType::String { .. } => Ok("string"),
             ResolvedType::WString { .. } => Ok("wstring"),
-            ResolvedType::F32 | ResolvedType::F64 => {
+            ResolvedType::F32 | ResolvedType::F64 | ResolvedType::F128 => {
                 Err(format!("XML codegen: map key {:?} must be integral or string", key))
             }
             ResolvedType::Bool
@@ -399,6 +406,7 @@ fn scalar_name(ty: &ResolvedType) -> &'static str {
         ResolvedType::U64 => "uint64",
         ResolvedType::F32 => "float32",
         ResolvedType::F64 => "float64",
+        ResolvedType::F128 => "float128",
         ResolvedType::Char => "char8",
         ResolvedType::WChar => "char16",
         _ => "",

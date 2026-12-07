@@ -27,15 +27,18 @@ pub(crate) enum MessageType {
     P2pHeartbeat(Option<GuidPrefix>),
 
     // Discovery traffic
-    PeriodicParticipantDataMulticast(Option<Instant>, StdDuration, DomainId, Option<Arc<Vec<u8>>>),
+    PeriodicParticipantDataMulticast(Option<Instant>, StdDuration, DomainId),
     PeriodicParticipantDataUnicast(
         Option<Instant>,
         StdDuration,
         Arc<SPDPDiscoveredParticipantData>,
-        Option<Arc<Vec<u8>>>,
     ),
     PeriodicPublicationHeartbeat(Option<Instant>, StdDuration, Arc<GuidPrefix>),
     PeriodicSubscriptionHeartbeat(Option<Instant>, StdDuration, Arc<GuidPrefix>),
+    // Heartbeat of a builtin writer that has no variant of its own (TypeLookup) towards one remote.
+    PeriodicBuiltinHeartbeat(Option<Instant>, StdDuration, Arc<GuidPrefix>, EntityId),
+    SedpHistoryPush(GuidPrefix),
+    SedpPreemptiveAcknack(GuidPrefix),
     // PeriodicSedpTopicHeartbeat(Option<Instant>, StdDuration, Arc<GuidPrefix>),
     // Not used anymore since asynchronous sending can cause participant to be already removed
     // when the task is executed, so now sent synchronously via SendingTask method

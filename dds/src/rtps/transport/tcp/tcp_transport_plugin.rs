@@ -27,7 +27,8 @@ use crate::rtps::transport::tcp::framing::TcpFrameKind;
 use crate::rtps::transport::tcp::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
 use crate::rtps::transport::tcp::tcp_listener::TcpListener;
 use crate::rtps::transport::tcp::tcp_sender::TcpSender;
-use crate::rtps::transport::tcp::tls::TlsConfig;
+use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
+use crate::rtps::transport::tls::{client::TlsClient, policy::TlsPolicyHandle, TlsConfig};
 use crate::rtps::transport::{TcpConfig, TransportType};
 
 // ── TcpTransportPlugin ──────────────────────────────────────────────────
@@ -58,6 +59,8 @@ pub(crate) struct TcpTransportPlugin {
     /// Dial peers discovered at runtime that are not in `initial_peers`
     accept_undefined_peers: bool,
 
+    port_manager: PortManager,
+
     /// Addresses already named by `report_unreachable_peer`, so one
     /// misconfigured peer is reported once instead of every announcement.
     reported_unreachable: Mutex<HashSet<SocketAddr>>,
@@ -76,6 +79,12 @@ pub(crate) struct TcpTransportPlugin {
     /// Connection bookkeeping and the self-delivery queue, shared with the
     /// sender and with the stream listening task.
     shared: Arc<ConnectionRegistry>,
+
+    /// Derived from this participant's own certificate, so a peer can check the
+    /// GUID prefix against the TLS connection it arrives on.
+    identity: Option<[u8; IDENTITY_LEN]>,
+
+    tls_policy: Option<Arc<TlsPolicyHandle>>,
 }
 
 /// What TCP reports as the traffic it can absorb: the largest an SPDP
@@ -86,7 +95,7 @@ impl TcpTransportPlugin {
     pub(crate) fn new(
         domain_id: u32,
         participant_id: u32,
-        working_ip: String,
+        bind_ip: String,
         working_ips: Vec<String>,
         guid_prefix: GuidPrefix,
         tcp_config: TcpConfig,
@@ -94,7 +103,7 @@ impl TcpTransportPlugin {
         Self::new_with_tls(
             domain_id,
             participant_id,
-            working_ip,
+            bind_ip,
             working_ips,
             guid_prefix,
             None,
@@ -107,7 +116,7 @@ impl TcpTransportPlugin {
     pub(crate) fn new_with_tls(
         domain_id: u32,
         participant_id: u32,
-        working_ip: String,
+        bind_ip: String,
         working_ips: Vec<String>,
         guid_prefix: GuidPrefix,
         tls_config: Option<Arc<TlsConfig>>,
@@ -139,10 +148,16 @@ impl TcpTransportPlugin {
             ));
         }
 
-        let dial_allowed = Self::allowed_dial_addresses(&peers);
-        let dial_allowed_hosts = Self::allowed_dial_hosts(&peers);
+        let pinned = bind_ip.parse::<IpAddr>().ok().filter(|ip| !ip.is_unspecified());
+        let dial_allowed = Self::allowed_dial_addresses(&peers, pinned);
+        let dial_allowed_hosts = Self::allowed_dial_hosts(&peers, pinned);
         let announce_targets = Mutex::new(AnnounceTargets::new(
-            Self::candidates(domain_id, &peers, tcp_config.peer_search_slots),
+            Self::candidates(
+                domain_id,
+                &peers,
+                tcp_config.peer_search_slots,
+                tcp_config.port_manager,
+            ),
             Some(PEER_PRUNE_DELAY),
             Instant::now(),
         ));
@@ -161,11 +176,15 @@ impl TcpTransportPlugin {
 
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let tls_policy = tls_config.as_deref().map(TlsPolicyHandle::new).transpose()?.map(Arc::new);
+        // The prefix is bound whatever this side's verify_peer says, since the
+        // certificate goes to any peer that asks for it and that peer checks it.
+        let identity = tls_policy.as_ref().map(|policy| identity_from_cert(policy.own_leaf()));
         let (listener, participant_id) = Self::bind_listener(
             domain_id,
             participant_id,
             tuning,
-            tls_config.clone(),
+            tls_policy.clone(),
             &tcp_config,
         )?;
         let listener_port = listener.port();
@@ -176,8 +195,8 @@ impl TcpTransportPlugin {
         // Every address this participant answers on, so the sender can tell
         // a frame aimed at ourselves from one aimed at a peer.
         let mut local_ips = working_ips.clone();
-        if !local_ips.contains(&working_ip) {
-            local_ips.push(working_ip);
+        if !local_ips.contains(&bind_ip) {
+            local_ips.push(bind_ip);
         }
 
         let sender = TcpSender::new(
@@ -185,8 +204,9 @@ impl TcpTransportPlugin {
             participant_id,
             local_ips,
             listener_port,
+            pinned,
             guid_prefix,
-            tls_config,
+            tls_policy.clone().map(TlsClient::new).transpose()?,
             Arc::clone(&shared),
             &tcp_config,
             Arc::clone(&shutdown),
@@ -207,11 +227,14 @@ impl TcpTransportPlugin {
             announce_targets,
             public_address: tcp_config.public_address,
             accept_undefined_peers: tcp_config.accept_undefined_peers,
+            port_manager: tcp_config.port_manager,
             reported_unreachable: Mutex::new(HashSet::new()),
             shutdown,
             sender,
             listener: Mutex::new(Some(listener)),
             shared,
+            identity,
+            tls_policy,
         })
     }
 
@@ -229,21 +252,28 @@ impl TcpTransportPlugin {
         domain_id: u32,
         first_participant_id: u32,
         tuning: TcpSocketTuning,
-        tls_config: Option<Arc<TlsConfig>>,
+        tls_policy: Option<Arc<TlsPolicyHandle>>,
         tcp_config: &TcpConfig,
     ) -> io::Result<(TcpListener, u32)> {
-        let open = |port: u16, tls_config: Option<Arc<TlsConfig>>| {
+        let open = |port: u16, tls_policy: Option<Arc<TlsPolicyHandle>>| {
             TcpListener::new(
                 port,
                 tuning,
-                tls_config,
+                tls_policy,
                 tcp_config.tls_handshake_timeout,
                 tcp_config.first_frame_timeout,
             )
         };
 
+        let port_manager = tcp_config.port_manager;
+        let max_participant_id = port_manager.max_tcp_participant_id();
+        let (first_participant_id, last_participant_id) = match tcp_config.participant_id {
+            Some(fixed_participant_id) => (fixed_participant_id, fixed_participant_id),
+            None => (first_participant_id, max_participant_id),
+        };
+
         if let Some(port) = tcp_config.bind_port {
-            return open(port, tls_config)
+            return open(port, tls_policy)
                 .map(|listener| (listener, first_participant_id))
                 .map_err(|e| {
                     log::error!(
@@ -265,12 +295,26 @@ impl TcpTransportPlugin {
                 });
         }
 
+        if first_participant_id > max_participant_id {
+            return Err(transport_io_error(
+                TransportErrorCode::TcpBindFailed,
+                format!(
+                    "No TCP listening port left for domain {}: participant id {} is past the \
+                     domain's last slot {}",
+                    domain_id, first_participant_id, max_participant_id
+                ),
+            ));
+        }
+
         let mut last_error = None;
-        for participant_id in first_participant_id..=PortManager::MAX_TCP_PARTICIPANT_ID {
-            let port = PortManager::get_tcp_physical_port(domain_id, participant_id);
-            match open(port, tls_config.clone()) {
+        for participant_id in first_participant_id..=last_participant_id {
+            let port = port_manager.calculate_tcp_physical_port(domain_id, participant_id)?;
+            match open(port, tls_policy.clone()) {
                 Ok(listener) => return Ok((listener, participant_id)),
-                Err(e) => {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AddrInUse
+                        && tcp_config.participant_id.is_none() =>
+                {
                     debug!(
                         "[TcpTransportPlugin] Port {} taken, trying participant id {}",
                         port,
@@ -278,12 +322,30 @@ impl TcpTransportPlugin {
                     );
                     last_error = Some(e);
                 }
+                Err(e) => {
+                    log::error!(
+                        "[TcpTransportPlugin] Failed to bind TCP listener on port {} for \
+                         participant id {} (domain={}): {}",
+                        port,
+                        participant_id,
+                        domain_id,
+                        e
+                    );
+                    return Err(transport_io_error(
+                        TransportErrorCode::TcpBindFailed,
+                        format!(
+                            "Failed to bind TCP listener on port {} for participant id {} \
+                             (domain={}): {}",
+                            port, participant_id, domain_id, e
+                        ),
+                    ));
+                }
             }
         }
 
-        let last_port =
-            PortManager::get_tcp_physical_port(domain_id, PortManager::MAX_TCP_PARTICIPANT_ID);
-        let first_port = PortManager::get_tcp_physical_port(domain_id, first_participant_id);
+        let last_port = port_manager.calculate_tcp_physical_port(domain_id, last_participant_id)?;
+        let first_port =
+            port_manager.calculate_tcp_physical_port(domain_id, first_participant_id)?;
         log::error!(
             "[TcpTransportPlugin] No free TCP listening port for domain {}: ports {}..={} are \
              all in use. A domain holds at most {} participants per host; the next port belongs \
@@ -291,24 +353,18 @@ impl TcpTransportPlugin {
             domain_id,
             first_port,
             last_port,
-            PortManager::MAX_TCP_PARTICIPANT_ID + 1,
+            max_participant_id + 1,
             domain_id + 1
         );
         Err(transport_io_error(
             TransportErrorCode::TcpBindFailed,
-            match last_error {
-                Some(e) => format!(
-                    "No free TCP listening port for domain {} (tried {}..={}): {}",
-                    domain_id, first_port, last_port, e
-                ),
-                None => format!(
-                    "No TCP listening port left for domain {}: participant id {} is past the \
-                     domain's last slot {}",
-                    domain_id,
-                    first_participant_id,
-                    PortManager::MAX_TCP_PARTICIPANT_ID
-                ),
-            },
+            format!(
+                "No free TCP listening port for domain {} (tried {}..={}): {}",
+                domain_id,
+                first_port,
+                last_port,
+                last_error.map(|e| e.to_string()).unwrap_or_default()
+            ),
         ))
     }
 
@@ -345,28 +401,37 @@ impl TcpTransportPlugin {
             .collect()
     }
 
-    /// The loopback address a peer on this host is reached under, and `None` for
-    /// a peer anywhere else.
-    fn loopback_form(ip: IpAddr) -> Option<IpAddr> {
+    /// The addresses discovery may rewrite a peer on this host to: loopback, and
+    /// the pinned egress address when this host owns it. Empty for a peer anywhere
+    /// else.
+    fn same_host_forms(ip: IpAddr, pinned: Option<IpAddr>) -> Vec<IpAddr> {
         if !is_same_host(SocketAddr::new(ip, 0)) {
-            return None;
+            return Vec::new();
         }
-        Some(match ip {
+        let loopback = match ip {
             IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        })
+        };
+        std::iter::once(loopback)
+            .chain(pinned.filter(|pinned| {
+                pinned.is_ipv4() == ip.is_ipv4() && is_same_host(SocketAddr::new(*pinned, 0))
+            }))
+            .collect()
     }
 
     /// Every address an outbound dial is permitted to reach: the configured
-    /// peers, plus the loopback address discovery substitutes for the ones that
-    /// live on this host.
-    fn allowed_dial_addresses(initial_peers: &[PeerSpec]) -> Vec<SocketAddr> {
+    /// peers, plus the addresses discovery substitutes for the ones that live on
+    /// this host.
+    fn allowed_dial_addresses(
+        initial_peers: &[PeerSpec],
+        pinned: Option<IpAddr>,
+    ) -> Vec<SocketAddr> {
         let mut allowed = Vec::new();
         for peer in initial_peers {
             let Some(port) = peer.port else {
                 continue;
             };
-            let forms = std::iter::once(peer.ip).chain(Self::loopback_form(peer.ip));
+            let forms = std::iter::once(peer.ip).chain(Self::same_host_forms(peer.ip, pinned));
             for addr in forms.map(|ip| SocketAddr::new(ip, port)) {
                 if !allowed.contains(&addr) {
                     allowed.push(addr);
@@ -377,11 +442,11 @@ impl TcpTransportPlugin {
     }
 
     /// Every host an outbound dial is permitted to reach: the configured hosts,
-    /// plus the loopback address that stands for the ones living on this host.
-    fn allowed_dial_hosts(initial_peers: &[PeerSpec]) -> HashSet<IpAddr> {
+    /// plus the addresses that stand for the ones living on this host.
+    fn allowed_dial_hosts(initial_peers: &[PeerSpec], pinned: Option<IpAddr>) -> HashSet<IpAddr> {
         initial_peers
             .iter()
-            .flat_map(|peer| std::iter::once(peer.ip).chain(Self::loopback_form(peer.ip)))
+            .flat_map(|peer| std::iter::once(peer.ip).chain(Self::same_host_forms(peer.ip, pinned)))
             .collect()
     }
 
@@ -420,8 +485,13 @@ impl TcpTransportPlugin {
     /// list keeps it whatever happens. A peer named by host alone becomes one
     /// address per participant slot the configuration says a host may hold,
     /// which is guesswork the list is free to narrow down.
-    fn candidates(domain_id: u32, peers: &[PeerSpec], slots: u32) -> Vec<(SocketAddr, bool)> {
-        let slot = |index: u32| PortManager::get_tcp_physical_port(domain_id, index);
+    fn candidates(
+        domain_id: u32,
+        peers: &[PeerSpec],
+        slots: u32,
+        port_manager: PortManager,
+    ) -> Vec<(SocketAddr, bool)> {
+        let slot = |index: u32| port_manager.calculate_tcp_physical_port(domain_id, index).ok();
         peers
             .iter()
             .flat_map(|peer| {
@@ -436,9 +506,16 @@ impl TcpTransportPlugin {
     /// The block ends where the next domain's begins, so a port inside it can
     /// only ever belong to a participant of this domain.
     fn is_in_domain_block(&self, port: u16) -> bool {
-        let first = PortManager::get_tcp_physical_port(self.domain_id, 0);
-        let last =
-            PortManager::get_tcp_physical_port(self.domain_id, PortManager::MAX_TCP_PARTICIPANT_ID);
+        let Ok(first) = self.port_manager.calculate_tcp_physical_port(self.domain_id, 0) else {
+            return false;
+        };
+
+        // Slots above 65535 have no port, so the block ends at u16::MAX
+        let last = self
+            .port_manager
+            .calculate_tcp_physical_port(self.domain_id, self.port_manager.max_tcp_participant_id())
+            .unwrap_or(u16::MAX);
+
         (first..=last).contains(&port)
     }
 
@@ -509,6 +586,27 @@ impl TcpTransportPlugin {
 }
 
 impl TransportPlugin for TcpTransportPlugin {
+    fn identity_bytes(&self) -> Option<[u8; IDENTITY_LEN]> {
+        self.identity
+    }
+
+    fn tls_policy(&self) -> Option<Arc<TlsPolicyHandle>> {
+        self.tls_policy.clone()
+    }
+
+    fn reload_tls_policy(&self) -> io::Result<()> {
+        match &self.tls_policy {
+            Some(policy) => {
+                policy.reload().inspect_err(|error| {
+                    log::error!("TLS policy reload failed, the policy in force is kept: {error}");
+                })?;
+                self.sender.recheck_tls_peers(&policy.current());
+                Ok(())
+            }
+            None => Err(io::Error::new(io::ErrorKind::Unsupported, "TCP runs without TLS")),
+        }
+    }
+
     /// A frame the socket will not take is queued rather than dropped, so no
     /// amount of traffic has to be held back to keep the peer from losing it.
     /// Reporting the largest value the announcement can carry is how that is
@@ -519,6 +617,12 @@ impl TransportPlugin for TcpTransportPlugin {
     /// a send window exists to avoid.
     fn advertised_receive_buffer_size(&self) -> Option<usize> {
         Some(STREAM_UNBOUNDED_RECEIVE_BYTES)
+    }
+
+    /// Every address a discovery or user-data send reaches is confirmed into the announcement
+    /// list, and a confirmed address is announced to on every round.
+    fn announces_to_each_known_peer(&self) -> bool {
+        true
     }
 
     fn send(&self, data: &[u8], target: &SendTarget) -> io::Result<()> {
@@ -676,10 +780,10 @@ impl Drop for TcpTransportPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
 
     use crate::rtps::transport::peer_spec::DEFAULT_PARTICIPANTS_PER_HOST;
     use crate::rtps::transport::tcp::framing::{test_framed, test_message};
+    use std::sync::atomic::AtomicU32;
 
     fn take_listener(plugin: &TcpTransportPlugin) -> TcpListener {
         match plugin.take_stream_source().expect("stream source") {
@@ -714,11 +818,36 @@ mod tests {
     const BUILTIN_WRITER: u8 = 0xC2;
     const USER_WRITER: u8 = 0x02;
 
-    /// Keep domain IDs unique across tests to avoid port collisions when
-    /// the test suite runs in parallel.
+    /// The last domain whose whole TCP port block stays below 32768, where the
+    /// ephemeral port range of every supported OS starts at the earliest.
+    const LAST_TEST_DOMAIN: u32 = 100;
+
+    /// Hands consecutive tests different domains, so parallel runs never share a
+    /// port block.
     fn next_test_domain() -> u32 {
-        static NEXT: AtomicU32 = AtomicU32::new(900);
-        NEXT.fetch_add(1, Ordering::SeqCst)
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        NEXT.fetch_add(1, Ordering::SeqCst) % (LAST_TEST_DOMAIN + 1)
+    }
+
+    /// A test port inside the ephemeral range can already be held by an outgoing
+    /// connection on the CI runner, which pushes a scanning participant to the next slot.
+    #[test]
+    fn a_test_domain_keeps_its_tcp_ports_below_the_ephemeral_range() {
+        const EPHEMERAL_RANGE_START: u32 = 32768;
+        let ports = PortManager::default();
+        let port = |domain, participant_id| {
+            u32::from(ports.calculate_tcp_physical_port(domain, participant_id).unwrap())
+        };
+        let base = port(0, 0);
+        let domain = next_test_domain();
+        let last_port = base
+            + (port(1, 0) - base) * domain
+            + (port(0, 1) - base) * ports.max_tcp_participant_id();
+
+        assert!(
+            last_port < EPHEMERAL_RANGE_START,
+            "domain {domain} reaches TCP port {last_port}, inside the ephemeral range"
+        );
     }
 
     fn make_plugin(domain: u32) -> TcpTransportPlugin {
@@ -766,7 +895,7 @@ mod tests {
     fn a_same_host_peer_is_also_allowed_at_its_loopback_form() {
         let configured: SocketAddr = "127.0.0.2:8650".parse().unwrap();
 
-        let allowed = TcpTransportPlugin::allowed_dial_addresses(&[configured.into()]);
+        let allowed = TcpTransportPlugin::allowed_dial_addresses(&[configured.into()], None);
 
         assert!(allowed.contains(&configured));
         assert!(allowed.contains(&"127.0.0.1:8650".parse().unwrap()));
@@ -781,7 +910,12 @@ mod tests {
 
         assert_eq!(peers, vec![declared]);
         assert_eq!(
-            TcpTransportPlugin::candidates(0, &peers, DEFAULT_PARTICIPANTS_PER_HOST),
+            TcpTransportPlugin::candidates(
+                0,
+                &peers,
+                DEFAULT_PARTICIPANTS_PER_HOST,
+                PortManager::default()
+            ),
             vec![("192.168.0.5:7400".parse().unwrap(), true)]
         );
     }
@@ -795,14 +929,119 @@ mod tests {
             0,
             &TcpTransportPlugin::resolve_peers(&[named]),
             DEFAULT_PARTICIPANTS_PER_HOST,
+            PortManager::default(),
         );
 
         assert_eq!(candidates.len(), DEFAULT_PARTICIPANTS_PER_HOST as usize);
         assert!(candidates.iter().all(|(_, declared)| !declared), "a guess is not declared");
         assert_eq!(
             candidates[0].0,
-            format!("192.168.0.5:{}", PortManager::get_tcp_physical_port(0, 0)).parse().unwrap()
+            format!(
+                "192.168.0.5:{}",
+                PortManager::default().calculate_tcp_physical_port(0, 0).unwrap()
+            )
+            .parse()
+            .unwrap()
         );
+    }
+
+    #[test]
+    fn the_wildcard_leaves_out_slots_whose_port_exceeds_65535() {
+        let named: PeerSpec = "192.168.0.5:0".parse().unwrap();
+
+        // Domain 232: slot 67 is 65534, slot 68 would be 65536
+        let candidates = TcpTransportPlugin::candidates(
+            232,
+            &TcpTransportPlugin::resolve_peers(&[named]),
+            PortManager::default().max_tcp_participant_id() + 1,
+            PortManager::default(),
+        );
+        let ports: Vec<u16> = candidates.iter().map(|(addr, _)| addr.port()).collect();
+
+        assert_eq!(ports.len(), 68);
+        assert_eq!(ports.first(), Some(&65400));
+        assert_eq!(ports.last(), Some(&65534));
+    }
+
+    #[test]
+    fn configured_search_width_preserves_valid_and_explicit_candidates() {
+        use crate::dcps::infrastructure::qos_policy::PropertyQosPolicy;
+        use crate::rtps::transport::TransportConfig;
+
+        let wildcard: PeerSpec = "192.168.0.5:0".parse().unwrap();
+        let explicit: PeerSpec = "192.168.0.6:7400".parse().unwrap();
+        for (domain, base, requested, expected) in [
+            (0, 40000, u32::MAX, 8512),
+            (0, 40000, 2, 2),
+            (0, 65535, u32::MAX, 1),
+            (0, 65536, u32::MAX, 0),
+            (1, 40000, u32::MAX, 0),
+        ] {
+            let mut property = PropertyQosPolicy::default();
+            for (name, value) in [
+                ("int2dds.transport.port_base", base.to_string()),
+                ("int2dds.transport.domain_id_gain", u32::MAX.to_string()),
+                ("int2dds.transport.participant_id_gain", "3".to_string()),
+                ("int2dds.transport.TCPv4.peer_search_slots", requested.to_string()),
+            ] {
+                property.add_property(name, value, false);
+            }
+            let config = TcpConfig::from_property(&property, domain);
+            assert_eq!(config.peer_search_slots, expected);
+            let candidates = TcpTransportPlugin::candidates(
+                domain,
+                &[wildcard, explicit],
+                config.peer_search_slots,
+                config.port_manager,
+            );
+            assert_eq!(candidates.len(), expected as usize + 1);
+            for (id, (addr, declared)) in candidates[..expected as usize].iter().enumerate() {
+                assert_eq!(addr.port() as u32, base + 3 * id as u32);
+                assert!(!declared);
+            }
+            assert_eq!(candidates.last(), Some(&("192.168.0.6:7400".parse().unwrap(), true)));
+        }
+    }
+
+    #[test]
+    fn a_fixed_participant_id_is_not_searched_around() {
+        let domain_id = next_test_domain();
+        let searched = TcpConfig::default();
+        let fixed = TcpConfig { participant_id: Some(0), ..TcpConfig::default() };
+
+        let (first_listener, first_id) = TcpTransportPlugin::bind_listener(
+            domain_id,
+            0,
+            TcpSocketTuning::default(),
+            None,
+            &searched,
+        )
+        .expect("first listener");
+        assert_eq!(first_id, 0);
+
+        let error = match TcpTransportPlugin::bind_listener(
+            domain_id,
+            0,
+            TcpSocketTuning::default(),
+            None,
+            &fixed,
+        ) {
+            Ok(_) => panic!("a fixed participant id whose port is taken must fail"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("participant id 0"), "{error}");
+
+        let (_, second_id) = TcpTransportPlugin::bind_listener(
+            domain_id,
+            0,
+            TcpSocketTuning::default(),
+            None,
+            &searched,
+        )
+        .expect("second listener");
+        assert_eq!(second_id, 1);
+
+        drop(first_listener);
     }
 
     /// Naming one host both ways is a contradiction, and the search wins.
@@ -855,7 +1094,7 @@ mod tests {
     #[test]
     fn a_configured_host_is_dialable_across_the_whole_domain_block() {
         const DOMAIN: u32 = 3;
-        let first_slot = PortManager::get_tcp_physical_port(DOMAIN, 0);
+        let first_slot = PortManager::default().calculate_tcp_physical_port(DOMAIN, 0).unwrap();
         let cfg = TcpConfig {
             bind_port: Some(0),
             initial_peers: vec![format!("127.0.0.1:{first_slot}").parse().unwrap()],
@@ -871,10 +1110,11 @@ mod tests {
         )
         .expect("plugin creation");
 
-        let other_slot = PortManager::get_tcp_physical_port(DOMAIN, 7);
+        let other_slot = PortManager::default().calculate_tcp_physical_port(DOMAIN, 7).unwrap();
         assert!(plugin.should_dial(&format!("127.0.0.1:{other_slot}").parse().unwrap()));
 
-        let next_domain_slot = PortManager::get_tcp_physical_port(DOMAIN + 1, 0);
+        let next_domain_slot =
+            PortManager::default().calculate_tcp_physical_port(DOMAIN + 1, 0).unwrap();
         assert!(
             !plugin.should_dial(&format!("127.0.0.1:{next_domain_slot}").parse().unwrap()),
             "a port of the next domain is not this domain's to dial"
@@ -908,7 +1148,7 @@ mod tests {
         )
         .expect("plugin creation");
 
-        let slot = PortManager::get_tcp_physical_port(DOMAIN, 5);
+        let slot = PortManager::default().calculate_tcp_physical_port(DOMAIN, 5).unwrap();
         assert!(plugin.should_dial(&format!("127.0.0.1:{slot}").parse().unwrap()));
         assert!(
             !plugin.should_dial(&format!("203.0.113.7:{slot}").parse().unwrap()),
@@ -940,7 +1180,7 @@ mod tests {
         )
         .expect("plugin creation");
 
-        let slot = PortManager::get_tcp_physical_port(DOMAIN, 5);
+        let slot = PortManager::default().calculate_tcp_physical_port(DOMAIN, 5).unwrap();
         assert!(plugin.should_dial(&SocketAddr::new(own_ip, slot)), "the declared form");
         assert!(
             plugin.should_dial(&format!("127.0.0.1:{slot}").parse().unwrap()),
@@ -954,6 +1194,55 @@ mod tests {
         plugin.close();
     }
 
+    /// With egress pinned, discovery reaches a same-host peer at the pinned
+    /// address, so a peer named by loopback has to be dialable there too.
+    #[test]
+    fn a_same_host_peer_named_by_loopback_is_dialable_at_the_pinned_address() {
+        let Some(pinned) = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.ip())
+            .find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        else {
+            return;
+        };
+        let domain = next_test_domain();
+        let cfg = TcpConfig {
+            bind_port: Some(0),
+            initial_peers: vec![PeerSpec::searched(IpAddr::V4(Ipv4Addr::LOCALHOST))],
+            ..TcpConfig::default()
+        };
+        let plugin = TcpTransportPlugin::new(
+            domain,
+            0,
+            pinned.to_string(),
+            vec![pinned.to_string()],
+            [0u8; 12],
+            cfg,
+        )
+        .expect("plugin creation");
+
+        let slot = PortManager::default().calculate_tcp_physical_port(domain, 1).unwrap();
+        assert!(
+            plugin.should_dial(&SocketAddr::new(pinned, slot)),
+            "a same-host peer at the pinned address {pinned}:{slot} is refused"
+        );
+
+        plugin.close();
+    }
+
+    /// A pinned address is only checked for its form, so one this host does not
+    /// own must not open the gate to whoever holds it.
+    #[test]
+    fn a_pinned_address_this_host_does_not_own_is_not_allowed() {
+        let not_owned: IpAddr = "192.0.2.10".parse().unwrap();
+        let loopback = PeerSpec::searched(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let hosts = TcpTransportPlugin::allowed_dial_hosts(&[loopback], Some(not_owned));
+
+        assert!(!hosts.contains(&not_owned), "{hosts:?}");
+    }
+
     /// A peer on another host is never rewritten, so the gate stays exactly as
     /// the operator declared it.
     #[test]
@@ -961,7 +1250,7 @@ mod tests {
         let configured: SocketAddr = "203.0.113.7:8650".parse().unwrap();
 
         assert_eq!(
-            TcpTransportPlugin::allowed_dial_addresses(&[configured.into()]),
+            TcpTransportPlugin::allowed_dial_addresses(&[configured.into()], None),
             vec![configured]
         );
     }
@@ -1085,13 +1374,11 @@ mod tests {
     #[test]
     fn send_reaches_listener_with_mismatched_participant_id() {
         let domain = next_test_domain();
-        let recv_port: u16 = 17601;
-        let send_port: u16 = 17602;
 
         // Receiver at participant_id 1.
         let recv_cfg = TcpConfig {
-            bind_port: Some(recv_port),
-            initial_peers: vec![format!("127.0.0.1:{recv_port}").parse().unwrap()],
+            bind_port: Some(0),
+            initial_peers: vec!["127.0.0.1:1".parse().unwrap()],
             ..TcpConfig::default()
         };
         let receiver = TcpTransportPlugin::new(
@@ -1103,10 +1390,11 @@ mod tests {
             recv_cfg,
         )
         .expect("receiver");
+        let recv_port = receiver.listener_port;
 
         // Sender at participant_id 0, allowed to dial the receiver.
         let send_cfg = TcpConfig {
-            bind_port: Some(send_port),
+            bind_port: Some(0),
             initial_peers: vec![format!("127.0.0.1:{recv_port}").parse().unwrap()],
             ..TcpConfig::default()
         };
@@ -1248,5 +1536,196 @@ mod tests {
 
         sender.close();
         receiver.close();
+    }
+
+    /// The announcement is all that keeps a discovered peer from expiring this participant, so a
+    /// guessed address must be announced to on every round once a discovery send has reached it.
+    #[test]
+    fn a_peer_reached_by_a_discovery_send_is_announced_to_every_round() {
+        let domain = next_test_domain();
+        let receiver = make_scanning_plugin(domain, None).expect("receiver");
+        // The receiver is the only slot guessed, so the first round reaches it at
+        // once on a host where an empty port takes a connect timeout to fail.
+        let send_cfg = TcpConfig {
+            bind_port: Some(0),
+            initial_peers: vec!["127.0.0.1:0".parse().unwrap()],
+            peer_search_slots: 1,
+            ..TcpConfig::default()
+        };
+        let sender = TcpTransportPlugin::new(
+            domain,
+            1,
+            "127.0.0.1".to_string(),
+            vec!["127.0.0.1".to_string()],
+            [0x55; 12],
+            send_cfg,
+        )
+        .unwrap();
+
+        let mut listener = take_listener(&receiver);
+        let locator = Locator::from_tcp_v4(Ipv4Addr::LOCALHOST, receiver.listener_port as u32);
+        let announce = |payload: &[u8]| {
+            let announcement = test_message(BUILTIN_WRITER, payload);
+            sender.send(&announcement, &SendTarget::SPDPDiscovery { initial_peers: &[] }).unwrap();
+            announcement
+        };
+
+        let guessed_first = announce(b"guessed-1");
+        // A connection opened by the discovery send below would make the dial worker drop the
+        // queued first announcement.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sender.sender.connection_count() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let guessed_second = announce(b"guessed-2");
+        let discovery = test_message(BUILTIN_WRITER, b"sedp");
+        sender.send(&discovery, &SendTarget::SEDPDiscovery(&locator)).unwrap();
+        let reached_first = announce(b"reached-1");
+        let reached_second = announce(b"reached-2");
+
+        let received: Vec<Vec<u8>> =
+            pump(&mut listener, 4).into_iter().map(|(_, data)| data.to_vec()).collect();
+        let arrived = |message: &[u8]| received.contains(&test_framed(message));
+        assert!(arrived(&guessed_first), "the first round tries every guess");
+        assert!(!arrived(&guessed_second), "an unanswered guess is not asked again at once");
+        assert!(arrived(&discovery));
+        assert!(arrived(&reached_first), "a reached peer is announced to");
+        assert!(arrived(&reached_second), "and on every round, not on the aging schedule");
+
+        sender.close();
+        receiver.close();
+    }
+
+    fn make_tls_plugin(domain: u32, tls: Option<Arc<TlsConfig>>) -> TcpTransportPlugin {
+        let cfg = TcpConfig {
+            initial_peers: vec!["127.0.0.1:7400".parse().unwrap()],
+            bind_port: Some(0),
+            ..TcpConfig::default()
+        };
+        TcpTransportPlugin::new_with_tls(
+            domain,
+            0,
+            "127.0.0.1".to_string(),
+            vec!["127.0.0.1".to_string()],
+            [0u8; 12],
+            tls,
+            cfg,
+        )
+        .expect("plugin creation")
+    }
+
+    fn self_signed_tls(dir: &std::path::Path) -> Arc<TlsConfig> {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_file = dir.join("cert.pem");
+        let key_file = dir.join("key.pem");
+        std::fs::write(&cert_file, generated.cert.pem()).unwrap();
+        std::fs::write(&key_file, generated.key_pair.serialize_pem()).unwrap();
+        Arc::new(TlsConfig {
+            ca_file: cert_file.clone(),
+            cert_file,
+            key_file,
+            server_name: Some("localhost".to_string()),
+            verify_peer: true,
+            revocation: None,
+            allow_file: None,
+            deny_file: None,
+        })
+    }
+
+    #[test]
+    fn identity_bytes_come_from_the_configured_leaf_certificate() {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first_tls = self_signed_tls(first_dir.path());
+
+        let first = make_tls_plugin(next_test_domain(), Some(Arc::clone(&first_tls)));
+        let second = make_tls_plugin(next_test_domain(), Some(self_signed_tls(second_dir.path())));
+        let plain = make_tls_plugin(next_test_domain(), None);
+        let unverified_dir = tempfile::tempdir().unwrap();
+        let mut unverified_tls = (*self_signed_tls(unverified_dir.path())).clone();
+        unverified_tls.verify_peer = false;
+        let unverified_leaf = unverified_tls.load_cert_chain().unwrap().remove(0);
+        let unverified = make_tls_plugin(next_test_domain(), Some(Arc::new(unverified_tls)));
+
+        let leaf = first_tls.load_cert_chain().unwrap().remove(0);
+        assert_eq!(first.identity_bytes(), Some(identity_from_cert(&leaf)));
+        assert_ne!(first.identity_bytes(), second.identity_bytes());
+        assert_eq!(plain.identity_bytes(), None);
+        assert_eq!(unverified.identity_bytes(), Some(identity_from_cert(&unverified_leaf)));
+
+        first.close();
+        second.close();
+        plain.close();
+        unverified.close();
+    }
+
+    #[test]
+    fn identity_matches_the_certificate_presented_while_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert_for = |name: &str| {
+            rcgen::CertificateParams::new(vec![name.to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap()
+                .pem()
+        };
+        let cert_file = dir.path().join("cert.pem");
+        let key_file = dir.path().join("key.pem");
+        let (first, second) = (cert_for("first"), cert_for("second"));
+        std::fs::write(&cert_file, &first).unwrap();
+        std::fs::write(&key_file, key.serialize_pem()).unwrap();
+        let tls = Arc::new(TlsConfig {
+            ca_file: cert_file.clone(),
+            cert_file: cert_file.clone(),
+            key_file,
+            server_name: None,
+            verify_peer: true,
+            revocation: None,
+            allow_file: None,
+            deny_file: None,
+        });
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let rotation = {
+            let finished = Arc::clone(&finished);
+            let staged = dir.path().join("staged.pem");
+            std::thread::spawn(move || {
+                while !finished.load(Ordering::Relaxed) {
+                    for pem in [&first, &second] {
+                        std::fs::write(&staged, pem).unwrap();
+                        std::fs::rename(&staged, &cert_file).unwrap();
+                    }
+                }
+            })
+        };
+
+        let mut mismatches = 0;
+        for _ in 0..200 {
+            let plugin = make_tls_plugin(next_test_domain(), Some(Arc::clone(&tls)));
+            let presented = plugin.tls_policy.as_ref().unwrap().own_leaf();
+            if plugin.identity_bytes() != Some(identity_from_cert(presented)) {
+                mismatches += 1;
+            }
+            plugin.close();
+        }
+        finished.store(true, Ordering::Relaxed);
+        rotation.join().unwrap();
+
+        assert_eq!(mismatches, 0);
+    }
+
+    #[test]
+    fn only_a_tls_participant_can_reload_its_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let tls = make_tls_plugin(next_test_domain(), Some(self_signed_tls(dir.path())));
+        let plain = make_tls_plugin(next_test_domain(), None);
+
+        assert!(tls.reload_tls_policy().is_ok());
+        let error = plain.reload_tls_policy().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+        tls.close();
+        plain.close();
     }
 }

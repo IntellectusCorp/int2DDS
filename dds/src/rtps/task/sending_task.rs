@@ -103,6 +103,16 @@ impl SendingTask {
                 Ok(())
             }
 
+            MessageType::SedpHistoryPush(remote_prefix) => {
+                sedp_logic.push_sedp_history_to_participant(remote_prefix)?;
+                Ok(())
+            }
+
+            MessageType::SedpPreemptiveAcknack(remote_prefix) => {
+                sedp_logic.send_sedp_preemptive_acknacks(remote_prefix)?;
+                Ok(())
+            }
+
             MessageType::P2pHeartbeat(target_guid_prefix) => {
                 if let Some(wlp_logic) = participant.wlp_logic() {
                     wlp_logic.send_liveliness_heartbeat(false, false, None, target_guid_prefix)?;
@@ -111,15 +121,9 @@ impl SendingTask {
                 Ok(())
             }
 
-            MessageType::PeriodicParticipantDataMulticast(
-                start_time,
-                duration,
-                domain_id,
-                data,
-            ) => {
-                spdp_logic.send_periodic_participant_data_multicast(
-                    start_time, duration, domain_id, data,
-                )?;
+            MessageType::PeriodicParticipantDataMulticast(start_time, duration, domain_id) => {
+                spdp_logic
+                    .send_periodic_participant_data_multicast(start_time, duration, domain_id)?;
                 Ok(())
             }
 
@@ -127,12 +131,10 @@ impl SendingTask {
                 start_time,
                 duration,
                 spdp_discovered_participant_data,
-                data,
             ) => sedp_logic.send_periodic_participant_data_unicast(
                 start_time,
                 duration,
                 spdp_discovered_participant_data,
-                data,
             ),
 
             MessageType::PeriodicPublicationHeartbeat(start_time, duration, guid_prefix) => {
@@ -141,6 +143,16 @@ impl SendingTask {
                     duration,
                     guid_prefix,
                     EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+                )?;
+                Ok(())
+            }
+
+            MessageType::PeriodicBuiltinHeartbeat(start_time, duration, guid_prefix, writer_id) => {
+                sedp_logic.send_sedp_periodic_heartbeat_message(
+                    start_time,
+                    duration,
+                    guid_prefix,
+                    writer_id,
                 )?;
                 Ok(())
             }

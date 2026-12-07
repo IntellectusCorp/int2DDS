@@ -15,7 +15,7 @@ use crate::common::builtin::topic::subscription_builtin_topic_data::Subscription
 use crate::common::instance_handle::InstanceHandle;
 use crate::rtps::common::count_filter::should_accept_count;
 use crate::rtps::common::entity_id::EntityId;
-use crate::rtps::common::guid::{Guid, GuidPrefix};
+use crate::rtps::common::guid::{GroupDigest, Guid, GuidPrefix};
 use crate::rtps::common::locator::Locator;
 use crate::rtps::common::parameters::ParameterList;
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
@@ -26,9 +26,12 @@ use crate::rtps::entities::endpoint::Endpoint;
 use crate::rtps::entities::entity::Entity;
 use crate::rtps::entities::history::cache_change::{CacheChange, PresentationInfo};
 use crate::rtps::entities::history::history_cache::HistoryCache;
+use crate::rtps::entities::history::reader_history::CoherentSetCloseResult;
+use crate::rtps::entities::history::subscriber_history::SubscriberHistoryCache;
 use crate::rtps::entities::history::writer_history::WriterHistoryCache;
 use crate::rtps::entities::reader::{
-    FragmentInfo, Reader, ReaderCallbackLease, StatefulReader, StatelessReader, WriterProxy,
+    FragmentInfo, FragmentSet, Reader, ReaderCallbackLease, StatefulReader, StatelessReader,
+    WriterProxy,
 };
 use crate::rtps::entities::writer::reader_locator::ReaderLocator;
 use crate::rtps::entities::writer::reader_proxy::ReaderProxy;
@@ -53,6 +56,7 @@ use crate::rtps::messages::submessages::gap::Gap;
 use crate::rtps::messages::submessages::heartbeat::Heartbeat;
 use crate::rtps::messages::submessages::heartbeat_frag::HeartbeatFrag;
 use crate::rtps::messages::submessages::nack_frag::NackFrag;
+use crate::rtps::messages::submessages::{gap, heartbeat};
 use crate::rtps::task::sending_handler::{MessageType, SendingHandler};
 use crate::rtps::task::user_traffic::user_multicast_listening_task::UserMulticastListeningTask;
 use crate::rtps::task::user_traffic::user_unicast_listening_task::UserUnicastListeningTask;
@@ -66,13 +70,18 @@ use dashmap::DashMap;
 use mio::Waker;
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 
 /// How many in-progress fragmented samples a participant holds before the oldest are evicted.
 /// One entry per (writer, reader, sample), so several readers of one topic each take a slot.
 const FRAGMENT_BUFFER_LIMIT: usize = 128;
+// Bytes those buffers may reserve together; a sample whose buffers alone exceed this is refused.
+const FRAGMENT_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+// Payload one writer may pin waiting for a hole. In bytes because what it protects is the
+// allocator reuse the receive path needs, and a sample is a kilobyte or a megabyte.
+const IN_ORDER_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Everything a deferred NACK_FRAG needs to build itself, so it can be re-armed without the
 /// caller's stack.
@@ -83,8 +92,9 @@ struct NackFragRequest {
     participant: Arc<Participant>,
     reader_guid: Guid,
     remote_writer_guid: Guid,
-    /// The change the fragment numbers belong to; also keys the timer.
-    incomplete_sn: SequenceNumber,
+    /// The arming heartbeat's `last_sn`. A later sample may still be arriving, so its gaps are
+    /// not losses yet.
+    last_sn: SequenceNumber,
     /// Re-asks left before the periodic heartbeat takes over again. Bounded so a writer that
     /// has gone away, with its proxy still matched, cannot be re-asked forever.
     retries_left: u32,
@@ -98,72 +108,79 @@ impl NackFragRequest {
         TimerId::NackFrag {
             reader_entity_id: self.reader_guid.entity_id(),
             remote_writer_guid: self.remote_writer_guid,
-            sequence_number: self.incomplete_sn,
         }
     }
 
-    /// Sends the request. Returns whether fragments are still outstanding, i.e. whether a retry
-    /// is owed.
+    /// Asks for every incomplete sample up to `last_sn` not asked for within `retry_delay`.
+    /// Returns whether any is still incomplete, i.e. whether a retry is owed.
     fn fire(&self) -> bool {
-        let Ok(mut proxies) = self.writer_proxies.lock() else {
-            warn!("Failed to acquire writer_proxies lock");
-            return false;
-        };
-        let Some(proxy) =
-            proxies.iter_mut().find(|proxy| proxy.remote_writer_guid() == self.remote_writer_guid)
-        else {
-            return false;
-        };
+        let (messages, locators, outstanding) = {
+            let Ok(mut proxies) = self.writer_proxies.lock() else {
+                warn!("Failed to acquire writer_proxies lock");
+                return false;
+            };
+            let Some(proxy) = proxies
+                .iter_mut()
+                .find(|proxy| proxy.remote_writer_guid() == self.remote_writer_guid)
+            else {
+                return false;
+            };
 
-        // Recomputed rather than carried: fragments may have arrived since this was scheduled,
-        // and a retry that re-requests them would pull the whole sample down again.
-        let mut missing_fragments = proxy.get_ascending_missing_fn_list(self.incomplete_sn);
-        if missing_fragments.is_empty() {
-            return false;
-        }
-
-        // The incomplete fragmented sample is recovered by NACK_FRAG alone. Bundling an ACKNACK
-        // that also nacks this sample makes the writer resend it whole from fragment 1. All
-        // missing fragments are requested at once as 256-wide windows, not one window per round.
-        let first_nackfrag_count = proxy.nackfrag_count().wrapping_add(1);
-        let (messages, consumed_count) = match MessageCreator::create_multiple_nackfrag_msgs(
-            self.participant.guid(),
-            proxy.remote_writer_guid(),
-            self.reader_guid.entity_id(),
-            proxy.remote_writer_guid().entity_id(),
-            self.incomplete_sn,
-            &mut missing_fragments,
-            first_nackfrag_count,
-        ) {
-            Ok(result) => result,
-            Err(e) => {
-                warn!("[UserLogic] Failed to create NACK_FRAG: {:?}", e);
-                return true;
+            // Not only the oldest: under sustained loss that is the sample the writer drops
+            // next, and the newer ones would become oldest only once they too are out of reach.
+            let due = proxy.take_nackfrag_due(self.last_sn, Instant::now(), self.retry_delay);
+            let mut messages = Vec::new();
+            for sn in due {
+                // Recomputed rather than carried: fragments may have arrived since this was
+                // scheduled, and re-requesting them would pull the whole sample down again.
+                let mut missing_fragments = proxy.get_ascending_missing_fn_list(sn);
+                // The incomplete fragmented sample is recovered by NACK_FRAG alone: an ACKNACK
+                // that also nacks it would make the writer resend it whole from fragment 1.
+                let first_nackfrag_count = proxy.nackfrag_count().wrapping_add(1);
+                match MessageCreator::create_multiple_nackfrag_msgs(
+                    self.participant.guid(),
+                    proxy.remote_writer_guid(),
+                    self.reader_guid.entity_id(),
+                    proxy.remote_writer_guid().entity_id(),
+                    sn,
+                    &mut missing_fragments,
+                    first_nackfrag_count,
+                ) {
+                    Ok((sample_messages, consumed_count)) => {
+                        for _ in 0..consumed_count {
+                            proxy.increase_nackfrag_count();
+                        }
+                        messages.extend(sample_messages);
+                    }
+                    Err(e) => warn!("[UserLogic] Failed to create NACK_FRAG: {:?}", e),
+                }
             }
-        };
+            let outstanding =
+                proxy.first_incomplete_fragmented_sn(SequenceNumber::ZERO, self.last_sn).is_some();
 
-        for _ in 0..consumed_count {
-            proxy.increase_nackfrag_count();
-        }
-
-        // Same SHM > TCP > UDP priority filter as send_rtps_message_to_locators, with can_handle
-        // guarding the local-side reachability.
-        let locs: Vec<&Locator> = proxy.unicast_locator_list().iter().collect();
-        let try_kind = |is_kind: fn(&Locator) -> bool| -> Option<Vec<&Locator>> {
-            let v: Vec<&Locator> = locs
-                .iter()
-                .copied()
-                .filter(|l| is_kind(l) && self.transport.can_handle(l))
+            // Same SHM > TCP > UDP priority filter as send_rtps_message_to_locators, with
+            // can_handle guarding the local-side reachability.
+            let locs: Vec<&Locator> = proxy.unicast_locator_list().iter().collect();
+            let try_kind = |is_kind: fn(&Locator) -> bool| -> Option<Vec<&Locator>> {
+                let v: Vec<&Locator> = locs
+                    .iter()
+                    .copied()
+                    .filter(|l| is_kind(l) && self.transport.can_handle(l))
+                    .collect();
+                (!v.is_empty()).then_some(v)
+            };
+            let chosen: Vec<Locator> = try_kind(Locator::is_shm)
+                .or_else(|| try_kind(Locator::is_tcp))
+                .or_else(|| try_kind(Locator::is_udp))
+                .unwrap_or(locs)
+                .into_iter()
+                .cloned()
                 .collect();
-            (!v.is_empty()).then_some(v)
-        };
-        let chosen: Vec<&Locator> = try_kind(Locator::is_shm)
-            .or_else(|| try_kind(Locator::is_tcp))
-            .or_else(|| try_kind(Locator::is_udp))
-            .unwrap_or(locs);
+            (messages, chosen, outstanding)
+        }; // released before sending: the receive path takes this lock on every DATA_FRAG
 
         for buffer in &messages {
-            for locator in &chosen {
+            for locator in &locators {
                 match self.transport.send(buffer, &SendTarget::UserData(locator)) {
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
@@ -174,7 +191,7 @@ impl NackFragRequest {
             }
         }
 
-        true
+        outstanding
     }
 }
 
@@ -258,10 +275,6 @@ const UDP_IP_HEADER_BYTES: usize = 28;
 /// and its fixed fields (32). `data_frag_datagram_bytes_match_the_builder` pins this down.
 const DATA_FRAG_FIXED_BYTES: usize = 20 + 16 + 12 + 4 + 32;
 
-/// The same for `create_data_frag_msg_multicast`, which writes no INFO_DST.
-/// `multicast_data_frag_datagram_bytes_match_the_builder` pins this down.
-const DATA_FRAG_MULTICAST_FIXED_BYTES: usize = DATA_FRAG_FIXED_BYTES - 16;
-
 /// A piggybacked HEARTBEAT: submessage header (4) plus its fixed body (28).
 const HEARTBEAT_SUBMESSAGE_BYTES: usize = 32;
 
@@ -283,12 +296,6 @@ fn data_frag_datagram_bytes(payload_bytes: usize, with_heartbeat: bool) -> usize
         + UDP_IP_HEADER_BYTES
 }
 
-/// What one multicast DATA_FRAG datagram costs each member's receive buffer. No heartbeat is
-/// ever piggybacked on it; members get theirs over unicast.
-fn multicast_data_frag_datagram_bytes(payload_bytes: usize) -> usize {
-    DATA_FRAG_MULTICAST_FIXED_BYTES + payload_bytes.next_multiple_of(4) + UDP_IP_HEADER_BYTES
-}
-
 /// The leading part of `plan` that fits in `window_remaining` wire bytes, with the heartbeat
 /// flag moved onto the last entry kept. Returns that prefix and the bytes it costs.
 ///
@@ -308,7 +315,6 @@ fn bound_fragment_plan(
     window_remaining: usize,
     at_least_one: bool,
     with_heartbeat: bool,
-    is_multicast: bool,
 ) -> (Vec<(u32, u32, bool)>, usize) {
     let heartbeat_bytes =
         if with_heartbeat { HEARTBEAT_SUBMESSAGE_BYTES * locator_count } else { 0 };
@@ -319,12 +325,7 @@ fn bound_fragment_plan(
         let offset = (fragment_num.saturating_sub(1) as usize).saturating_mul(fragment_size);
         let payload =
             sample_size.saturating_sub(offset).min((count as usize).saturating_mul(fragment_size));
-        let cost = if is_multicast {
-            multicast_data_frag_datagram_bytes(payload)
-        } else {
-            data_frag_datagram_bytes(payload, false)
-        }
-        .saturating_mul(locator_count);
+        let cost = data_frag_datagram_bytes(payload, false).saturating_mul(locator_count);
 
         if charged + cost + heartbeat_bytes > window_remaining && !(at_least_one && kept == 0) {
             break;
@@ -393,6 +394,7 @@ fn plan_reader_proxy(
     upper_bound: Option<SequenceNumber>,
 ) -> SendPlan {
     let reliable = reader_proxy.is_reliable();
+    let reader_guid = reader_proxy.remote_reader_guid();
     let mut unsent_change_types: Vec<UnsentChangeType> = Vec::new();
 
     loop {
@@ -417,6 +419,17 @@ fn plan_reader_proxy(
         }
 
         if let Some(a_change) = history_cache.get_change(a_change_seq_num) {
+            // Directed at another reader: send nothing. Count it acknowledged when
+            // nothing older is outstanding, so it draws no heartbeat; the GAP for it
+            // rides this reader's next directed DATA.
+            if a_change.directed_to().is_some_and(|target| target != reader_guid) {
+                if reader_proxy.max_acked_sn().to_i64() >= a_change_seq_num.to_i64() - 1 {
+                    reader_proxy.acked_changes_set(a_change_seq_num);
+                }
+                reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
+                continue;
+            }
+
             // A change in a coherent set whose first sequence number was GAPped can never
             // complete on this reader; answer with GAP so no DATA references a gapped set start.
             if reader_proxy.is_change_in_gapped_coherent_set(&a_change) {
@@ -429,6 +442,21 @@ fn plan_reader_proxy(
                 continue;
             }
 
+            // The heartbeat riding this DATA covers the whole history, including
+            // changes never sent here because they were for other readers.
+            if a_change.directed_to() == Some(reader_guid) {
+                if reliable {
+                    for (start, end) in directed_elsewhere_runs(
+                        history_cache,
+                        reader_guid,
+                        reader_proxy.last_gapped_elsewhere_sn(),
+                        a_change_seq_num,
+                    ) {
+                        unsent_change_types.push(UnsentChangeType::Gap(start, end));
+                    }
+                }
+                reader_proxy.set_last_gapped_elsewhere_sn(a_change_seq_num);
+            }
             unsent_change_types.push(UnsentChangeType::Data(a_change_seq_num));
         } else {
             warn!(
@@ -468,6 +496,9 @@ fn carried_spend(spent: usize, since: Instant, now: Instant, backstop: Duration)
 /// participant owns. Without that, every send call opened a fresh full window, and the peer's
 /// socket -- which drains at the peer's pace, not ours -- saw the sum of them.
 struct SendWindows {
+    /// `INT2DDS_ENABLE_SEND_WINDOW`, read once per send. False resolves every window unbounded
+    /// and records no charge, so neither the peer's proxy list nor the shared budget is touched.
+    is_enabled: bool,
     /// This participant's own receive buffer, the fallback for a peer that does not advertise.
     own: Option<usize>,
     /// (window, bytes charged in this call) per destination, resolved on first use. The second
@@ -485,6 +516,7 @@ impl SendWindows {
         credit: Option<Arc<DashMap<GuidPrefix, SendCredit>>>,
     ) -> Self {
         Self {
+            is_enabled: crate::common::env::get_enable_send_window(),
             own: transport.advertised_receive_buffer_size(),
             state: HashMap::new(),
             credit,
@@ -504,6 +536,41 @@ impl SendWindows {
         } else {
             None
         }
+    }
+
+    /// The part of `plan` this send may put toward `dst`, charging what it keeps.
+    ///
+    /// Disabled, the plan comes back as it went in and nothing else here runs: no window is
+    /// resolved, `dst`'s proxy list is never locked and the shared budget is never written.
+    fn bound_plan_to_window(
+        &mut self,
+        participant: &Participant,
+        dst: GuidPrefix,
+        reliable: bool,
+        plan: Vec<(u32, u32, bool)>,
+        fragment_size: usize,
+        sample_size: usize,
+        locator_count: usize,
+        with_heartbeat: bool,
+    ) -> Vec<(u32, u32, bool)> {
+        if !self.is_enabled {
+            return plan;
+        }
+
+        let (remaining, untouched) = self.remaining(participant, dst, reliable);
+
+        let (bounded, charged) = bound_fragment_plan(
+            &plan,
+            fragment_size,
+            sample_size,
+            locator_count,
+            remaining,
+            untouched,
+            with_heartbeat,
+        );
+        self.charge(dst, charged, reliable);
+
+        bounded
     }
 
     /// Bytes still allowed toward `dst`, and whether nothing has gone out to it yet in this send.
@@ -528,60 +595,6 @@ impl SendWindows {
             None => charged,
         };
         (window.saturating_sub(carried), charged == 0)
-    }
-
-    /// The window one multicast datagram has to fit, over the participants behind `members`.
-    ///
-    /// The group runs at the pace of its slowest member, so the result is the smallest
-    /// remaining window -- except for members with less room than `min_datagram_bytes`. Those
-    /// are returned in `excluded` and left out of the minimum: keeping them in would hold the
-    /// whole group to one datagram per backstop period, while dropping them only costs those
-    /// members a fragment repair they already know how to ask for. The datagram still lands
-    /// in their sockets, so the caller charges them all the same.
-    ///
-    /// With every member excluded the group has no window to run on, and the `untouched` flag
-    /// is what lets a single datagram through, exactly as it does for one starved reader.
-    fn group_remaining(
-        &mut self,
-        participant: &Participant,
-        members: &[Guid],
-        min_datagram_bytes: usize,
-        reliable: bool,
-    ) -> (usize, Vec<GuidPrefix>, bool) {
-        let mut prefixes: Vec<GuidPrefix> = members.iter().map(|guid| guid.prefix()).collect();
-        prefixes.sort_unstable();
-        prefixes.dedup();
-
-        let mut min_remaining: Option<usize> = None;
-        let mut all_untouched = true;
-        let mut excluded = Vec::new();
-        for prefix in prefixes {
-            let (remaining, untouched) = self.remaining(participant, prefix, reliable);
-            if remaining < min_datagram_bytes {
-                excluded.push(prefix);
-                continue;
-            }
-            min_remaining = Some(min_remaining.map_or(remaining, |min| min.min(remaining)));
-            all_untouched &= untouched;
-        }
-
-        match min_remaining {
-            Some(min) => (min, excluded, all_untouched),
-            None => (0, excluded, true),
-        }
-    }
-
-    /// Charge one multicast datagram of `bytes` to every participant behind `members`.
-    ///
-    /// Every member's socket takes the datagram, whether or not it had room for it, so the
-    /// members `group_remaining` excluded are charged like the rest.
-    fn charge_group(&mut self, members: &[Guid], bytes: usize, reliable: bool) {
-        let mut prefixes: Vec<GuidPrefix> = members.iter().map(|guid| guid.prefix()).collect();
-        prefixes.sort_unstable();
-        prefixes.dedup();
-        for prefix in prefixes {
-            self.charge(prefix, bytes, reliable);
-        }
     }
 
     fn charge(&mut self, dst: GuidPrefix, bytes: usize, reliable: bool) {
@@ -618,40 +631,47 @@ fn send_credit_backstop() -> Duration {
 
 /// `exclude` must hold every key this call is about to write -- one DATA_FRAG fans out to one
 /// buffer per matched reader -- or an omitted key can become its own eviction victim.
+/// `held_bytes` is the running total kept beside the map, so this needs no extra shard walk.
 fn select_eviction_victims(
     buffers: &DashMap<(Guid, EntityId, SequenceNumber), FragmentBuffer>,
+    held_bytes: usize,
     max_size: usize,
+    max_bytes: usize,
+    incoming_bytes: usize,
     exclude: &[(Guid, EntityId, SequenceNumber)],
 ) -> Vec<(Guid, EntityId, SequenceNumber)> {
-    if buffers.len() <= max_size {
+    let mut count = buffers.len();
+    let mut bytes = held_bytes;
+    let over = |count: usize, bytes: usize| {
+        count > max_size || bytes.saturating_add(incoming_bytes) > max_bytes
+    };
+    if !over(count, bytes) {
         return Vec::new();
     }
-    let buffers_to_remove = buffers.len() - max_size;
 
-    let mut incomplete: Vec<_> = buffers
+    // Incomplete buffers go first, stalest first; then complete ones, oldest first.
+    let mut candidates: Vec<_> = buffers
         .iter()
-        .filter(|entry| !exclude.contains(entry.key()) && !entry.value().all_fragments_received())
-        .map(|entry| (*entry.key(), entry.value().last_updated))
+        .filter(|entry| !exclude.contains(entry.key()))
+        .map(|entry| {
+            let buffer = entry.value();
+            let complete = buffer.all_fragments_received();
+            let age = if complete { buffer.created_at } else { buffer.last_updated };
+            (complete, age, *entry.key(), buffer.total_size as usize)
+        })
         .collect();
-    incomplete.sort_by_key(|(_, last_updated)| *last_updated);
+    candidates.sort_by_key(|(complete, age, _, _)| (*complete, *age));
 
-    let mut victims: Vec<_> =
-        incomplete.into_iter().take(buffers_to_remove).map(|(key, _)| key).collect();
-
-    if victims.len() < buffers_to_remove {
-        let mut complete: Vec<_> = buffers
-            .iter()
-            .filter(|entry| {
-                !exclude.contains(entry.key()) && entry.value().all_fragments_received()
-            })
-            .map(|entry| (*entry.key(), entry.value().created_at))
-            .collect();
-        complete.sort_by_key(|(_, created_at)| *created_at);
-
-        let remaining = buffers_to_remove - victims.len();
-        victims.extend(complete.into_iter().take(remaining).map(|(key, _)| key));
+    let mut victims = Vec::new();
+    for (_, _, key, size) in candidates {
+        if !over(count, bytes) {
+            break;
+        }
+        victims.push(key);
+        count -= 1;
+        // Saturating: the relaxed counter may trail a concurrent insert or removal.
+        bytes = bytes.saturating_sub(size);
     }
-
     victims
 }
 
@@ -663,6 +683,8 @@ pub(crate) struct UserLogic {
     /// Keyed by the reader the DATA_FRAG was addressed to as well: the writer sends one copy
     /// per reader, and merging those streams completes a buffer only one of them is given.
     fragment_buffers: Arc<DashMap<(Guid, EntityId, SequenceNumber), FragmentBuffer>>,
+    // Sum of `total_size` over `fragment_buffers`, so the budget check needs no shard walk.
+    fragment_buffer_bytes: Arc<AtomicUsize>,
     /// Wire bytes charged toward each remote participant, shared by every send call so that
     /// consecutive and concurrent sends draw on one budget per peer instead of each opening a
     /// fresh window. Released when that peer answers, aged out by `SEND_CREDIT_BACKSTOP`.
@@ -685,6 +707,7 @@ impl UserLogic {
             participant: Arc::downgrade(&participant),
             transport,
             fragment_buffers: Arc::new(DashMap::new()),
+            fragment_buffer_bytes: Arc::new(AtomicUsize::new(0)),
             send_credit: Arc::new(DashMap::new()),
             unicast_listening_handle: Arc::new(Mutex::new(None)),
             unicast_listening_waker: Arc::new(OnceLock::new()),
@@ -884,6 +907,9 @@ impl UserLogic {
             group_id: EntityId,
             reliable: bool,
             requested_change_types: Vec<RequestedChangeType>,
+            // The history's bounds when the plan was read, for the heartbeat that rides the resend.
+            first_sn: SequenceNumber,
+            last_sn: SequenceNumber,
         }
 
         // LOCK ORDER: acquires `writer_cache` first, then `reader_proxies`.
@@ -946,11 +972,14 @@ impl UserLogic {
 
             reader_proxy.empty_requested_changes();
 
+            let last_sn = cache_guard.get_seq_num_max().unwrap_or(SequenceNumber::ZERO);
             SendPlan {
                 locators: reader_proxy.unicast_locator_list().to_vec(),
                 group_id: reader_proxy.remote_group_entity_id(),
                 reliable: reader_proxy.is_reliable(),
                 requested_change_types,
+                first_sn: cache_guard.get_seq_num_min().unwrap_or(last_sn),
+                last_sn,
             }
         };
 
@@ -959,7 +988,8 @@ impl UserLogic {
         }
 
         // Serialize and send outside both locks, reusing one buffer.
-        let SendPlan { locators, group_id, reliable, requested_change_types } = plan;
+        let SendPlan { locators, group_id, reliable, requested_change_types, first_sn, last_sn } =
+            plan;
         let piggyback = reliable && !stateful_writer.disable_piggyback_heartbeat();
 
         let mut send_buffer = participant
@@ -999,18 +1029,16 @@ impl UserLogic {
                 let plan = fragment_send_plan(&[(1, total_fragments)], frags_per_msg);
 
                 // Bound the resend by what this participant's receive buffer still allows.
-                let (remaining, untouched) = windows.remaining(&participant, dst_prefix, reliable);
-                let (plan, charged) = bound_fragment_plan(
-                    &plan,
+                let plan = windows.bound_plan_to_window(
+                    &participant,
+                    dst_prefix,
+                    reliable,
+                    plan,
                     a_change.fragment_size() as usize,
                     a_change.data_value().len(),
                     self.locators_to_send_to(locators.iter()).len(),
-                    remaining,
-                    untouched,
                     piggyback,
-                    false,
                 );
-                windows.charge(dst_prefix, charged, reliable);
 
                 for (fragment_num, count, is_last) in plan {
                     let Some(fragment_data) =
@@ -1021,13 +1049,25 @@ impl UserLogic {
 
                     // The heartbeat rides the last datagram of the window, not only the last of
                     // the sample: without it the reader has no trigger to ask for the rest.
+                    //
+                    // firstSN is the oldest held change, not the one resent; the reader drops
+                    // below it, including samples this same pass is still repairing.
                     let heartbeat_info = (piggyback && is_last).then(|| {
+                        let group_info = if stateful_writer.is_group_access_scope() {
+                            stateful_writer.writer_cache().lock().ok().and_then(|cache| {
+                                stateful_writer
+                                    .create_heartbeat_group_info(&cache, first_sn, last_sn)
+                            })
+                        } else {
+                            None
+                        };
                         (
                             stateful_writer.heartbeat_count(),
-                            requested_change_sn,
-                            requested_change_sn,
+                            first_sn,
+                            last_sn,
                             false, // final_flag
                             false, // liveliness_flag = false for retransmission
+                            group_info,
                         )
                     });
 
@@ -1086,12 +1126,29 @@ impl UserLogic {
             .release(send_buffer);
 
         if !gap_list.is_empty() {
+            // One range serves every window the gap list is split into: a later window starts
+            // at a higher sequence number, so the bound taken from the lowest one holds there.
+            let group_info = gap_list.iter().min().and_then(|lowest_gapped_sn| {
+                if !stateful_writer.is_group_access_scope() {
+                    return None;
+                }
+
+                let writer_cache = stateful_writer.writer_cache();
+                let history_cache = writer_cache.lock().ok()?;
+                stateful_writer.create_gap_group_info(
+                    &history_cache,
+                    *lowest_gapped_sn,
+                    *lowest_gapped_sn,
+                )
+            });
+
             let buffer_list = MessageCreator::create_multiple_gap_msgs(
                 writer.guid(),
                 remote_reader_guid,
                 group_id,
                 writer.endpoint_id(),
                 &mut gap_list,
+                group_info,
             )
             .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
 
@@ -1147,6 +1204,8 @@ impl UserLogic {
                 "Writer cache should not be empty while sending DATA_FRAG",
             )
         })?;
+        // firstSN is the oldest held change, not the repaired one; the reader drops below it.
+        let first_sn = history_cache_guard.get_seq_num_min().unwrap_or(last_sn);
 
         // Kept apart from `piggyback`: a reliable reader with piggyback disabled still answers
         // off the periodic heartbeat, so its charge is still releasable.
@@ -1196,24 +1255,34 @@ impl UserLogic {
 
             // A request larger than one window is served as far as the window reaches; the rest
             // is dropped, and the reader re-asks once this window's heartbeat arrives.
-            let (remaining, untouched) = windows.remaining(&participant, dst_prefix, reliable);
-            let (plan, charged) = bound_fragment_plan(
-                &plan,
+            let plan = windows.bound_plan_to_window(
+                &participant,
+                dst_prefix,
+                reliable,
+                plan,
                 change.fragment_size() as usize,
                 change.data_value().len(),
                 locator_count,
-                remaining,
-                untouched,
                 piggyback,
-                false,
             );
-            windows.charge(dst_prefix, charged, reliable);
 
             for (fragment_num, count, is_last) in plan {
                 // The heartbeat rides the last datagram of the window, so the reader always has
                 // a trigger for the next NACK_FRAG.
-                let heartbeat_info = (piggyback && is_last)
-                    .then(|| (stateful_writer.heartbeat_count(), writer_sn, last_sn, false, false));
+                let heartbeat_info = (piggyback && is_last).then(|| {
+                    (
+                        stateful_writer.heartbeat_count(),
+                        first_sn,
+                        last_sn,
+                        false,
+                        false,
+                        stateful_writer.create_heartbeat_group_info(
+                            &history_cache_guard,
+                            first_sn,
+                            last_sn,
+                        ),
+                    )
+                });
 
                 if self.send_data_frag_to_reader_proxy(
                     &change,
@@ -1282,6 +1351,7 @@ impl UserLogic {
                         writer.endpoint_id(),
                         start,
                         end,
+                        writer.create_gap_group_info(history_cache, start, end),
                     ) {
                         Ok(buffer) => {
                             if let Err(e) =
@@ -1321,19 +1391,16 @@ impl UserLogic {
 
                         // Bound the burst by this participant's receive buffer; what is left
                         // over is dropped and re-requested off the window's heartbeat.
-                        let (remaining, untouched) =
-                            windows.remaining(&participant, reader_guid.prefix(), reliable);
-                        let (plan, charged) = bound_fragment_plan(
-                            &plan,
+                        let plan = windows.bound_plan_to_window(
+                            participant,
+                            reader_guid.prefix(),
+                            reliable,
+                            plan,
                             a_change.fragment_size() as usize,
                             a_change.data_value().len(),
                             self.locators_to_send_to(locators.iter()).len(),
-                            remaining,
-                            untouched,
                             reliable && piggyback,
-                            false,
                         );
-                        windows.charge(reader_guid.prefix(), charged, reliable);
 
                         for (fragment_num, count, is_last) in plan {
                             let Some(fragment_data) =
@@ -1345,7 +1412,18 @@ impl UserLogic {
                             // The heartbeat rides the last datagram of the window, not only
                             // the last of the sample, or the reader has no trigger to re-ask.
                             let heartbeat_info = if reliable && piggyback && is_last {
-                                Some((writer.heartbeat_count(), first_sn, last_sn, false, false))
+                                Some((
+                                    writer.heartbeat_count(),
+                                    first_sn,
+                                    last_sn,
+                                    false,
+                                    false,
+                                    writer.create_heartbeat_group_info(
+                                        history_cache,
+                                        first_sn,
+                                        last_sn,
+                                    ),
+                                ))
                             } else {
                                 None
                             };
@@ -1379,7 +1457,18 @@ impl UserLogic {
                         }
                     } else {
                         let heartbeat_info = if reliable && piggyback {
-                            Some((writer.heartbeat_count(), first_sn, last_sn, false, false))
+                            Some((
+                                writer.heartbeat_count(),
+                                first_sn,
+                                last_sn,
+                                false,
+                                false,
+                                writer.create_heartbeat_group_info(
+                                    history_cache,
+                                    first_sn,
+                                    last_sn,
+                                ),
+                            ))
                         } else {
                             None
                         };
@@ -1447,23 +1536,6 @@ impl UserLogic {
             max_message_size,
         )?);
 
-        // The window's charge is released by an ACKNACK, which only a reliable member sends. A
-        // group with a best-effort member keeps the per-call accounting so that member's share
-        // does not sit unreleased on the shared budget.
-        let group_reliable = {
-            let reader_proxies_lock = writer.reader_proxies();
-            let reader_proxies = reader_proxies_lock.lock().map_err(|_| {
-                RtpsError::new(
-                    RtpsErrorCode::LockError,
-                    "[Data] Failed to acquire reader proxies lock",
-                )
-            })?;
-            reader_proxies
-                .iter()
-                .filter(|rp| member_guids.contains(&rp.remote_reader_guid()))
-                .all(|rp| rp.is_reliable())
-        };
-
         let mut group_sent_sn = group_start;
         while let Some(change) = history_cache.next_change_after(group_sent_sn) {
             let change_sn = change.sequence_number();
@@ -1491,34 +1563,9 @@ impl UserLogic {
             }
 
             if change.is_fragmented() {
-                let fragment_size = change.fragment_size() as usize;
-                let sample_size = change.data_value().len();
                 let frags_per_msg: NonZeroU32 =
                     change.fragments_per_submessage(max_message_size).into();
                 let plan = fragment_send_plan(&[(1, change.total_fragments())], frags_per_msg);
-
-                // Bound the burst by the slowest member that can still take a datagram; what
-                // is left over is dropped and re-asked off the unicast heartbeats that follow.
-                let first_datagram_bytes = multicast_data_frag_datagram_bytes(
-                    (frags_per_msg.get() as usize).saturating_mul(fragment_size).min(sample_size),
-                );
-                let (remaining, _excluded, untouched) = windows.group_remaining(
-                    participant,
-                    member_guids,
-                    first_datagram_bytes,
-                    group_reliable,
-                );
-                let (plan, charged) = bound_fragment_plan(
-                    &plan,
-                    fragment_size,
-                    sample_size,
-                    1,
-                    remaining,
-                    untouched,
-                    false,
-                    true,
-                );
-                windows.charge_group(member_guids, charged, group_reliable);
 
                 self.send_data_frag_to_group(
                     &change,
@@ -1680,6 +1727,7 @@ impl UserLogic {
                     last_sn,
                     false,
                     false,
+                    writer.create_heartbeat_group_info(history_cache, first_sn, last_sn),
                 ) else {
                     warn!("[Data] Failed to build HEARTBEAT for a multicast group member");
                     continue;
@@ -1701,11 +1749,13 @@ impl UserLogic {
         };
 
         for (dst_prefix, locators, buffer) in heartbeats {
-            windows.charge(
-                dst_prefix,
-                (buffer.len() + UDP_IP_HEADER_BYTES).saturating_mul(locators.len()),
-                true,
-            );
+            if windows.is_enabled {
+                windows.charge(
+                    dst_prefix,
+                    (buffer.len() + UDP_IP_HEADER_BYTES).saturating_mul(locators.len()),
+                    true,
+                );
+            }
             if let Err(e) = self.send_rtps_message_to_locators(locators.iter(), &buffer) {
                 warn!("[Data] Failed to send HEARTBEAT to a multicast group member: {:?}", e);
             }
@@ -1922,19 +1972,16 @@ impl UserLogic {
                 // Bound the burst by this participant's receive buffer; the fragments beyond
                 // the window are dropped, and the reader asks for them off the heartbeat below.
                 let is_reliable_batch = members.iter().any(|(_, plan)| plan.reliable);
-                let (remaining, untouched) =
-                    windows.remaining(&participant, dst_prefix, is_reliable_batch);
-                let (plan, charged) = bound_fragment_plan(
-                    &plan,
+                let plan = windows.bound_plan_to_window(
+                    &participant,
+                    dst_prefix,
+                    is_reliable_batch,
+                    plan,
                     a_change.fragment_size() as usize,
                     a_change.data_value().len(),
                     self.locators_to_send_to(locators.iter()).len(),
-                    remaining,
-                    untouched,
                     is_piggyback_wanted,
-                    false,
                 );
-                windows.charge(dst_prefix, charged, is_reliable_batch);
 
                 for (fragment_num, count, is_last) in plan {
                     let Some(fragment_data) =
@@ -1945,13 +1992,16 @@ impl UserLogic {
 
                     // The heartbeat rides the last datagram of the window, not only the last of
                     // the sample: without it the reader has no trigger to ask for the rest.
-                    let heartbeat_info = (is_piggyback_wanted && is_last).then_some((
-                        heartbeat_count,
-                        first,
-                        last,
-                        false,
-                        false,
-                    ));
+                    let heartbeat_info = (is_piggyback_wanted && is_last).then(|| {
+                        (
+                            heartbeat_count,
+                            first,
+                            last,
+                            false,
+                            false,
+                            writer.create_heartbeat_group_info(history_cache, first, last),
+                        )
+                    });
 
                     if MessageCreator::create_data_frag_msg(
                         &a_change,
@@ -1989,8 +2039,16 @@ impl UserLogic {
 
             let is_piggyback_wanted =
                 members.iter().any(|(_, plan)| plan.reliable && plan.piggyback);
-            let heartbeat_info =
-                is_piggyback_wanted.then_some((heartbeat_count, first, last, false, false));
+            let heartbeat_info = is_piggyback_wanted.then(|| {
+                (
+                    heartbeat_count,
+                    first,
+                    last,
+                    false,
+                    false,
+                    writer.create_heartbeat_group_info(history_cache, first, last),
+                )
+            });
 
             debug!(
                 "[Data] Batched DATA sn={} to {} readers behind one participant",
@@ -2369,7 +2427,14 @@ impl UserLogic {
         writer_id: EntityId,
         fragment_num: u32,
         fragments_in_submessage: u16,
-        heartbeat_info: Option<(u32, SequenceNumber, SequenceNumber, bool, bool)>,
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
         timestamp: DateTime<Utc>,
         send_buffer: &mut Vec<u8>,
     ) -> bool {
@@ -2511,16 +2576,19 @@ impl UserLogic {
         // Send heartbeat once per participant
         for (target_participant_prefix, locators) in participant_locators.iter() {
             let highest_sn = history_cache.highest_sn();
+            let first_sn = history_cache.get_seq_num_min().unwrap_or(highest_sn + 1);
+            let last_sn = history_cache.get_seq_num_max().unwrap_or(highest_sn);
             let buffer = MessageCreator::create_heartbeat_message(
                 writer.guid().prefix(),
                 *target_participant_prefix,
                 writer.heartbeat_count(),
                 EntityId::UNKNOWN, // This ensures all readers in the participant receive the heartbeat
                 writer.endpoint_id(),
-                history_cache.get_seq_num_min().unwrap_or(highest_sn + 1),
-                history_cache.get_seq_num_max().unwrap_or(highest_sn),
+                first_sn,
+                last_sn,
                 false,
                 false,
+                writer.create_heartbeat_group_info(&history_cache, first_sn, last_sn),
             );
 
             if let Ok(buf) = buffer {
@@ -2599,6 +2667,8 @@ impl UserLogic {
         }
 
         let highest_sn = history_cache.highest_sn();
+        let first_sn = history_cache.get_seq_num_min().unwrap_or(highest_sn + 1);
+        let last_sn = history_cache.get_seq_num_max().unwrap_or(highest_sn);
 
         let buffer = MessageCreator::create_heartbeat_message(
             writer.guid().prefix(),
@@ -2606,10 +2676,11 @@ impl UserLogic {
             writer.heartbeat_count(),
             reader_proxy.remote_group_entity_id(),
             writer.endpoint_id(),
-            history_cache.get_seq_num_min().unwrap_or(highest_sn + 1),
-            history_cache.get_seq_num_max().unwrap_or(highest_sn),
+            first_sn,
+            last_sn,
             false,
             false,
+            writer.create_heartbeat_group_info(history_cache, first_sn, last_sn),
         );
 
         if let Ok(buf) = buffer {
@@ -2639,6 +2710,7 @@ impl UserLogic {
                     writer.endpoint_id(),
                     min_sn,
                     last_irrelevant,
+                    writer.create_gap_group_info(history_cache, min_sn, last_irrelevant),
                 )?;
             }
         }
@@ -2653,6 +2725,7 @@ impl UserLogic {
         writer_entity_id: EntityId,
         gap_start: SequenceNumber,
         gap_end: SequenceNumber,
+        group_info: Option<gap::GroupInfo>,
     ) -> RtpsResult<()> {
         let buffer = MessageCreator::create_gap_msg_consecutive(
             local_guid,
@@ -2661,6 +2734,7 @@ impl UserLogic {
             writer_entity_id,
             gap_start,
             gap_end,
+            group_info,
         )
         .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
 
@@ -2932,6 +3006,8 @@ impl UserLogic {
                         writer_proxy.expected_sn()
                     );
                     writer_proxy.add_buffered_change(change);
+                    let released = writer_proxy.give_up_oldest_hole_if_full(IN_ORDER_BUFFER_BYTES);
+                    change_to_add.extend(released);
                 }
             }
         } else if let Some(stateless_reader) = reader.as_any().downcast_ref::<StatelessReader>() {
@@ -2967,7 +3043,9 @@ impl UserLogic {
         changes: Vec<CacheChange>,
     ) -> RtpsResult<()> {
         for change in changes.into_iter() {
-            Self::deliver_change(reader, change);
+            if let Err(error) = self.deliver_change(reader, change) {
+                debug!("Delivering a change to reader {} failed: {}", reader.guid(), error);
+            }
         }
 
         Ok(())
@@ -2975,17 +3053,270 @@ impl UserLogic {
 
     // Add a change to the reader cache and notify every change it makes available:
     // none when held (TIME_BASED_FILTER) or buffered, several when a coherent set closes.
-    fn deliver_change(reader: &dyn Reader, change: CacheChange) {
-        let reader_cache = reader.reader_cache();
-        let mut res: Option<RtpsResult<Vec<Arc<CacheChange>>>> = None;
-        if let Ok(mut cache_guard) = reader_cache.lock() {
-            res = Some(cache_guard.add_change(change, true));
-        }
-        if let Some(Ok(changes)) = res {
-            for change in changes {
-                reader.on_change(change);
+    fn deliver_change(&self, reader: &dyn Reader, change: CacheChange) -> RtpsResult<()> {
+        if change.is_end_coherent_set() {
+            if let Some(group_coherent_set) = change.presentation_info().group_coherent_set {
+                return self.deliver_end_coherent_set(reader, change, group_coherent_set);
             }
         }
+
+        // A sample without a group sequence number has no group position and is stored as under
+        // TOPIC access scope.
+        let has_group_seq_num = change.presentation_info().group_seq_num.is_some();
+        let subscriber_history_cache = reader
+            .as_any()
+            .downcast_ref::<StatefulReader>()
+            .and_then(StatefulReader::subscriber_history_cache)
+            .filter(|_| has_group_seq_num);
+
+        let reader_cache = reader.reader_cache();
+        let mut cache_guard = reader_cache
+            .lock()
+            .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+        match subscriber_history_cache {
+            // Not GROUP access scope. Stored right here.
+            None => {
+                let committed = cache_guard.add_change(change, true)?;
+                drop(cache_guard);
+
+                for change in committed {
+                    reader.on_change(change);
+                }
+            }
+            // GROUP access scope. Handed to the Subscriber HistoryCache, stored once the gate
+            // releases it.
+            Some(subscriber_history_cache) => {
+                let prepared = cache_guard.prepare_changes_to_commit(change, true);
+                drop(cache_guard);
+
+                // One lock over the hand-off, the gate and the storing, so no event slips in
+                // between them.
+                let reader_id = reader.guid().entity_id();
+                let mut subscriber_history_cache = subscriber_history_cache
+                    .lock()
+                    .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+                // A rejected sample is dropped on its own. The rest of the batch and the gate
+                // still run.
+                for (change, apply_filter) in prepared {
+                    let _ = subscriber_history_cache.add_change(reader_id, change, apply_filter);
+                }
+
+                let released = subscriber_history_cache.flush_pending_changes();
+                let participant = self.get_upgraded_participant()?;
+                let available = participant.commit_released_samples(released)?;
+                drop(subscriber_history_cache);
+
+                participant.notify_available_changes(available);
+            }
+        }
+
+        Ok(())
+    }
+
+    // Close this writer's portion of a group coherent set. The marker is a group boundary and is
+    // never stored: a complete portion is committed, an incomplete one takes its set down.
+    fn deliver_end_coherent_set(
+        &self,
+        reader: &dyn Reader,
+        marker: CacheChange,
+        group_coherent_set: SequenceNumber,
+    ) -> RtpsResult<()> {
+        // A marker without a group sequence number closes the set as under TOPIC access scope.
+        let has_group_seq_num = marker.presentation_info().group_seq_num.is_some();
+        let subscriber_history_cache = reader
+            .as_any()
+            .downcast_ref::<StatefulReader>()
+            .and_then(StatefulReader::subscriber_history_cache)
+            .filter(|_| has_group_seq_num);
+
+        let reader_cache = reader.reader_cache();
+        let mut cache_guard = reader_cache
+            .lock()
+            .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+        let closed_result =
+            cache_guard.close_and_take_coherent_set(marker.writer_guid(), marker.sequence_number());
+
+        if matches!(closed_result, CoherentSetCloseResult::Incomplete) {
+            drop(cache_guard);
+
+            debug!(
+                "[UserLogic] Reader {} discarded its portion of group coherent set {}",
+                reader.guid(),
+                group_coherent_set.to_i64()
+            );
+
+            // Outside GROUP access scope this writer's portion was the whole set, so dropping
+            // it is all there is to do.
+            let Some(subscriber_history_cache) = subscriber_history_cache else {
+                return Ok(());
+            };
+
+            return self.discard_group_coherent_set(
+                subscriber_history_cache,
+                &marker,
+                group_coherent_set,
+            );
+        }
+
+        let members = closed_result.into_complete_members();
+
+        // Outside GROUP access scope this writer's portion is the whole set, so it is stored here.
+        let Some(subscriber_history_cache) = subscriber_history_cache else {
+            let members = members.into_iter().map(|member| (member, false)).collect::<Vec<_>>();
+            let committed = cache_guard.commit_changes_to_datareader_cache(members)?;
+            drop(cache_guard);
+
+            for change in committed {
+                reader.on_change(change);
+            }
+
+            return Ok(());
+        };
+        drop(cache_guard);
+
+        // One lock over the hand-off, the gate and the storing, so no event slips in between
+        // them.
+        let reader_id = reader.guid().entity_id();
+        let mut subscriber_history_cache = subscriber_history_cache
+            .lock()
+            .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+        // The portion joins the group order under its own positions, and the marker takes the
+        // position the set ends at. A rejected one is dropped on its own.
+        for member in members {
+            let _ = subscriber_history_cache.add_change(reader_id, member, false);
+        }
+        let _ = subscriber_history_cache.add_change(reader_id, marker, false);
+
+        let released = subscriber_history_cache.flush_pending_changes();
+        let participant = self.get_upgraded_participant()?;
+        let available = participant.commit_released_samples(released)?;
+        drop(subscriber_history_cache);
+
+        participant.notify_available_changes(available);
+
+        Ok(())
+    }
+
+    // Hands a group coherent set no reader can complete to the group cursor and stores whatever
+    // the jump releases.
+    fn discard_group_coherent_set(
+        &self,
+        subscriber_history_cache: &Arc<Mutex<SubscriberHistoryCache>>,
+        marker: &CacheChange,
+        group_coherent_set: SequenceNumber,
+    ) -> RtpsResult<()> {
+        let Some(end_group_seq_num) = marker.presentation_info().group_seq_num else {
+            return Err(RtpsError::new(
+                RtpsErrorCode::GroupSequenceNumberNotSet,
+                format!(
+                    "End Coherent Set of group coherent set {} from writer {} carries no group \
+                     sequence number",
+                    group_coherent_set.to_i64(),
+                    marker.writer_guid()
+                ),
+            ));
+        };
+
+        let mut subscriber_history_cache = subscriber_history_cache
+            .lock()
+            .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+        subscriber_history_cache.discard_group_coherent_set(
+            marker.writer_guid(),
+            group_coherent_set,
+            end_group_seq_num,
+        )?;
+
+        // Jumping the cursor past the set can let the samples written after it through.
+        let released = subscriber_history_cache.flush_pending_changes();
+        let participant = self.get_upgraded_participant()?;
+        let available = participant.commit_released_samples(released)?;
+        drop(subscriber_history_cache);
+
+        participant.notify_available_changes(available);
+
+        Ok(())
+    }
+
+    // The Subscriber HistoryCaches behind these readers, each once. Readers of one Subscriber
+    // share one cache, and a reader outside GROUP access scope has none.
+    fn get_subscriber_history_caches(
+        readers: &[ReaderCallbackLease],
+    ) -> Vec<Arc<Mutex<SubscriberHistoryCache>>> {
+        let mut caches: Vec<Arc<Mutex<SubscriberHistoryCache>>> = Vec::new();
+
+        for reader in readers {
+            let Some(cache) = reader
+                .as_any()
+                .downcast_ref::<StatefulReader>()
+                .and_then(StatefulReader::subscriber_history_cache)
+            else {
+                continue;
+            };
+
+            if !caches.iter().any(|known| Arc::ptr_eq(known, cache)) {
+                caches.push(Arc::clone(cache));
+            }
+        }
+
+        caches
+    }
+
+    // Records a writer's Heartbeat group info in each Subscriber HistoryCache and commits whatever
+    // the gate releases on it.
+    fn record_heartbeat_group_info_and_flush(
+        &self,
+        subscriber_history_caches: &[Arc<Mutex<SubscriberHistoryCache>>],
+        remote_writer_guid: Guid,
+        group_info: heartbeat::GroupInfo,
+    ) -> RtpsResult<()> {
+        for subscriber_history_cache in subscriber_history_caches {
+            let mut cache = subscriber_history_cache
+                .lock()
+                .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+            cache.record_heartbeat_group_info(remote_writer_guid, group_info)?;
+
+            let released = cache.flush_pending_changes();
+            let participant = self.get_upgraded_participant()?;
+            let available = participant.commit_released_samples(released)?;
+            drop(cache);
+
+            participant.notify_available_changes(available);
+        }
+
+        Ok(())
+    }
+
+    // Records a writer's Gap group info in each Subscriber HistoryCache and commits whatever the
+    // gate releases on it.
+    fn record_gap_group_info_and_flush(
+        &self,
+        subscriber_history_caches: &[Arc<Mutex<SubscriberHistoryCache>>],
+        remote_writer_guid: Guid,
+        group_info: gap::GroupInfo,
+        filtered_count: Option<i64>,
+    ) -> RtpsResult<()> {
+        for subscriber_history_cache in subscriber_history_caches {
+            let mut cache = subscriber_history_cache
+                .lock()
+                .map_err(|e| RtpsError::new(RtpsErrorCode::LockError, e.to_string()))?;
+
+            cache.record_gap_group_info(remote_writer_guid, group_info, filtered_count)?;
+
+            let released = cache.flush_pending_changes();
+            let participant = self.get_upgraded_participant()?;
+            let available = participant.commit_released_samples(released)?;
+            drop(cache);
+
+            participant.notify_available_changes(available);
+        }
+
+        Ok(())
     }
 }
 
@@ -3018,19 +3349,91 @@ impl UserLogic {
         Ok(())
     }
 
+    /// Evict old reassembly buffers once over the count cap or byte budget, sparing this sample.
+    /// Called only when a DATA_FRAG opens a new buffer: `len` read-locks every shard.
+    fn evict_fragment_buffers_if_full(
+        &self,
+        writer_guid: Guid,
+        matched_readers: &[ReaderCallbackLease],
+        sn: SequenceNumber,
+        incoming_bytes: usize,
+    ) {
+        let held_bytes = self.fragment_buffer_bytes.load(Ordering::Relaxed);
+        if self.fragment_buffers.len() <= FRAGMENT_BUFFER_LIMIT
+            && held_bytes.saturating_add(incoming_bytes) <= FRAGMENT_BUFFER_BYTES
+        {
+            return;
+        }
+        debug!(
+            "[UserLogic] Fragment buffers over budget ({} buffers, {} bytes held, {} incoming), cleaning up old buffers.",
+            self.fragment_buffers.len(),
+            held_bytes,
+            incoming_bytes
+        );
+        // This datagram writes one key per matched reader; excluding all of them is what stops
+        // the arriving fragment from evicting its own buffer.
+        let arriving_keys: Vec<(Guid, EntityId, SequenceNumber)> = matched_readers
+            .iter()
+            .map(|reader| (writer_guid, reader.guid().entity_id(), sn))
+            .collect();
+        for (evicted_writer_guid, evicted_reader_id, evicted_sn) in self
+            .cleanup_old_fragment_buffers(
+                FRAGMENT_BUFFER_LIMIT,
+                FRAGMENT_BUFFER_BYTES,
+                incoming_bytes,
+                &arriving_keys,
+            )
+        {
+            // The bytes are gone, so the ledger must stop claiming them. The key names the
+            // one reader that lost them; every other reader's buffer is still whole.
+            let Ok(readers) = self.get_matched_readers(evicted_writer_guid, evicted_reader_id)
+            else {
+                continue;
+            };
+            for reader in readers {
+                let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() else {
+                    continue;
+                };
+                let writer_proxies = stateful_reader.writer_proxies();
+                let Ok(mut matched_writers) = writer_proxies.lock() else {
+                    continue;
+                };
+                if let Some(writer_proxy) = matched_writers
+                    .iter_mut()
+                    .find(|proxy| proxy.remote_writer_guid() == evicted_writer_guid)
+                {
+                    // A complete ledger means the sample was already delivered and a late
+                    // repair merely recreated the buffer. Only a stranded one is retracted.
+                    if !writer_proxy.all_fragments_received(evicted_sn) {
+                        writer_proxy.forget_fragments(evicted_sn);
+                    }
+                }
+            }
+        }
+    }
+
     /// Evicts buffers over the cap and returns the keys removed, so the caller can retract the
     /// arrival record the evicted key's reader holds. `exclude` is forwarded unchanged to
     /// `select_eviction_victims`.
     fn cleanup_old_fragment_buffers(
         &self,
         max_size: usize,
+        max_bytes: usize,
+        incoming_bytes: usize,
         exclude: &[(Guid, EntityId, SequenceNumber)],
     ) -> Vec<(Guid, EntityId, SequenceNumber)> {
-        let victims = select_eviction_victims(&self.fragment_buffers, max_size, exclude);
+        let victims = select_eviction_victims(
+            &self.fragment_buffers,
+            self.fragment_buffer_bytes.load(Ordering::Relaxed),
+            max_size,
+            max_bytes,
+            incoming_bytes,
+            exclude,
+        );
 
         let mut evicted = Vec::new();
         for key in &victims {
-            let Some((_, removed_buffer)) = self.fragment_buffers.remove(key) else {
+            let Some(removed_buffer) = self.remove_fragment_buffer(key) else {
                 continue;
             };
             if removed_buffer.all_fragments_received() {
@@ -3095,13 +3498,68 @@ impl UserLogic {
     /// removed: it can never complete these, and `get_matched_readers` will not find it again,
     /// so nothing but this would ever reclaim them.
     pub(crate) fn forget_fragment_buffers_for_reader(&self, reader_id: EntityId) {
-        self.fragment_buffers.retain(|key, _| key.1 != reader_id);
+        self.retain_fragment_buffers(|key| key.1 != reader_id);
     }
 
     /// Drop every reassembly buffer waiting on `writer_guid`. Called when that writer is
     /// unmatched: it will send no further DATA_FRAG, so nothing but this would ever reclaim them.
     pub(crate) fn forget_fragment_buffers_for_writer(&self, writer_guid: Guid) {
-        self.fragment_buffers.retain(|key, _| key.0 != writer_guid);
+        self.retain_fragment_buffers(|key| key.0 != writer_guid);
+    }
+
+    /// Bytes `writer_guid`'s sample holds once every reader matched to it opens a buffer.
+    /// Counts all of them even for a directed repair, or repairs addressed one reader at a
+    /// time would slip a sample past the budget.
+    fn fragment_sample_footprint(
+        &self,
+        writer_guid: Guid,
+        addressed_reader_id: EntityId,
+        addressed_readers: usize,
+        total_size: u32,
+    ) -> RtpsResult<usize> {
+        let readers = if addressed_reader_id == EntityId::UNKNOWN {
+            addressed_readers
+        } else {
+            self.get_upgraded_participant()?
+                .find_reader_callback_leases_matched_with_remote_writer(writer_guid)?
+                .len()
+                .max(addressed_readers)
+        };
+        Ok((total_size as usize).saturating_mul(readers))
+    }
+
+    // The only ways buffers enter or leave the map, so `fragment_buffer_bytes` stays exact.
+    fn insert_fragment_buffer(
+        &self,
+        key: (Guid, EntityId, SequenceNumber),
+        buffer: FragmentBuffer,
+    ) -> dashmap::mapref::one::RefMut<'_, (Guid, EntityId, SequenceNumber), FragmentBuffer> {
+        match self.fragment_buffers.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.into_ref(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                self.fragment_buffer_bytes.fetch_add(buffer.total_size as usize, Ordering::Relaxed);
+                entry.insert(buffer)
+            }
+        }
+    }
+
+    fn remove_fragment_buffer(
+        &self,
+        key: &(Guid, EntityId, SequenceNumber),
+    ) -> Option<FragmentBuffer> {
+        let (_, buffer) = self.fragment_buffers.remove(key)?;
+        self.fragment_buffer_bytes.fetch_sub(buffer.total_size as usize, Ordering::Relaxed);
+        Some(buffer)
+    }
+
+    fn retain_fragment_buffers(&self, keep: impl Fn(&(Guid, EntityId, SequenceNumber)) -> bool) {
+        self.fragment_buffers.retain(|key, buffer| {
+            let kept = keep(key);
+            if !kept {
+                self.fragment_buffer_bytes.fetch_sub(buffer.total_size as usize, Ordering::Relaxed);
+            }
+            kept
+        });
     }
 
     /// The locators one message is actually written to: the highest-priority kind reachable on
@@ -3345,10 +3803,15 @@ impl UserLogic {
         }
 
         // Restore per-sample coherent/group presentation metadata.
+        let writer_group_info = inline_qos
+            .get_writer_group_info()
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
+            .map(GroupDigest::new);
         cache_change.set_presentation_info(PresentationInfo {
             coherent_set: inline_qos.get_coherent_set(),
             group_seq_num: inline_qos.get_group_seq_num(),
             group_coherent_set: inline_qos.get_group_coherent_set(),
+            writer_group_info,
         });
 
         Ok(())
@@ -3390,52 +3853,7 @@ impl UserLogic {
         let source_timestamp = message_receiver.get_source_timestamp();
         let total_size = data_frag.sample_size;
 
-        // DashMap is thread-safe, so no explicit lock is needed
-        //println!("[DEBUG] FragmentBuffer count: {}, size: {}", self.fragment_buffers.len(), self.fragment_buffers.iter().map(|entry| entry.value().total_size as usize).sum::<usize>());
-        // Raised with the per-reader key: the same workload now needs one buffer per reader,
-        // and evicting an in-progress one is the very loss this key change removes.
-        if self.fragment_buffers.len() > FRAGMENT_BUFFER_LIMIT {
-            debug!(
-                "[UserLogic] Fragment buffer count exceeded threshold ({}), cleaning up old buffers.",
-                self.fragment_buffers.len()
-            );
-            // This datagram is about to write one key per matched reader below; excluding all
-            // of them is what stops the arriving fragment from evicting its own buffer.
-            let arriving_keys: Vec<(Guid, EntityId, SequenceNumber)> = readers
-                .iter()
-                .map(|reader| (remote_writer_guid, reader.guid().entity_id(), data_frag.writer_sn))
-                .collect();
-            for (evicted_writer_guid, evicted_reader_id, evicted_sn) in
-                self.cleanup_old_fragment_buffers(FRAGMENT_BUFFER_LIMIT, &arriving_keys)
-            {
-                // The bytes are gone, so the ledger must stop claiming them. The key names the
-                // one reader that lost them; every other reader's buffer is still whole.
-                let Ok(owners) = self.get_matched_readers(evicted_writer_guid, evicted_reader_id)
-                else {
-                    continue;
-                };
-                for reader in owners {
-                    let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>()
-                    else {
-                        continue;
-                    };
-                    let writer_proxies = stateful_reader.writer_proxies();
-                    let Ok(mut matched_writers) = writer_proxies.lock() else {
-                        continue;
-                    };
-                    if let Some(writer_proxy) = matched_writers
-                        .iter_mut()
-                        .find(|proxy| proxy.remote_writer_guid() == evicted_writer_guid)
-                    {
-                        // A complete ledger means the sample was already delivered and a late
-                        // repair merely recreated the buffer. Only a stranded one is retracted.
-                        if !writer_proxy.all_fragments_received(evicted_sn) {
-                            writer_proxy.forget_fragments(evicted_sn);
-                        }
-                    }
-                }
-            }
-        }
+        let payload = data_frag.serialized_bytes();
 
         // The key carries the reader, so the fragments go into each matched reader's own
         // buffer. Completion is then single-reader: a buffer belongs to exactly one.
@@ -3446,11 +3864,45 @@ impl UserLogic {
             // its payload holds, and the ledger drives NACK_FRAG.
             let mut accepted: Vec<u32> = Vec::new();
 
-            // Copy fragment data using DashMap entry API
-            {
-                let mut buffer = self.fragment_buffers.entry(key).or_insert_with(|| {
-                    FragmentBuffer::new(data_frag.writer_sn, total_size, data_frag.fragment_size)
-                });
+            // One map lookup per reader, plus `remove` on completion. Only a DATA_FRAG that opens
+            // a buffer pays for the cap check, since `len` read-locks every shard.
+            let (total_fragments, complete) = {
+                let mut buffer = match self.fragment_buffers.get_mut(&key) {
+                    Some(buffer) => buffer,
+                    None => {
+                        let footprint = self.fragment_sample_footprint(
+                            remote_writer_guid,
+                            data_frag.reader_id,
+                            readers.len(),
+                            total_size,
+                        )?;
+                        if footprint > FRAGMENT_BUFFER_BYTES {
+                            warn!(
+                                "[UserLogic] Sample sn={:?} from {} needs {} bytes of reassembly buffers, over the {} byte budget; dropping its fragments",
+                                data_frag.writer_sn, remote_writer_guid, footprint, FRAGMENT_BUFFER_BYTES
+                            );
+                            continue;
+                        }
+                        self.evict_fragment_buffers_if_full(
+                            remote_writer_guid,
+                            readers,
+                            data_frag.writer_sn,
+                            total_size as usize,
+                        );
+                        let Some(new_buffer) = FragmentBuffer::new(
+                            data_frag.writer_sn,
+                            total_size,
+                            data_frag.fragment_size,
+                        ) else {
+                            warn!(
+                                "[UserLogic] Cannot allocate {} bytes to reassemble sn={:?} from {}; dropping its fragments",
+                                total_size, data_frag.writer_sn, remote_writer_guid
+                            );
+                            continue;
+                        };
+                        self.insert_fragment_buffer(key, new_buffer)
+                    }
+                };
 
                 if buffer.source_timestamp.is_none() {
                     // timestamp does not be set in buffer.source_timestmap yet
@@ -3459,9 +3911,14 @@ impl UserLogic {
                     }
                 }
 
-                // Zero-copy: per-fragment slices are refcount bumps on the socket buffer, so
-                // fanning the write out across readers costs slot arrays, not payload copies.
-                if let Some(serialized_bytes) = data_frag.serialized_bytes() {
+                // The sample's inline QoS rides its first fragment, so keep it for assembly.
+                if buffer.inline_qos.is_none() {
+                    buffer.inline_qos = data_frag.inline_qos();
+                }
+
+                // Fragments are copied straight out of the datagram; a per-fragment `Bytes::slice`
+                // would only add a refcount round trip.
+                if let Some(serialized_bytes) = payload {
                     let frag_size = data_frag.fragment_size as usize;
                     let total_len = serialized_bytes.len();
                     for i in 0..data_frag.fragments_in_submessage {
@@ -3475,62 +3932,49 @@ impl UserLogic {
                         let frag_data_end = std::cmp::min(frag_data_start + frag_size, total_len);
                         if buffer.copy_fragment_data(
                             fragment_num,
-                            serialized_bytes.slice(frag_data_start..frag_data_end),
+                            &serialized_bytes[frag_data_start..frag_data_end],
                         ) {
                             accepted.push(fragment_num);
                         }
                     }
                 }
-            } // buffer RefMut is automatically dropped here
+                (buffer.total_fragments, buffer.all_fragments_received())
+            }; // buffer RefMut is dropped here, releasing its shard
 
             // Update this reader's ChangeFromWriter state from the buffer that just took them.
             if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
-                // Query buffer information from DashMap again
-                if let Some(buffer_ref) = self.fragment_buffers.get(&key) {
-                    let total_fragments = buffer_ref.total_fragments;
-                    drop(buffer_ref);
+                let writer_proxies = stateful_reader.writer_proxies();
+                let mut matched_writers = writer_proxies.lock().map_err(|e| {
+                    RtpsError::new(
+                        RtpsErrorCode::LockError,
+                        format!("Failed to acquire writer_proxies lock: {}", e),
+                    )
+                })?;
 
-                    let writer_proxies = stateful_reader.writer_proxies();
-                    let mut matched_writers = writer_proxies.lock().map_err(|e| {
-                        RtpsError::new(
-                            RtpsErrorCode::LockError,
-                            format!("Failed to acquire writer_proxies lock: {}", e),
-                        )
-                    })?;
-
-                    if let Some(writer_proxy) = matched_writers
-                        .iter_mut()
-                        .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
-                    {
-                        // Update fragment information with what the buffer took
-                        writer_proxy.mark_frag_received(
-                            data_frag.writer_sn,
-                            total_fragments,
-                            accepted.iter().copied(),
-                        );
-                    }
+                if let Some(writer_proxy) = matched_writers
+                    .iter_mut()
+                    .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
+                {
+                    // Update fragment information with what the buffer took
+                    writer_proxy.mark_frag_received(
+                        data_frag.writer_sn,
+                        total_fragments,
+                        accepted.iter().copied(),
+                    );
                 }
             }
 
-            // Check if all fragments have been received and process
-            let Some(buffer_ref) = self.fragment_buffers.get(&key) else {
-                continue;
-            };
-            if !buffer_ref.all_fragments_received() {
+            if !complete {
                 continue;
             }
-            let total_fragments = buffer_ref.total_fragments;
             // complete here; delivery FragmentInfo's set is unused when is_complete
-            let received_fragments: std::collections::HashSet<u32> =
-                std::collections::HashSet::new();
-
-            // Drop buffer_ref to release DashMap lock
-            drop(buffer_ref);
+            let received_fragments = FragmentSet::new();
 
             // Move payload from buffer without cloning
-            let Some((_, buffer)) = self.fragment_buffers.remove(&key) else {
+            let Some(mut buffer) = self.remove_fragment_buffer(&key) else {
                 continue;
             };
+            let assembled_inline_qos = buffer.inline_qos.take();
             // Use timestamp from first fragment, fallback to current message
             let assembled_timestamp = buffer.source_timestamp.or(source_timestamp);
             if assembled_timestamp.is_none() {
@@ -3594,12 +4038,21 @@ impl UserLogic {
             assembled_change.set_shared_payload(payload);
             assembled_change.set_ownership_strength(ownership_strength);
 
+            if let Some(inline_qos) = &assembled_inline_qos {
+                self.apply_inline_qos_to_change(inline_qos, &mut assembled_change)?;
+            }
+
             let _ = self.deliver_change_to_reader(
                 assembled_change,
                 reader.as_ref(),
                 data_frag.writer_sn,
                 remote_writer_guid,
-                Some(FragmentInfo { total_fragments, received_fragments, is_complete: true }),
+                Some(FragmentInfo {
+                    total_fragments,
+                    received_fragments,
+                    is_complete: true,
+                    last_nack: None,
+                }),
             );
         }
 
@@ -3685,6 +4138,8 @@ impl UnicastMessageProcessor for UserLogic {
             );
             return Ok(());
         }
+
+        let subscriber_history_caches = Self::get_subscriber_history_caches(&matched_readers);
 
         for reader in matched_readers {
             let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() else {
@@ -3798,11 +4253,11 @@ impl UnicastMessageProcessor for UserLogic {
                     }
                 }
             } else {
-                // Case when fragments are not completely received yet - apply suppression delay
-                // `incomplete_sn`, not `heartbeat.last_sn`: the writer resolves the request
-                // against `writer_sn`, and it also keys the suppression timer.
-                if let Some(incomplete_sn) = writer_proxy
+                // Fragments are still missing somewhere in the heartbeat's range, so arm the
+                // chain that asks for all of them.
+                if writer_proxy
                     .first_incomplete_fragmented_sn(heartbeat.first_sn, heartbeat.last_sn)
+                    .is_some()
                 {
                     let request = NackFragRequest {
                         writer_proxies: writer_proxies.clone(),
@@ -3810,7 +4265,7 @@ impl UnicastMessageProcessor for UserLogic {
                         participant: participant.clone(),
                         reader_guid: stateful_reader.guid(),
                         remote_writer_guid: writer_proxy.remote_writer_guid(),
-                        incomplete_sn,
+                        last_sn: heartbeat.last_sn,
                         retries_left: stateful_reader.nack_frag_max_retries(),
                         retry_delay: stateful_reader.nack_frag_retry_delay().to_std_duration(),
                     };
@@ -3838,6 +4293,16 @@ impl UnicastMessageProcessor for UserLogic {
             }
             // Reported only once the flushed samples are safely in the reader's cache.
             acknack_result?;
+        }
+
+        // Nothing else in this Heartbeat depends on the group gate, and a failure here is
+        // already logged where it is made.
+        if let Some(group_info) = heartbeat.group_info {
+            let _ = self.record_heartbeat_group_info_and_flush(
+                &subscriber_history_caches,
+                remote_writer_guid,
+                group_info,
+            );
         }
 
         Ok(())
@@ -3892,11 +4357,8 @@ impl UnicastMessageProcessor for UserLogic {
             // Seed fragment knowledge for this sequence number so the missing
             // set is computable even when every DATA_FRAG of the sample was
             // lost (the announcement carries the last available fragment).
-            writer_proxy.mark_frag_received(
-                heartbeat_frag.writer_sn,
-                heartbeat_frag.last_fragment_num,
-                std::iter::empty::<u32>(),
-            );
+            writer_proxy
+                .seed_fragment_total(heartbeat_frag.writer_sn, heartbeat_frag.last_fragment_num);
 
             if !writer_proxy.still_missing_fragments(heartbeat_frag.writer_sn) {
                 continue;
@@ -4262,6 +4724,8 @@ impl UnicastMessageProcessor for UserLogic {
             return Ok(());
         }
 
+        let subscriber_history_caches = Self::get_subscriber_history_caches(&matched_readers);
+
         for reader in matched_readers {
             if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
                 // Same rule as the DATA and HEARTBEAT paths: the batch is decided under the
@@ -4312,13 +4776,52 @@ impl UnicastMessageProcessor for UserLogic {
             }
         }
 
+        // Nothing else in this Gap depends on the group gate, and a failure here is already
+        // logged where it is made.
+        if let Some(group_info) = gap.group_info {
+            let _ = self.record_gap_group_info_and_flush(
+                &subscriber_history_caches,
+                remote_writer_guid,
+                group_info,
+                gap.filtered_count,
+            );
+        }
+
         Ok(())
     }
+}
+
+/// Contiguous runs of sequence numbers in `(after, before)` whose change is directed at a reader
+/// other than `reader`.
+fn directed_elsewhere_runs(
+    history_cache: &WriterHistoryCache,
+    reader: Guid,
+    after: SequenceNumber,
+    before: SequenceNumber,
+) -> Vec<(SequenceNumber, SequenceNumber)> {
+    let mut runs: Vec<(SequenceNumber, SequenceNumber)> = Vec::new();
+    let mut cursor = after;
+    while let Some(change) = history_cache.next_change_after(cursor) {
+        let sn = change.sequence_number();
+        if sn >= before {
+            break;
+        }
+        cursor = sn;
+        if change.directed_to().is_none_or(|target| target == reader) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if end.to_i64() + 1 == sn.to_i64() => *end = sn,
+            _ => runs.push((sn, sn)),
+        }
+    }
+    runs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtps::common::sequence::SequenceNumberSet;
     use std::collections::BTreeSet;
 
     fn fpm(n: u32) -> NonZeroU32 {
@@ -4536,45 +5039,6 @@ mod tests {
     /// The window is charged in wire bytes, so `data_frag_datagram_bytes` has to agree with what
     /// the builder actually emits. Any drift in the message shape shows up here first.
     #[test]
-    fn multicast_data_frag_datagram_bytes_match_the_builder() {
-        let sample_size = 3 * WINDOW_TEST_FRAG_SIZE + 7;
-        let change = CacheChange::create_fragmented(
-            ChangeKind::Alive,
-            Guid::new([0xC0; 12], EntityId::new([1, 0, 0], EntityKind::USER_DEFINED_WRITER_NO_KEY)),
-            InstanceHandle::NIL,
-            SequenceNumber::new(0, 1),
-            &vec![0xA5; sample_size],
-            None,
-            WINDOW_TEST_FRAG_SIZE,
-            WINDOW_TEST_FRAG_SIZE,
-        );
-
-        let mut buffer = Vec::new();
-        for (fragment_num, count) in [(1u32, 2u16), (4, 1)] {
-            let fragment_data = change.get_fragment_range_data(fragment_num, count).unwrap();
-            MessageCreator::create_data_frag_msg_multicast(
-                &change,
-                change.writer_guid().entity_id(),
-                fragment_num,
-                count,
-                WINDOW_TEST_FRAG_SIZE as u16,
-                sample_size as u32,
-                fragment_data,
-                Utc::now(),
-                &mut buffer,
-            )
-            .unwrap();
-
-            assert_eq!(
-                multicast_data_frag_datagram_bytes(fragment_data.len()),
-                buffer.len() + UDP_IP_HEADER_BYTES,
-                "modelled multicast size disagrees with the builder for {count} fragments at \
-                 {fragment_num}"
-            );
-        }
-    }
-
-    #[test]
     fn data_frag_datagram_bytes_match_the_builder() {
         let sample_size = 3 * WINDOW_TEST_FRAG_SIZE + 7; // a ragged final fragment
         let change = CacheChange::create_fragmented(
@@ -4592,7 +5056,7 @@ mod tests {
         for (fragment_num, count) in [(1u32, 2u16), (4, 1)] {
             for with_heartbeat in [false, true] {
                 let heartbeat = with_heartbeat.then(|| {
-                    (1u32, SequenceNumber::new(0, 1), SequenceNumber::new(0, 1), false, false)
+                    (1u32, SequenceNumber::new(0, 1), SequenceNumber::new(0, 1), false, false, None)
                 });
                 MessageCreator::create_data_frag_msg(
                     &change,
@@ -4633,16 +5097,8 @@ mod tests {
         let plan = whole_sample_plan(sample_size);
         let window = receive_window_bytes(Some(WINDOW_TEST_ADVERTISED), None);
 
-        let (bounded, charged) = bound_fragment_plan(
-            &plan,
-            WINDOW_TEST_FRAG_SIZE,
-            sample_size,
-            1,
-            window,
-            true,
-            true,
-            false,
-        );
+        let (bounded, charged) =
+            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 1, window, true, true);
 
         assert!(bounded.len() < plan.len(), "a 1 MiB sample must not fit in one window");
         assert!(charged <= window, "charged {charged} bytes into a {window}-byte window");
@@ -4681,7 +5137,6 @@ mod tests {
                 window,
                 true,
                 true,
-                false,
             );
             assert!(!bounded.is_empty(), "a window that carries nothing cannot make progress");
             assert!(charged <= window, "round {rounds} charged {charged} into {window}");
@@ -4714,7 +5169,6 @@ mod tests {
             receive_window_bytes(Some(WINDOW_TEST_ADVERTISED), None),
             true,
             true,
-            false,
         );
         assert_eq!(bounded.len(), plan.len(), "a small sample must not be truncated");
         assert_eq!(bounded.iter().filter(|&&(_, _, is_last)| is_last).count(), 1);
@@ -4726,26 +5180,10 @@ mod tests {
         let plan = whole_sample_plan(sample_size);
         let window = receive_window_bytes(Some(WINDOW_TEST_ADVERTISED), None);
 
-        let one = bound_fragment_plan(
-            &plan,
-            WINDOW_TEST_FRAG_SIZE,
-            sample_size,
-            1,
-            window,
-            true,
-            true,
-            false,
-        );
-        let four = bound_fragment_plan(
-            &plan,
-            WINDOW_TEST_FRAG_SIZE,
-            sample_size,
-            4,
-            window,
-            true,
-            true,
-            false,
-        );
+        let one =
+            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 1, window, true, true);
+        let four =
+            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 4, window, true, true);
 
         assert_eq!(
             four.0.len(),
@@ -4761,19 +5199,11 @@ mod tests {
         let plan = whole_sample_plan(sample_size);
 
         let (forced, _) =
-            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 1, 0, true, true, false);
+            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 1, 0, true, true);
         assert_eq!(forced.len(), 1, "a burst must always make progress on its first datagram");
 
-        let (nothing, charged) = bound_fragment_plan(
-            &plan,
-            WINDOW_TEST_FRAG_SIZE,
-            sample_size,
-            1,
-            0,
-            false,
-            true,
-            false,
-        );
+        let (nothing, charged) =
+            bound_fragment_plan(&plan, WINDOW_TEST_FRAG_SIZE, sample_size, 1, 0, false, true);
         assert!(nothing.is_empty(), "a window already spent must send nothing more");
         assert_eq!(charged, 0);
     }
@@ -4791,6 +5221,14 @@ mod tests {
         first_fragment: u32,
         fragment_count: u16,
         carries_heartbeat: bool,
+        /// The riding HEARTBEAT's firstSN and lastSN, if any.
+        heartbeat_first_sn: Option<i64>,
+        heartbeat_last_sn: Option<i64>,
+        /// readerId of every DATA submessage.
+        data_reader_ids: Vec<[u8; 4]>,
+        carries_gap: bool,
+        /// `(gapStart, gapList.base - 1)` of every GAP; the bitmap is not read.
+        gap_ranges: Vec<(i64, i64)>,
     }
 
     /// A transport that sends nowhere and records what it was asked to send.
@@ -4814,6 +5252,11 @@ mod tests {
                 first_fragment: 0,
                 fragment_count: 0,
                 carries_heartbeat: false,
+                heartbeat_first_sn: None,
+                heartbeat_last_sn: None,
+                data_reader_ids: Vec::new(),
+                carries_gap: false,
+                gap_ranges: Vec::new(),
             };
             while offset + 4 <= data.len() {
                 let id = data[offset];
@@ -4821,6 +5264,27 @@ mod tests {
                 let body = offset + 4;
                 if id == SubmessageId::HEARTBEAT.as_u8() {
                     datagram.carries_heartbeat = true;
+                    if body + 24 <= data.len() {
+                        let sn_at = |at: usize| {
+                            let high = i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                            let low = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap());
+                            SequenceNumber::new(high, low).to_i64()
+                        };
+                        datagram.heartbeat_first_sn = Some(sn_at(body + 8));
+                        datagram.heartbeat_last_sn = Some(sn_at(body + 16));
+                    }
+                } else if id == SubmessageId::DATA.as_u8() && body + 8 <= data.len() {
+                    datagram.data_reader_ids.push(data[body + 4..body + 8].try_into().unwrap());
+                } else if id == SubmessageId::GAP.as_u8() {
+                    datagram.carries_gap = true;
+                    if body + 24 <= data.len() {
+                        let sn_at = |at: usize| {
+                            let high = i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                            let low = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap());
+                            SequenceNumber::new(high, low).to_i64()
+                        };
+                        datagram.gap_ranges.push((sn_at(body + 8), sn_at(body + 16) - 1));
+                    }
                 } else if id == SubmessageId::DATA_FRAG.as_u8() && body + 26 <= data.len() {
                     datagram.first_fragment =
                         u32::from_le_bytes(data[body + 20..body + 24].try_into().unwrap());
@@ -4885,6 +5349,9 @@ mod tests {
         locator_count: usize,
         advertised: Option<usize>,
     ) -> (Arc<Participant>, UserLogic, Arc<DatagramRecorder>, Arc<StatefulWriter>, GuidPrefix) {
+        // Every caller is about what the window does, and the window is off unless asked for.
+        crate::common::env::set_enable_send_window(true);
+
         let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
         let recorder = Arc::new(DatagramRecorder::default());
         let transport: Arc<dyn TransportPlugin> = recorder.clone();
@@ -4902,6 +5369,18 @@ mod tests {
 
         let writer_entity_id =
             EntityId::new([0x10, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        // Spelled out rather than `PublicationBuiltinTopicData::default()`, which reads the
+        // piggyback-heartbeat env var a sibling test sets while these run.
+        let writer_qos = crate::publication::qos::DataWriterQos {
+            writer_reliability_extension:
+                crate::infrastructure::qos_policy::WriterReliabilityExtensionQosPolicy::DEFAULT,
+            ..Default::default()
+        };
+        let topic_data = PublicationBuiltinTopicData::new(
+            &writer_qos,
+            &crate::publication::qos::PublisherQos::default(),
+            &crate::topic::qos::TopicQos::default(),
+        );
         // `Weak::new()` for the cache: `add_change` would otherwise pump the send path itself,
         // and these tests drive it explicitly one round at a time.
         let writer = Arc::new(StatefulWriter::new(
@@ -4913,7 +5392,7 @@ mod tests {
             writer_entity_id,
             -1,
             None,
-            PublicationBuiltinTopicData::default(),
+            topic_data,
             Weak::new(),
         ));
 
@@ -5007,6 +5486,154 @@ mod tests {
                 datagram.first_fragment
             );
             *expected += datagram.fragment_count as u32;
+        }
+    }
+
+    /// Puts a change directed at `target` into the cache as sequence number `n`.
+    fn stage_directed_change(writer: &Arc<StatefulWriter>, target: Guid, n: u32) -> SequenceNumber {
+        let sn = SequenceNumber::new(0, n);
+        let mut change = CacheChange::new(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            sn,
+            vec![0x5A; 64],
+            None,
+        );
+        change.set_directed_to(Some(target));
+        writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .add_change(Arc::new(change), writer.as_ref())
+            .unwrap();
+        sn
+    }
+
+    fn reader_guid_at(prefix: GuidPrefix, r: u8) -> Guid {
+        Guid::new(
+            prefix,
+            EntityId::new([0x20 + r, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY),
+        )
+    }
+
+    /// Matches a reader behind its own participant and locator, so what reaches it is told
+    /// apart by locator.
+    fn add_remote_reader(writer: &Arc<StatefulWriter>, i: u8) -> (Guid, Locator) {
+        let guid = Guid::new([0xD0 + i; 12], EntityId::TYPE_LOOKUP_REPLY_READER);
+        let locator = Locator::from_ip(Ipv4Addr::new(127, 0, 1, i), 7411);
+        writer.matched_reader_add(ReaderProxy::new(
+            guid,
+            EntityId::UNKNOWN,
+            vec![locator.clone()],
+            Vec::new(),
+            SequenceNumber::new(0, 0),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            SubscriptionBuiltinTopicData::builtin_reliable(),
+            SequenceNumber::new(0, 0),
+        ));
+        (guid, locator)
+    }
+
+    #[test]
+    fn a_directed_change_reaches_only_its_target_reader() {
+        let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
+        let (target, target_locator) = add_remote_reader(&writer, 1);
+        add_remote_reader(&writer, 2);
+        stage_directed_change(&writer, target, 1);
+
+        let round = first_transmission(&user_logic, &writer, &recorder);
+        let reached: Vec<Locator> = round
+            .iter()
+            .filter(|d| !d.data_reader_ids.is_empty())
+            .map(|d| d.locator.clone())
+            .collect();
+        assert_eq!(reached, vec![target_locator], "the DATA did not go to its target alone");
+    }
+
+    /// The target's ledger must account for the sequence numbers skipped for other readers, or
+    /// it NACKs them on every heartbeat until a round of GAPs settles it.
+    #[test]
+    fn a_target_is_told_which_changes_went_to_other_readers() {
+        let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
+        let (first, _) = add_remote_reader(&writer, 1);
+        let (second, second_locator) = add_remote_reader(&writer, 2);
+        stage_directed_change(&writer, first, 1);
+        first_transmission(&user_logic, &writer, &recorder);
+        stage_directed_change(&writer, second, 2);
+
+        let round = first_transmission(&user_logic, &writer, &recorder);
+        let to_second: Vec<&SentDatagram> =
+            round.iter().filter(|d| d.locator == second_locator).collect();
+        assert!(
+            to_second.iter().any(|d| !d.data_reader_ids.is_empty()),
+            "the second change did not reach its target"
+        );
+        let gaps: Vec<(i64, i64)> = to_second.iter().flat_map(|d| d.gap_ranges.clone()).collect();
+        assert_eq!(
+            gaps,
+            vec![(1, 1)],
+            "the target was not told that only sequence number 1 is not for it"
+        );
+    }
+
+    /// A reader matched after changes for other readers were written is never sent them, yet
+    /// its first heartbeat still covers them; it must be told they are not for it.
+    #[test]
+    fn a_target_matched_late_is_told_about_earlier_changes_for_other_readers() {
+        let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
+        let (first, _) = add_remote_reader(&writer, 1);
+        stage_directed_change(&writer, first, 1);
+        first_transmission(&user_logic, &writer, &recorder);
+
+        // Matched as discovery matches a builtin reader: counted as sent up to the last change.
+        let late = Guid::new([0xE0; 12], EntityId::TYPE_LOOKUP_REPLY_READER);
+        let late_locator = Locator::from_ip(Ipv4Addr::new(127, 0, 2, 1), 7411);
+        writer.matched_reader_add(ReaderProxy::new(
+            late,
+            EntityId::UNKNOWN,
+            vec![late_locator.clone()],
+            Vec::new(),
+            SequenceNumber::new(0, 1),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            SubscriptionBuiltinTopicData::builtin_reliable(),
+            SequenceNumber::new(0, 0),
+        ));
+        stage_directed_change(&writer, late, 2);
+
+        let round = first_transmission(&user_logic, &writer, &recorder);
+        let to_late: Vec<&SentDatagram> =
+            round.iter().filter(|d| d.locator == late_locator).collect();
+        assert!(to_late.iter().any(|d| !d.data_reader_ids.is_empty()), "its change did not arrive");
+        let gaps: Vec<(i64, i64)> = to_late.iter().flat_map(|d| d.gap_ranges.clone()).collect();
+        assert_eq!(
+            gaps,
+            vec![(1, 1)],
+            "the late reader was not told that only sequence number 1 is not for it"
+        );
+    }
+
+    #[test]
+    fn skipped_readers_count_a_directed_change_as_acknowledged() {
+        let (_participant, user_logic, recorder, writer, prefix) = windowed_writer(2, 1, None);
+        let target = reader_guid_at(prefix, 0);
+        let sn = stage_directed_change(&writer, target, 1);
+        first_transmission(&user_logic, &writer, &recorder);
+
+        let proxies = writer.reader_proxies();
+        let proxies = proxies.lock().unwrap();
+        for proxy in proxies.iter() {
+            let acked = proxy.max_acked_sn() >= sn;
+            assert_eq!(
+                acked,
+                proxy.remote_reader_guid() != target,
+                "{}: a skipped reader must not be heartbeated for it, the target must ack it",
+                proxy.remote_reader_guid()
+            );
         }
     }
 
@@ -5162,6 +5789,78 @@ mod tests {
         assert_eq!(remote_prefix, [0xD0; 12]);
     }
 
+    /// Stamping firstSN with the repaired sample made the reader give up older ones under repair.
+    #[test]
+    fn a_repair_heartbeat_advertises_the_oldest_sample_the_writer_holds() {
+        let (_participant, user_logic, recorder, writer, _) =
+            windowed_writer(1, 1, Some(WINDOW_TEST_ADVERTISED));
+        for n in 1..=3 {
+            let change = Arc::new(CacheChange::create_fragmented(
+                ChangeKind::Alive,
+                writer.guid(),
+                InstanceHandle::NIL,
+                SequenceNumber::from_i64(n),
+                // Past one message, so the change is actually fragmented.
+                &vec![0xA5; 20 * WINDOW_TEST_FRAG_SIZE],
+                None,
+                WINDOW_TEST_FRAGS_PER_MSG as usize * WINDOW_TEST_FRAG_SIZE,
+                WINDOW_TEST_FRAG_SIZE,
+            ));
+            writer.writer_cache().lock().unwrap().add_change(change, writer.as_ref()).unwrap();
+        }
+        let reader_guid = {
+            let proxies = writer.reader_proxies();
+            let mut guard = proxies.lock().unwrap();
+            guard[0].requested_fragments_add(SequenceNumber::from_i64(2), 1, 20, vec![2]);
+            guard[0].remote_reader_guid()
+        };
+
+        user_logic.send_requested_fragments(writer.guid().entity_id(), reader_guid).unwrap();
+
+        let advertised: Vec<(i64, i64)> = recorder
+            .take()
+            .iter()
+            .filter_map(|d| Some((d.heartbeat_first_sn?, d.heartbeat_last_sn?)))
+            .collect();
+        assert_eq!(advertised, vec![(1, 3)]);
+    }
+
+    /// The ACKNACK resend path carries the same heartbeat, so it needs the same firstSN.
+    #[test]
+    fn an_acknack_resend_heartbeat_advertises_the_oldest_sample_the_writer_holds() {
+        let (_participant, user_logic, recorder, writer, _) =
+            windowed_writer(1, 1, Some(WINDOW_TEST_ADVERTISED));
+        for n in 1..=3 {
+            let change = Arc::new(CacheChange::create_fragmented(
+                ChangeKind::Alive,
+                writer.guid(),
+                InstanceHandle::NIL,
+                SequenceNumber::from_i64(n),
+                // Past one message, so the change is actually fragmented.
+                &vec![0xA5; 20 * WINDOW_TEST_FRAG_SIZE],
+                None,
+                WINDOW_TEST_FRAGS_PER_MSG as usize * WINDOW_TEST_FRAG_SIZE,
+                WINDOW_TEST_FRAG_SIZE,
+            ));
+            writer.writer_cache().lock().unwrap().add_change(change, writer.as_ref()).unwrap();
+        }
+        let reader_guid = {
+            let proxies = writer.reader_proxies();
+            let mut guard = proxies.lock().unwrap();
+            guard[0].requested_changes_set(vec![SequenceNumber::from_i64(2)]);
+            guard[0].remote_reader_guid()
+        };
+
+        user_logic.send_requested_changes(writer.guid().entity_id(), reader_guid).unwrap();
+
+        let advertised: Vec<(i64, i64)> = recorder
+            .take()
+            .iter()
+            .filter_map(|d| Some((d.heartbeat_first_sn?, d.heartbeat_last_sn?)))
+            .collect();
+        assert_eq!(advertised, vec![(1, 3)]);
+    }
+
     #[test]
     fn a_peer_that_does_not_advertise_falls_back_without_stalling() {
         let (_participant, user_logic, recorder, writer, _) = windowed_writer(1, 1, None);
@@ -5306,6 +6005,32 @@ mod tests {
         fragments_in_submessage: u16,
         payload: Vec<u8>,
     ) {
+        feed_fragment_with_inline_qos(
+            user_logic,
+            participant_prefix,
+            writer_guid,
+            sn,
+            reader_id,
+            fragment_starting_num,
+            fragments_in_submessage,
+            payload,
+            None,
+        );
+    }
+
+    /// Like `feed_fragment`, but the submessage also carries `inline_qos`.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_fragment_with_inline_qos(
+        user_logic: &mut UserLogic,
+        participant_prefix: GuidPrefix,
+        writer_guid: Guid,
+        sn: SequenceNumber,
+        reader_id: EntityId,
+        fragment_starting_num: u32,
+        fragments_in_submessage: u16,
+        payload: Vec<u8>,
+        inline_qos: Option<ParameterList>,
+    ) {
         let mut data_frag = DataFrag::new(
             reader_id,
             writer_guid.entity_id(),
@@ -5316,6 +6041,9 @@ mod tests {
             FRAG_TEST_SAMPLE_SIZE,
         );
         data_frag.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(payload)));
+        if let Some(inline_qos) = inline_qos {
+            data_frag.set_inline_qos_list(inline_qos);
+        }
 
         let rtps_header = Header::new(writer_guid.prefix());
         let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
@@ -5379,6 +6107,68 @@ mod tests {
             .map(|c| c.data_value().to_vec())
     }
 
+    /// The inline QoS the assembled sample at `sn` kept, if this reader holds it.
+    fn held_presentation_info(
+        reader: &Arc<StatefulReader>,
+        writer_guid: Guid,
+        sn: SequenceNumber,
+    ) -> Option<PresentationInfo> {
+        reader
+            .reader_cache()
+            .lock()
+            .expect("cache lock")
+            .get_change(sn, writer_guid)
+            .map(|c| c.presentation_info().clone())
+    }
+
+    // A GROUP-scope sample larger than one fragment must keep the group sequence number its
+    // first fragment carried, or the Subscriber HistoryCache has nothing to order it by.
+    #[test]
+    fn a_fragmented_samples_group_inline_qos_survives_assembly() {
+        let (participant, mut user_logic, reader, _reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let prefix = participant.guid().prefix();
+
+        let mut inline_qos = ParameterList::default();
+        inline_qos.set_group_seq_num(SequenceNumber::from_i64(11));
+        inline_qos.set_coherent_set(sn);
+        inline_qos.set_group_coherent_set(SequenceNumber::from_i64(9));
+
+        // Only the first fragment carries it, and the sample is not assembled until the last.
+        feed_fragment_with_inline_qos(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            EntityId::UNKNOWN,
+            1,
+            1,
+            vec![1, 1, 1, 1],
+            Some(inline_qos),
+        );
+        feed_fragment(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            EntityId::UNKNOWN,
+            2,
+            3,
+            vec![2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4],
+        );
+
+        assert_eq!(held_sample(&reader, writer_guid, sn), Some(whole_sample()));
+        assert_eq!(
+            held_presentation_info(&reader, writer_guid, sn),
+            Some(PresentationInfo {
+                coherent_set: Some(sn),
+                group_seq_num: Some(SequenceNumber::from_i64(11)),
+                group_coherent_set: Some(SequenceNumber::from_i64(9)),
+                writer_group_info: None,
+            })
+        );
+    }
+
     /// Fragment numbers this reader's ledger still calls missing for `sn`. Empty means the
     /// ledger reads complete.
     fn ledger_missing(
@@ -5420,15 +6210,12 @@ mod tests {
                 EntityId::new([0x02, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY),
             );
             let mut buffer =
-                FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE);
+                FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE).unwrap();
             for fragment in 1..=4u32 {
-                buffer.copy_fragment_data(
-                    fragment,
-                    bytes::Bytes::from(vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]),
-                );
+                buffer.copy_fragment_data(fragment, &vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]);
             }
             assert!(buffer.all_fragments_received(), "filler buffers must not be eviction bait");
-            user_logic.fragment_buffers.insert((writer_guid, reader_id, sn), buffer);
+            drop(user_logic.insert_fragment_buffer((writer_guid, reader_id, sn), buffer));
         }
     }
 
@@ -5708,6 +6495,82 @@ mod tests {
         );
     }
 
+    /// Over the cap, a burst addressed to both readers opens one buffer per reader and runs
+    /// the cap check before each. The second check must not evict the first reader's new buffer.
+    #[test]
+    fn a_fan_out_over_the_cap_keeps_every_buffer_it_opens() {
+        let (participant, mut user_logic, reader_a, reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let prefix = participant.guid().prefix();
+        let reader_a_id = reader_a.guid().entity_id();
+        let reader_b_id = reader_b.guid().entity_id();
+
+        fill_with_complete_buffers(&user_logic, FRAGMENT_BUFFER_LIMIT as u8 + 1);
+        assert_eq!(user_logic.fragment_buffers.len(), FRAGMENT_BUFFER_LIMIT + 1);
+
+        feed_fragment(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            EntityId::UNKNOWN,
+            1,
+            1,
+            vec![1, 1, 1, 1],
+        );
+
+        assert!(user_logic.fragment_buffers.contains_key(&(writer_guid, reader_a_id, sn)));
+        assert!(user_logic.fragment_buffers.contains_key(&(writer_guid, reader_b_id, sn)));
+        assert_eq!(
+            user_logic.fragment_buffers.len(),
+            FRAGMENT_BUFFER_LIMIT + 1,
+            "each opened buffer must be paid for by evicting one filler"
+        );
+        assert_eq!(ledger_missing(&reader_a, writer_guid, sn), vec![2, 3, 4]);
+        assert_eq!(ledger_missing(&reader_b, writer_guid, sn), vec![2, 3, 4]);
+    }
+
+    /// Only a DATA_FRAG that opens a buffer runs the cap check, so one that continues an
+    /// existing buffer leaves an over-cap map as it is.
+    #[test]
+    fn continuing_a_buffer_over_the_cap_evicts_nothing() {
+        let (participant, mut user_logic, reader_a, _reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let prefix = participant.guid().prefix();
+        let reader_a_id = reader_a.guid().entity_id();
+
+        feed_fragment(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            reader_a_id,
+            1,
+            1,
+            vec![1, 1, 1, 1],
+        );
+        fill_with_complete_buffers(&user_logic, FRAGMENT_BUFFER_LIMIT as u8);
+        assert_eq!(user_logic.fragment_buffers.len(), FRAGMENT_BUFFER_LIMIT + 1);
+
+        feed_fragment(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            reader_a_id,
+            2,
+            1,
+            vec![2, 2, 2, 2],
+        );
+
+        assert_eq!(
+            user_logic.fragment_buffers.len(),
+            FRAGMENT_BUFFER_LIMIT + 1,
+            "a continuing fragment must not evict"
+        );
+        assert_eq!(ledger_missing(&reader_a, writer_guid, sn), vec![3, 4]);
+    }
+
     #[test]
     fn evicting_one_readers_buffer_leaves_the_other_readers_ledger_alone() {
         let (participant, mut user_logic, reader_a, reader_b, writer_guid, sn) =
@@ -5743,14 +6606,14 @@ mod tests {
         fill_with_complete_buffers(&user_logic, FRAGMENT_BUFFER_LIMIT as u8 - 1);
         assert_eq!(user_logic.fragment_buffers.len(), FRAGMENT_BUFFER_LIMIT + 1);
 
-        // One more datagram for reader B: the cap check evicts one buffer, reader A's.
+        // Reader B opens the next sample: the cap check evicts one buffer, reader A's.
         feed_fragment(
             &mut user_logic,
             prefix,
             writer_guid,
-            sn,
+            sn.next(),
             reader_b_id,
-            3,
+            1,
             1,
             vec![3, 3, 3, 3],
         );
@@ -5770,8 +6633,8 @@ mod tests {
         );
         assert_eq!(
             ledger_missing(&reader_b, writer_guid, sn),
-            vec![4],
-            "reader B's buffer still holds fragments 1..=3; retracting its record would make it \
+            vec![3, 4],
+            "reader B's buffer still holds fragments 1..=2; retracting its record would make it \
              re-request bytes it has, and the writer resend them into a buffer that already \
              counted them"
         );
@@ -5917,6 +6780,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ignoring_a_remote_writer_frees_the_reassembly_buffers_waiting_on_it() {
+        let (participant, mut user_logic, reader_a, _reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let prefix = participant.guid().prefix();
+        let reader_a_id = reader_a.guid().entity_id();
+
+        feed_fragment(
+            &mut user_logic,
+            prefix,
+            writer_guid,
+            sn,
+            reader_a_id,
+            1,
+            2,
+            vec![1, 1, 1, 1, 2, 2, 2, 2],
+        );
+        assert!(user_logic.fragment_buffers.contains_key(&(writer_guid, reader_a_id, sn)));
+
+        participant.ignore_publication(writer_guid).expect("ignore_publication");
+
+        assert!(
+            user_logic.fragment_buffers.is_empty(),
+            "every buffer waiting on the ignored writer must be freed"
+        );
+    }
+
     // --- Fragment reassembly: eviction must report exactly what it removed ---
 
     #[test]
@@ -5934,17 +6824,14 @@ mod tests {
             );
             let sn = SequenceNumber::new(0, 1);
             let mut buffer =
-                FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE);
-            buffer.copy_fragment_data(
-                1,
-                bytes::Bytes::from(vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]),
-            );
-            user_logic.fragment_buffers.insert((writer_guid, reader_id, sn), buffer);
+                FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE).unwrap();
+            buffer.copy_fragment_data(1, &vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]);
+            drop(user_logic.insert_fragment_buffer((writer_guid, reader_id, sn), buffer));
         }
 
         let before: std::collections::HashSet<_> =
             user_logic.fragment_buffers.iter().map(|entry| *entry.key()).collect();
-        let evicted = user_logic.cleanup_old_fragment_buffers(2, &[]);
+        let evicted = user_logic.cleanup_old_fragment_buffers(2, FRAGMENT_BUFFER_BYTES, 0, &[]);
         let after: std::collections::HashSet<_> =
             user_logic.fragment_buffers.iter().map(|entry| *entry.key()).collect();
 
@@ -5976,18 +6863,23 @@ mod tests {
                 );
                 let key = (writer_guid, reader_id, sn);
                 let mut buffer =
-                    FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE);
-                buffer.copy_fragment_data(
-                    1,
-                    bytes::Bytes::from(vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]),
-                );
+                    FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE)
+                        .unwrap();
+                buffer.copy_fragment_data(1, &vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]);
                 buffers.insert(key, buffer);
                 key
             })
             .collect();
 
         let arriving_keys = [keys[0], keys[1]];
-        let victims = select_eviction_victims(&buffers, 3, &arriving_keys);
+        let victims = select_eviction_victims(
+            &buffers,
+            held(&buffers),
+            3,
+            FRAGMENT_BUFFER_BYTES,
+            0,
+            &arriving_keys,
+        );
 
         for key in &arriving_keys {
             assert!(!victims.contains(key), "no key being written may be its own eviction victim");
@@ -5997,6 +6889,110 @@ mod tests {
             vec![keys[2], keys[3], keys[4]],
             "eviction must move on to the next-oldest keys once every arriving key is excluded"
         );
+    }
+
+    type FragKey = (Guid, EntityId, SequenceNumber);
+
+    // What `fragment_buffer_bytes` would read for a map built outside `UserLogic`.
+    fn held(buffers: &DashMap<FragKey, FragmentBuffer>) -> usize {
+        buffers.iter().map(|entry| entry.value().total_size as usize).sum()
+    }
+
+    fn incomplete_test_buffers(n: u8) -> (DashMap<FragKey, FragmentBuffer>, Vec<FragKey>) {
+        let buffers = DashMap::new();
+        let reader_id = EntityId::new([0xA0, 0x00, 0x00], EntityKind::BUILT_IN_READER_NO_KEY);
+        let sn = SequenceNumber::new(0, 1);
+        let keys = (0..n)
+            .map(|i| {
+                let writer_guid = Guid::new(
+                    [i; 12],
+                    EntityId::new([0x01, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY),
+                );
+                let key = (writer_guid, reader_id, sn);
+                let mut buffer =
+                    FragmentBuffer::new(sn, FRAG_TEST_SAMPLE_SIZE, FRAG_TEST_FRAGMENT_SIZE)
+                        .unwrap();
+                buffer.copy_fragment_data(1, &vec![0u8; FRAG_TEST_FRAGMENT_SIZE as usize]);
+                buffers.insert(key, buffer);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                key
+            })
+            .collect();
+        (buffers, keys)
+    }
+
+    // Every insert and removal path must keep the byte counter equal to the map's real total.
+    #[test]
+    fn fragment_buffer_bytes_tracks_every_insert_and_removal() {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport: Arc<dyn TransportPlugin> = Arc::new(NullTransport);
+        let user_logic = UserLogic::new(participant, transport);
+        let (source, keys) = incomplete_test_buffers(4);
+        for key in &keys {
+            let (_, buffer) = source.remove(key).unwrap();
+            drop(user_logic.insert_fragment_buffer(*key, buffer));
+        }
+        let size = FRAG_TEST_SAMPLE_SIZE as usize;
+        let counter = || user_logic.fragment_buffer_bytes.load(Ordering::Relaxed);
+        assert_eq!(counter(), 4 * size);
+
+        assert!(user_logic.remove_fragment_buffer(&keys[0]).is_some());
+        user_logic.forget_fragment_buffers_for_writer(keys[1].0);
+        assert_eq!(counter(), 2 * size);
+        user_logic.cleanup_old_fragment_buffers(1, FRAGMENT_BUFFER_BYTES, 0, &[]);
+        assert_eq!(counter(), size);
+        user_logic.forget_fragment_buffers_for_reader(keys[3].1);
+        assert_eq!(counter(), 0);
+        assert!(user_logic.fragment_buffers.is_empty());
+    }
+
+    // Under the count cap, the byte budget alone evicts the stalest until the new sample fits.
+    #[test]
+    fn byte_budget_evicts_stalest_until_the_incoming_sample_fits() {
+        let (buffers, keys) = incomplete_test_buffers(3);
+        let size = FRAG_TEST_SAMPLE_SIZE as usize;
+        // 3 held + 1 incoming = 4 samples against a budget of 2.
+        let victims = select_eviction_victims(&buffers, held(&buffers), 128, 2 * size, size, &[]);
+        assert_eq!(victims, vec![keys[0], keys[1]]);
+    }
+
+    // A sample whose buffers for every matched reader exceed the budget is refused, never
+    // allocated, whether it arrives as a burst or as a repair addressed to one reader.
+    #[test]
+    fn a_sample_over_the_byte_budget_is_refused() {
+        let (participant, mut user_logic, reader_a, _reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let fragment_size: u16 = 1344;
+        // Fits the budget for one reader, not for the two matched.
+        let sample_size = (FRAGMENT_BUFFER_BYTES / 2 + 1) as u32;
+
+        for reader_id in [reader_a.guid().entity_id(), EntityId::UNKNOWN] {
+            let mut data_frag = DataFrag::new(
+                reader_id,
+                writer_guid.entity_id(),
+                sn,
+                1,
+                1,
+                fragment_size,
+                sample_size,
+            );
+            data_frag.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(vec![
+                0u8;
+                fragment_size as usize
+            ])));
+            let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+            let message_receiver = MessageReceiver::new(participant.guid().prefix(), &from_addr);
+            user_logic
+                .handle_datafrag_message(
+                    &Header::new(writer_guid.prefix()),
+                    &data_frag,
+                    &message_receiver,
+                )
+                .expect("handle_datafrag_message must not error");
+
+            assert!(user_logic.fragment_buffers.is_empty(), "reader_id={:?}", reader_id);
+            assert_eq!(user_logic.fragment_buffer_bytes.load(Ordering::Relaxed), 0);
+        }
     }
 
     /// One reader matched to `n` distinct synthetic writers, all reliable and primed past
@@ -6141,6 +7137,7 @@ mod tests {
     /// real socket.
     struct RecordingTransport {
         sends: Arc<Mutex<Vec<Instant>>>,
+        payloads: Arc<Mutex<Vec<Vec<u8>>>>,
     }
 
     impl TransportPlugin for RecordingTransport {
@@ -6150,8 +7147,9 @@ mod tests {
         fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
             Ok(())
         }
-        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+        fn send(&self, data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
             self.sends.lock().expect("sends lock").push(Instant::now());
+            self.payloads.lock().expect("payloads lock").push(data.to_vec());
             Ok(())
         }
         fn can_handle(&self, _locator: &Locator) -> bool {
@@ -6195,9 +7193,28 @@ mod tests {
         SequenceNumber,
         Arc<Mutex<Vec<Instant>>>,
     ) {
+        let (participant, user_logic, reader, writer_guid, sn, sends, _) =
+            reader_recording_nack_frags(qos);
+        (participant, user_logic, reader, writer_guid, sn, sends)
+    }
+
+    /// `reader_with_nack_frag_qos`, also keeping every sent datagram's bytes.
+    #[allow(clippy::type_complexity)]
+    fn reader_recording_nack_frags(
+        qos: ReaderReliabilityExtensionQosPolicy,
+    ) -> (
+        Arc<Participant>,
+        UserLogic,
+        Arc<StatefulReader>,
+        Guid,
+        SequenceNumber,
+        Arc<Mutex<Vec<Instant>>>,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+    ) {
         let sends = Arc::new(Mutex::new(Vec::new()));
+        let payloads = Arc::new(Mutex::new(Vec::new()));
         let transport: Arc<dyn TransportPlugin> =
-            Arc::new(RecordingTransport { sends: sends.clone() });
+            Arc::new(RecordingTransport { sends: sends.clone(), payloads: payloads.clone() });
         let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
         let user_logic = UserLogic::new(participant.clone(), transport);
         participant.set_user_logic(Arc::new(Some(user_logic.clone())));
@@ -6250,7 +7267,168 @@ mod tests {
         drop(guard);
         participant.add_reader("nack_frag_qos_test_topic", reader.clone());
 
-        (participant, user_logic, reader, writer_guid, sn, sends)
+        (participant, user_logic, reader, writer_guid, sn, sends, payloads)
+    }
+
+    /// The bound is only worth having if the receive path applies it: without the wiring the
+    /// reader buffers every later sample for a hole that never fills.
+    #[test]
+    fn the_receive_path_gives_up_a_hole_once_the_in_order_buffer_is_full() {
+        let (_participant, user_logic, reader, writer_guid, sn, _, _) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        // `sn` never arrives. The four that follow fill the bound exactly.
+        let payload = vec![0u8; IN_ORDER_BUFFER_BYTES / 4];
+        for step in 1..=4 {
+            let seq_num = SequenceNumber::from_i64(sn.to_i64() + step);
+            let change = CacheChange::new(
+                ChangeKind::Alive,
+                writer_guid,
+                InstanceHandle::NIL,
+                seq_num,
+                payload.clone(),
+                None,
+            );
+            user_logic
+                .deliver_change_to_reader(change, reader.as_ref(), seq_num, writer_guid, None)
+                .expect("delivery must not error");
+        }
+
+        let cache = reader.reader_cache();
+        let guard = cache.lock().expect("reader cache lock");
+        assert_eq!(guard.get_seq_num_max(), Some(SequenceNumber::from_i64(sn.to_i64() + 4)));
+    }
+
+    /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.
+    fn nack_frag_sns(payloads: &Mutex<Vec<Vec<u8>>>, local_prefix: GuidPrefix) -> Vec<i64> {
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut sns = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(local_prefix, &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::NackFrag(nack_frag) =
+                    &submessage.body
+                {
+                    sns.push(nack_frag.writer_sn.to_i64());
+                }
+            }
+        }
+        sns
+    }
+
+    fn heartbeat_for(
+        user_logic: &mut UserLogic,
+        writer_guid: Guid,
+        reader_id: EntityId,
+        first: i64,
+        last: i64,
+        count: u32,
+    ) {
+        let heartbeat = Heartbeat::new(
+            reader_id,
+            writer_guid.entity_id(),
+            SequenceNumber::from_i64(first),
+            SequenceNumber::from_i64(last),
+            count,
+            None,
+        );
+        let rtps_header = Header::new(writer_guid.prefix());
+        let submessage_header = SubmessageHeader::new(SubmessageId::HEARTBEAT, 0, 0);
+        user_logic
+            .handle_heartbeat_message(&rtps_header, &submessage_header, &heartbeat)
+            .expect("heartbeat handling must not error");
+    }
+
+    fn wait_for_nack_frags(payloads: &Mutex<Vec<Vec<u8>>>, prefix: GuidPrefix, n: usize) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while nack_frag_sns(payloads, prefix).len() < n && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The oldest incomplete sample is the one the writer drops next; asking only for it failed.
+    #[test]
+    fn every_incomplete_sample_a_heartbeat_covers_is_asked_for() {
+        // Long enough that a legitimate retry cannot land inside the test and skew the count.
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        for sn in 1..=2 {
+            let sn = SequenceNumber::from_i64(sn);
+            feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+        }
+
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 2, 1);
+        wait_for_nack_frags(&payloads, prefix, 2);
+
+        let mut asked = nack_frag_sns(&payloads, prefix);
+        asked.sort_unstable();
+        assert_eq!(asked, vec![1, 2]);
+        if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
+            handler.terminate();
+        }
+    }
+
+    /// A sample past the heartbeat's `last_sn` may still be arriving; asking for its "missing"
+    /// fragments would pull down fragments already in flight.
+    #[test]
+    fn a_sample_past_the_heartbeat_is_not_asked_for() {
+        // Long enough that a legitimate retry cannot land inside the test and skew the count.
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        for sn in 1..=2 {
+            let sn = SequenceNumber::from_i64(sn);
+            feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+        }
+
+        heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, 1);
+        wait_for_nack_frags(&payloads, prefix, 1);
+        thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(nack_frag_sns(&payloads, prefix), vec![1]);
+        if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
+            handler.terminate();
+        }
+    }
+
+    /// One heartbeat rides on every sample, so without a per-sample interval each would re-ask
+    /// for fragments whose repair is already on the wire.
+    #[test]
+    fn back_to_back_heartbeats_ask_for_a_sample_once_per_retry_delay() {
+        // Long enough that the test cannot outlast it and see a legitimate retry.
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            nack_frag_retry_delay: DcpsDuration::from_millis(30_000),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(qos);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+        let sn = SequenceNumber::from_i64(1);
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+
+        for count in 1..=5 {
+            heartbeat_for(&mut user_logic, writer_guid, reader_id, 1, 1, count);
+            thread::sleep(Duration::from_millis(10));
+        }
+        wait_for_nack_frags(&payloads, prefix, 1);
+        thread::sleep(Duration::from_millis(30));
+
+        assert_eq!(nack_frag_sns(&payloads, prefix), vec![1]);
+        if let Ok(handler) = TimerHandler::get_instance(prefix).lock() {
+            handler.terminate();
+        }
     }
 
     /// Feeds 1 of 4 fragments, then a heartbeat covering `sn`, which arms the NACK_FRAG chain
@@ -6264,7 +7442,7 @@ mod tests {
         sn: SequenceNumber,
     ) {
         feed_fragment(user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1, 1, 1, 1]);
-        let heartbeat = Heartbeat::new(reader_id, writer_guid.entity_id(), sn, sn, 1);
+        let heartbeat = Heartbeat::new(reader_id, writer_guid.entity_id(), sn, sn, 1, None);
         let rtps_header = Header::new(writer_guid.prefix());
         let submessage_header = SubmessageHeader::new(SubmessageId::HEARTBEAT, 0, 0);
         user_logic
@@ -6600,103 +7778,340 @@ mod tests {
         );
     }
 
-    /// A participant with an advertised receive buffer plus one reader whose GUID lives behind
-    /// it, so a group of several such members spans several windows.
-    fn group_member(participant: &Participant, byte: u8, advertised: usize) -> Guid {
-        let prefix: GuidPrefix = [byte; 12];
-        let mut proxy_data = SPDPDiscoveredParticipantData::new(
+    /// `INT2DDS_ENABLE_SEND_WINDOW=false`. The field is set directly rather than through the env,
+    /// because other tests in this binary assert exact window sizes against the same process env.
+    #[test]
+    fn a_disabled_window_returns_the_plan_untouched_and_records_no_charge() {
+        let (participant, user_logic, _recorder, writer, remote_prefix) =
+            windowed_writer(1, 1, Some(300_000));
+
+        let mut windows = SendWindows::new(&NullTransport, user_logic.shared_send_credit(&writer));
+        windows.is_enabled = false;
+
+        // Far past what a 300_000-byte peer buffer would ever admit, and several runs so the
+        // heartbeat flag sits on the final chunk of the final run rather than on a lone entry.
+        let plan = fragment_send_plan(&[(1, 300), (700, 200), (1400, 61)], fpm(10));
+
+        let bounded = windows.bound_plan_to_window(
+            &participant,
+            remote_prefix,
+            true,
+            plan.clone(),
+            WINDOW_TEST_FRAG_SIZE,
+            1024 * 1024,
+            4,
+            true,
+        );
+
+        assert_eq!(bounded, plan, "a disabled window must hand the plan back as it came");
+        assert!(
+            user_logic.send_credit.get(&remote_prefix).is_none(),
+            "a disabled window left a charge on the shared budget"
+        );
+    }
+
+    const GROUP_TEST_TOPIC: &str = "group_gate_test_topic";
+
+    fn group_publisher_guid(prefix: GuidPrefix) -> Guid {
+        Guid::new(prefix, EntityId::new([0x0A, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_GROUP))
+    }
+
+    // One GROUP access scope reader matched to one writer of one remote Publisher, with the
+    // writer discovered so the announced writerSet can match, and its proxy primed so samples
+    // deliver on arrival instead of buffering.
+    fn group_reader_with_one_matched_writer(
+    ) -> (Arc<Participant>, UserLogic, Arc<StatefulReader>, Guid, GroupDigest) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport: Arc<dyn TransportPlugin> = Arc::new(NullTransport);
+        let user_logic = UserLogic::new(participant.clone(), transport);
+        participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+        let writer_guid = Guid::new(
+            [0xD0; 12],
+            EntityId::new([0x01, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY),
+        );
+        let publisher_guid = group_publisher_guid(writer_guid.prefix());
+
+        // What `discovered_writer_set` hashes, and therefore what a Heartbeat's writerSet has
+        // to equal for condition b to hold.
+        let mut publication = PublicationBuiltinTopicData::default();
+        publication.set_endpoint_guid(writer_guid);
+        publication.set_group_guid(publisher_guid);
+        participant
+            .remote_publications()
+            .entry(GROUP_TEST_TOPIC.to_string())
+            .or_default()
+            .insert(writer_guid, publication.clone());
+
+        let reader_entity_id =
+            EntityId::new([0xA0, 0x00, 0x00], EntityKind::BUILT_IN_READER_NO_KEY);
+        let reader = Arc::new(StatefulReader::new(
+            Guid::new(participant.guid().prefix(), reader_entity_id),
+            TopicKind::NoKey,
+            ReliabilityQosPolicyKind::Reliable,
+            Vec::new(),
+            Vec::new(),
+            reader_entity_id,
+            false,
+            None,
+            None,
+            SubscriptionBuiltinTopicData::default(),
+            participant.guid(),
+        ));
+
+        let subscriber_history_cache = Arc::new(Mutex::new(SubscriberHistoryCache::new(
+            participant.remote_publications(),
+            true,
+            true,
+        )));
+        subscriber_history_cache
+            .lock()
+            .expect("subscriber history cache lock")
+            .add_matched_writer(reader_entity_id, writer_guid, publisher_guid)
+            .expect("writer announced a Publisher");
+        reader.set_subscriber_history_cache(subscriber_history_cache);
+
+        reader.matched_writer_add(WriterProxy::new(
+            writer_guid,
+            publisher_guid.entity_id(),
+            Vec::new(),
+            Vec::new(),
             0,
-            prefix,
-            crate::rtps::builtin::data::builtin_endpoint_set::BuiltinEndpointSet::new(),
+            publication,
+            reader.get_update_status_callback(),
+        ));
+        let proxies = reader.writer_proxies();
+        let mut guard = proxies.lock().expect("writer proxies lock");
+        if let Some(proxy) = guard.iter_mut().find(|p| p.remote_writer_guid() == writer_guid) {
+            proxy.set_expected_sn(SequenceNumber::new(0, 1));
+        }
+        drop(guard);
+        participant.add_reader(GROUP_TEST_TOPIC, reader.clone());
+
+        let discovered_writer_set = GroupDigest::from_entity_ids(&[writer_guid.entity_id()]);
+
+        (participant, user_logic, reader, writer_guid, discovered_writer_set)
+    }
+
+    fn feed_group_data(
+        user_logic: &mut UserLogic,
+        participant_prefix: GuidPrefix,
+        writer_guid: Guid,
+        sequence_number: i64,
+        group_seq_num: i64,
+    ) {
+        let mut inline_qos = ParameterList::default();
+        inline_qos.set_group_seq_num(SequenceNumber::from_i64(group_seq_num));
+
+        feed_data(user_logic, participant_prefix, writer_guid, sequence_number, inline_qos);
+    }
+
+    fn feed_data(
+        user_logic: &mut UserLogic,
+        participant_prefix: GuidPrefix,
+        writer_guid: Guid,
+        sequence_number: i64,
+        inline_qos: ParameterList,
+    ) {
+        let mut data = Data::new(
+            EntityId::UNKNOWN,
+            writer_guid.entity_id(),
+            SequenceNumber::from_i64(sequence_number),
         );
-        proxy_data.set_receive_buffer_size(Some(advertised));
-        participant.add_remote_participant_proxy_data(proxy_data);
-        Guid::new(prefix, EntityId::new([0x20, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY))
+        data.set_inline_qos_list(inline_qos);
+        data.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(vec![0u8; 4])));
+
+        let rtps_header = Header::new(writer_guid.prefix());
+        let submessage_header = SubmessageHeader::new(SubmessageId::DATA, 0, 0);
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
+        let ts_header = SubmessageHeader::new(SubmessageId::INFO_TS, 0, 0);
+        message_receiver.from_timestamp(&ts_header, &InfoTimestamp::new(Utc::now()));
+
+        user_logic
+            .handle_data_message(&rtps_header, &submessage_header, &data, &message_receiver)
+            .expect("handle_data_message must not error");
+    }
+
+    fn feed_group_heartbeat(
+        user_logic: &mut UserLogic,
+        writer_guid: Guid,
+        first_sn: i64,
+        last_sn: i64,
+        count: u32,
+        group_info: Option<heartbeat::GroupInfo>,
+    ) {
+        let heartbeat = Heartbeat::new(
+            EntityId::UNKNOWN,
+            writer_guid.entity_id(),
+            SequenceNumber::from_i64(first_sn),
+            SequenceNumber::from_i64(last_sn),
+            count,
+            group_info,
+        );
+        let rtps_header = Header::new(writer_guid.prefix());
+        let submessage_header = SubmessageHeader::new(SubmessageId::HEARTBEAT, 0, 0);
+
+        user_logic
+            .handle_heartbeat_message(&rtps_header, &submessage_header, &heartbeat)
+            .expect("handle_heartbeat_message must not error");
+    }
+
+    fn group_heartbeat_info(
+        current_gsn: i64,
+        first_gsn: i64,
+        last_gsn: i64,
+        writer_set: GroupDigest,
+    ) -> heartbeat::GroupInfo {
+        heartbeat::GroupInfo {
+            current_gsn: SequenceNumber::from_i64(current_gsn),
+            first_gsn: SequenceNumber::from_i64(first_gsn),
+            last_gsn: SequenceNumber::from_i64(last_gsn),
+            writer_set,
+            secure_writer_set: GroupDigest::EMPTY,
+        }
+    }
+
+    fn stored_group_seq_nums(reader: &StatefulReader) -> Vec<i64> {
+        reader
+            .available_changes()
+            .iter()
+            .filter_map(|change| change.presentation_info().group_seq_num)
+            .map(|group_seq_num| group_seq_num.to_i64())
+            .collect()
+    }
+
+    // Group sequence number 2 never arrives, so 3 may not be handed over on arrival.
+    fn group_reader_with_a_hole_at_two(
+    ) -> (Arc<Participant>, UserLogic, Arc<StatefulReader>, Guid, GroupDigest) {
+        let (participant, mut user_logic, reader, writer_guid, discovered_writer_set) =
+            group_reader_with_one_matched_writer();
+        let prefix = participant.guid().prefix();
+
+        feed_group_data(&mut user_logic, prefix, writer_guid, 1, 1);
+        feed_group_data(&mut user_logic, prefix, writer_guid, 2, 3);
+
+        (participant, user_logic, reader, writer_guid, discovered_writer_set)
     }
 
     #[test]
-    fn a_starved_group_member_is_excluded_without_dragging_the_minimum() {
-        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
-        let wide = group_member(&participant, 0xA1, 300_000);
-        let narrow = group_member(&participant, 0xA2, 150_000);
-        let starved = group_member(&participant, 0xA3, 150_000);
-        let datagram = 1_500;
+    fn a_group_reader_stores_a_sample_without_a_group_seq_num_on_arrival() {
+        let (participant, mut user_logic, reader, writer_guid, _writer_set) =
+            group_reader_with_one_matched_writer();
 
-        let mut windows = SendWindows::new(&NullTransport, None);
-        // Spend the starved member's window down to less than one datagram in this call.
-        let (starved_window, _) = windows.remaining(&participant, starved.prefix(), true);
-        windows.charge(starved.prefix(), starved_window - datagram / 2, true);
-
-        let (min, excluded, untouched) =
-            windows.group_remaining(&participant, &[wide, narrow, starved], datagram, true);
-
-        assert_eq!(excluded, vec![starved.prefix()], "only the member short of one datagram");
-        assert_eq!(
-            min,
-            receive_window_bytes(Some(150_000), None),
-            "the minimum is the narrowest member still able to take a datagram"
+        feed_data(
+            &mut user_logic,
+            participant.guid().prefix(),
+            writer_guid,
+            1,
+            ParameterList::default(),
         );
-        assert!(untouched, "nothing has gone out to the members that set the minimum");
+
+        assert_eq!(reader.available_changes().len(), 1);
     }
 
     #[test]
-    fn a_group_with_every_member_starved_still_lets_one_datagram_through() {
-        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
-        let first = group_member(&participant, 0xB1, 150_000);
-        let second = group_member(&participant, 0xB2, 150_000);
-        // Two readers behind one participant count once: the window is the socket's.
-        let second_twin = Guid::new(
-            second.prefix(),
-            EntityId::new([0x21, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY),
-        );
-        let datagram = 1_500;
+    fn a_group_reader_holds_a_sample_behind_a_hole() {
+        let (_participant, _user_logic, reader, _writer_guid, _writer_set) =
+            group_reader_with_a_hole_at_two();
 
-        let mut windows = SendWindows::new(&NullTransport, None);
-        for prefix in [first.prefix(), second.prefix()] {
-            let (window, _) = windows.remaining(&participant, prefix, true);
-            windows.charge(prefix, window, true);
+        assert_eq!(stored_group_seq_nums(&reader), vec![1]);
+    }
+
+    #[test]
+    fn a_heartbeat_covering_the_hole_releases_the_held_sample() {
+        let (_participant, mut user_logic, reader, writer_guid, writer_set) =
+            group_reader_with_a_hole_at_two();
+
+        // The group reached 3 and this writer never held 2, so nothing will ever fill it.
+        feed_group_heartbeat(
+            &mut user_logic,
+            writer_guid,
+            1,
+            2,
+            1,
+            Some(group_heartbeat_info(3, 3, 3, writer_set)),
+        );
+
+        assert_eq!(stored_group_seq_nums(&reader), vec![1, 3]);
+    }
+
+    #[test]
+    fn a_heartbeat_with_a_different_writer_set_keeps_the_sample_held() {
+        let (_participant, mut user_logic, reader, writer_guid, _writer_set) =
+            group_reader_with_a_hole_at_two();
+
+        // A writer set we did not discover: the Heartbeat does not speak for the whole group.
+        let unknown_writer_set = GroupDigest::from_entity_ids(&[EntityId::new(
+            [0x09, 0x00, 0x00],
+            EntityKind::USER_DEFINED_WRITER_NO_KEY,
+        )]);
+        feed_group_heartbeat(
+            &mut user_logic,
+            writer_guid,
+            1,
+            2,
+            1,
+            Some(group_heartbeat_info(3, 3, 3, unknown_writer_set)),
+        );
+
+        assert_eq!(stored_group_seq_nums(&reader), vec![1]);
+    }
+
+    #[test]
+    fn a_gap_declaring_the_hole_gone_releases_the_held_sample() {
+        let (participant, mut user_logic, reader, writer_guid, writer_set) =
+            group_reader_with_one_matched_writer();
+        let prefix = participant.guid().prefix();
+
+        // Group sequence number 2 left with the sample that carried writer sequence number 2,
+        // so 3 waits behind both holes.
+        feed_group_data(&mut user_logic, prefix, writer_guid, 1, 1);
+        feed_group_data(&mut user_logic, prefix, writer_guid, 3, 3);
+
+        // Writer sequence number 2 is irrelevant, and the group position it carried is 2.
+        let gap = Gap::new(
+            EntityId::UNKNOWN,
+            writer_guid.entity_id(),
+            SequenceNumber::from_i64(2),
+            SequenceNumberSet::new_empty_with_base(SequenceNumber::from_i64(3)),
+            Some(gap::GroupInfo {
+                gap_start_gsn: SequenceNumber::from_i64(2),
+                gap_end_gsn: SequenceNumber::from_i64(2),
+            }),
+            None,
+        );
+        let rtps_header = Header::new(writer_guid.prefix());
+        user_logic
+            .handle_gap_message(&rtps_header, &gap)
+            .expect("handle_gap_message must not error");
+
+        // The Gap alone states nothing about where the group is, so it takes a Heartbeat too.
+        // Its first and last span the hole, so the Gap is the only thing that crosses it.
+        feed_group_heartbeat(
+            &mut user_logic,
+            writer_guid,
+            1,
+            3,
+            1,
+            Some(group_heartbeat_info(3, 1, 3, writer_set)),
+        );
+
+        assert_eq!(stored_group_seq_nums(&reader), vec![1, 3]);
+    }
+
+    // A peer that offers GROUP access scope but sends no group info leaves the gate with no
+    // evidence to cross a hole. Whether to break the wait is decided separately.
+    #[test]
+    fn heartbeats_without_group_info_leave_the_hole_held() {
+        let (_participant, mut user_logic, reader, writer_guid, _writer_set) =
+            group_reader_with_a_hole_at_two();
+
+        for count in 1..=3 {
+            feed_group_heartbeat(&mut user_logic, writer_guid, 1, 2, count, None);
         }
 
-        let (min, excluded, untouched) =
-            windows.group_remaining(&participant, &[first, second, second_twin], datagram, true);
-
-        assert_eq!(min, 0);
-        assert_eq!(excluded, vec![first.prefix(), second.prefix()], "each participant once");
-        assert!(untouched, "an all-starved group must not stall the burst outright");
-    }
-
-    #[test]
-    fn a_group_charge_lands_once_per_participant_including_excluded_members() {
-        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
-        let wide = group_member(&participant, 0xC1, 300_000);
-        let starved = group_member(&participant, 0xC2, 150_000);
-        let starved_twin = Guid::new(
-            starved.prefix(),
-            EntityId::new([0x21, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY),
-        );
-        let datagram = 1_500;
-
-        let mut windows = SendWindows::new(&NullTransport, None);
-        let (starved_window, _) = windows.remaining(&participant, starved.prefix(), true);
-        windows.charge(starved.prefix(), starved_window, true);
-        let (wide_window, _) = windows.remaining(&participant, wide.prefix(), true);
-
-        let members = [wide, starved, starved_twin];
-        let (_, excluded, _) = windows.group_remaining(&participant, &members, datagram, true);
-        assert_eq!(excluded, vec![starved.prefix()]);
-
-        windows.charge_group(&members, datagram, true);
-
-        let (wide_after, wide_untouched) = windows.remaining(&participant, wide.prefix(), true);
-        assert_eq!(wide_after, wide_window - datagram);
-        assert!(!wide_untouched);
-        let (starved_after, _) = windows.remaining(&participant, starved.prefix(), true);
-        assert_eq!(starved_after, 0, "the excluded member's socket took the datagram too");
-        assert_eq!(
-            windows.state[&starved.prefix()].1,
-            starved_window + datagram,
-            "two readers behind one participant are one socket, charged once"
-        );
+        assert_eq!(stored_group_seq_nums(&reader), vec![1]);
     }
 }
 

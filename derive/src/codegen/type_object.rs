@@ -117,6 +117,26 @@ fn type_to_identifier(
     if let syn::Type::Path(type_path) = ty {
         if let Some(segment) = type_path.path.segments.last() {
             let wrapper = segment.ident.to_string();
+            if matches!(wrapper.as_str(), "HashMap" | "BTreeMap") {
+                if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
+                    let mut params = args.args.iter().filter_map(|a| match a {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    });
+                    if let (Some(key_ty), Some(value_ty)) = (params.next(), params.next()) {
+                        let key_id = type_to_identifier(
+                            key_ty, crate_path, as_char, as_uint8, None, minimal,
+                        );
+                        let value_id = type_to_identifier(
+                            value_ty, crate_path, as_char, as_uint8, None, minimal,
+                        );
+                        let map_bound = bound.unwrap_or(0) as u32;
+                        return quote! {
+                            #crate_path::xtypes::plain_map_identifier(#key_id, #value_id, #map_bound)
+                        };
+                    }
+                }
+            }
             if matches!(wrapper.as_str(), "Vec" | "Option" | "Box") {
                 if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
                     if let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first() {
@@ -581,8 +601,12 @@ pub fn generate_has_type_object_enum_impl(
     let type_name_str = type_config.type_name.clone().unwrap_or_else(|| name.to_string());
     let bit_bound = disc_type.bit_bound();
 
-    let literal_flag_expr = |variant: &syn::Variant| {
-        if crate::codegen::utils::variant_is_default_literal(variant) {
+    // The first literal is the default unless one is annotated.
+    let has_default = variants.iter().any(crate::codegen::utils::variant_is_default_literal);
+    let literal_flag_expr = |index: usize, variant: &syn::Variant| {
+        if crate::codegen::utils::variant_is_default_literal(variant)
+            || (index == 0 && !has_default)
+        {
             quote! { #crate_path::xtypes::EnumeratedLiteralFlag::DEFAULT }
         } else {
             quote! { #crate_path::xtypes::EnumeratedLiteralFlag::default() }
@@ -598,7 +622,7 @@ pub fn generate_has_type_object_enum_impl(
             let variant_name = &variant.ident;
             let variant_name_str = variant_name.to_string();
             let value = sequence[index] as i32;
-            let flag = literal_flag_expr(variant);
+            let flag = literal_flag_expr(index, variant);
 
             quote! {
                 #crate_path::xtypes::MinimalEnumeratedLiteral::new(
@@ -618,7 +642,7 @@ pub fn generate_has_type_object_enum_impl(
             let variant_name = &variant.ident;
             let variant_name_str = variant_name.to_string();
             let value = sequence[index] as i32;
-            let flag = literal_flag_expr(variant);
+            let flag = literal_flag_expr(index, variant);
 
             quote! {
                 #crate_path::xtypes::CompleteEnumeratedLiteral::new(
@@ -697,9 +721,10 @@ pub fn generate_has_type_object_union_impl(
                 None => quote! { #crate_path::xtypes::TypeIdentifier::None },
             };
 
+            // Member id 0 is the discriminator; branches are numbered from 1 (see union_ops).
             quote! {
                 #crate_path::xtypes::MinimalUnionMember::new(
-                    #index as u32,
+                    #index as u32 + 1,
                     #crate_path::xtypes::MemberFlag::default(),
                     #member_type_id,
                     vec![#disc_value],
@@ -723,7 +748,7 @@ pub fn generate_has_type_object_union_impl(
 
             quote! {
                 #crate_path::xtypes::CompleteUnionMember::new(
-                    #index as u32,
+                    #index as u32 + 1,
                     #crate_path::xtypes::MemberFlag::default(),
                     #member_type_id,
                     vec![#disc_value],

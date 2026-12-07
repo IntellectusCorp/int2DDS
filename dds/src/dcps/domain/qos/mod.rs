@@ -7,17 +7,16 @@
 //!
 //! - **UserData**: Application-specific data attached to the participant
 //! - **EntityFactory**: Controls whether created entities are automatically enabled
+//! - **Property**: Name-value pairs for implementation settings such as transport selection
 //!
-//! The default QoS can be accessed via `PARTICIPANT_QOS_DEFAULT` or `DomainParticipantQos::default()`.
+//! `PARTICIPANT_QOS_DEFAULT` selects the configured default QoS; `DomainParticipantQos::default()`
+//! is the spec default value.
 
 use const_default::ConstDefault;
 
-use crate::{
-    core::error::{DdsError, DdsResult},
-    infrastructure::{
-        qos_kind::QosKind,
-        qos_policy::{EntityFactoryQosPolicy, PropertyQosPolicy, Qos, UserDataQosPolicy},
-    },
+use crate::infrastructure::{
+    qos_kind::QosKind,
+    qos_policy::{EntityFactoryQosPolicy, PropertyQosPolicy, Qos, UserDataQosPolicy},
 };
 
 pub const PARTICIPANT_QOS_DEFAULT: QosKind<DomainParticipantQos> = QosKind::Default;
@@ -30,12 +29,8 @@ pub struct DomainParticipantQos {
 }
 
 impl Qos for DomainParticipantQos {
-    fn check_unsupported_policies(&self) -> DdsResult<()> {
-        if self.user_data != UserDataQosPolicy::default() {
-            return Err(DdsError::Unsupported);
-        }
-
-        Ok(())
+    fn autoenable_created_entities(&self) -> bool {
+        self.entity_factory.autoenable_created_entities
     }
 }
 

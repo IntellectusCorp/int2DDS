@@ -9,6 +9,7 @@
 //!    sequence/array elements (delegating to the core dynamic-type machinery)
 
 use int2dds::common::builtin::topic::publication_builtin_topic_data::PublicationBuiltinTopicData;
+use int2dds::serialize::Float128;
 use int2dds::xtypes::{
     deserialize_dynamic_data, CompleteStructType, CompleteTypeObject, DynamicData,
     DynamicTypeSupport, DynamicValue, ExtensibilityKind, FromDynamicValue, TypeIdentifier,
@@ -21,12 +22,12 @@ use std::sync::Arc;
 use crate::error::*;
 use crate::type_info::{
     INT2DDS_FIELD_ARRAY, INT2DDS_FIELD_BOOL, INT2DDS_FIELD_BYTE, INT2DDS_FIELD_CHAR16,
-    INT2DDS_FIELD_CHAR8, INT2DDS_FIELD_FLOAT32, INT2DDS_FIELD_FLOAT64, INT2DDS_FIELD_INT16,
-    INT2DDS_FIELD_INT32, INT2DDS_FIELD_INT64, INT2DDS_FIELD_INT8, INT2DDS_FIELD_MAP,
-    INT2DDS_FIELD_NESTED, INT2DDS_FIELD_SEQUENCE, INT2DDS_FIELD_STRING, INT2DDS_FIELD_UINT16,
-    INT2DDS_FIELD_UINT32, INT2DDS_FIELD_UINT64, INT2DDS_FIELD_UINT8, INT2DDS_FIELD_WSTRING,
-    INT2DDS_MEMBER_EXTERNAL, INT2DDS_MEMBER_KEY, INT2DDS_MEMBER_MUST_UNDERSTAND,
-    INT2DDS_MEMBER_OPTIONAL,
+    INT2DDS_FIELD_CHAR8, INT2DDS_FIELD_FLOAT128, INT2DDS_FIELD_FLOAT32, INT2DDS_FIELD_FLOAT64,
+    INT2DDS_FIELD_INT16, INT2DDS_FIELD_INT32, INT2DDS_FIELD_INT64, INT2DDS_FIELD_INT8,
+    INT2DDS_FIELD_MAP, INT2DDS_FIELD_NESTED, INT2DDS_FIELD_SEQUENCE, INT2DDS_FIELD_STRING,
+    INT2DDS_FIELD_UINT16, INT2DDS_FIELD_UINT32, INT2DDS_FIELD_UINT64, INT2DDS_FIELD_UINT8,
+    INT2DDS_FIELD_WSTRING, INT2DDS_MEMBER_EXTERNAL, INT2DDS_MEMBER_KEY,
+    INT2DDS_MEMBER_MUST_UNDERSTAND, INT2DDS_MEMBER_OPTIONAL,
 };
 use crate::types::{Int2DdsParticipant, Int2DdsSubscriber};
 
@@ -54,6 +55,7 @@ fn type_identifier_to_kind(id: &TypeIdentifier) -> Option<i32> {
         TypeIdentifier::Uint64 => INT2DDS_FIELD_UINT64,
         TypeIdentifier::Float32 => INT2DDS_FIELD_FLOAT32,
         TypeIdentifier::Float64 => INT2DDS_FIELD_FLOAT64,
+        TypeIdentifier::Float128 => INT2DDS_FIELD_FLOAT128,
         TypeIdentifier::String8 => INT2DDS_FIELD_STRING,
         TypeIdentifier::String8Small { .. } => INT2DDS_FIELD_STRING,
         TypeIdentifier::String8Large { .. } => INT2DDS_FIELD_STRING,
@@ -797,9 +799,25 @@ pub unsafe extern "C" fn int2dds_dynamic_data_from_sample(
     check_null!(type_obj);
     check_null!(out);
     let slice = std::slice::from_raw_parts(bytes, len);
-    let support = ffi_try!((*participant)
-        .inner
-        .create_dynamic_type_from_type_object((*type_obj).inner.clone()));
+    let support = if (*type_obj).deps.is_empty() {
+        ffi_try!((*participant)
+            .inner
+            .create_dynamic_type_from_type_object((*type_obj).inner.clone()))
+    } else {
+        // Register the nested dependency closure so struct-of-nested members resolve,
+        // mirroring decode_flat / RawTypeSupport::with_type_info_and_deps.
+        let mut registry = TypeRegistry::new();
+        for (id, obj) in &(*type_obj).deps {
+            registry.register_type_object_with_id(id, obj.clone());
+        }
+        match DynamicTypeSupport::from_type_object_with_registry(
+            (*type_obj).inner.clone(),
+            &registry,
+        ) {
+            Ok(s) => s,
+            Err(_) => return INT2DDS_RET_DYNAMIC_UNSUPPORTED_TYPE,
+        }
+    };
     let data = match deserialize_dynamic_data(slice, support.dynamic_type()) {
         Ok(d) => d,
         Err(_) => return INT2DDS_RET_DYNAMIC_DECODE_ERROR,
@@ -1142,26 +1160,52 @@ pub unsafe extern "C" fn int2dds_create_datareader_dynamic(
 
 /// Destroy a dynamic DataWriter handle. Safe to call with null.
 ///
+/// Mirrors `int2dds_delete_datawriter`: unregisters the writer from its
+/// parent publisher so the publisher/participant can be deleted afterward.
+/// Best-effort, since a void destructor cannot report a failure code; the
+/// FFI wrapper is freed either way.
+///
 /// # Safety
 /// - `w` must be a valid dynamic datawriter, or null (null is a no-op)
 /// - `w` must not be used after this call
 #[no_mangle]
 pub unsafe extern "C" fn int2dds_dynamic_writer_destroy(w: *mut Int2DdsDynamicDataWriter) {
-    if !w.is_null() {
-        drop(Box::from_raw(w));
+    if w.is_null() {
+        return;
     }
+    let boxed = Box::from_raw(w);
+    let writer_obj = boxed.inner.clone();
+    if let Ok(publisher) = writer_obj.get_publisher() {
+        let _ = publisher.delete_datawriter(writer_obj);
+    }
+    // `boxed` (and its own `inner` clone) drops here. `deleted` is a shared
+    // atomic flag, so if delete_datawriter succeeded above this drop is a
+    // no-op rather than a double unregister.
 }
 
 /// Destroy a dynamic DataReader handle. Safe to call with null.
+///
+/// Mirrors `int2dds_delete_datareader`: unregisters the reader from its
+/// parent subscriber so the subscriber/participant can be deleted afterward.
+/// Best-effort, since a void destructor cannot report a failure code; the
+/// FFI wrapper is freed either way.
 ///
 /// # Safety
 /// - `r` must be a valid dynamic datareader, or null (null is a no-op)
 /// - `r` must not be used after this call
 #[no_mangle]
 pub unsafe extern "C" fn int2dds_dynamic_reader_destroy(r: *mut Int2DdsDynamicDataReader) {
-    if !r.is_null() {
-        drop(Box::from_raw(r));
+    if r.is_null() {
+        return;
     }
+    let boxed = Box::from_raw(r);
+    let reader_obj = boxed.inner.clone();
+    if let Ok(subscriber) = reader_obj.get_subscriber() {
+        let _ = subscriber.delete_datareader(reader_obj);
+    }
+    // `boxed` (and its own `inner` clone) drops here. `deleted` is a shared
+    // atomic flag, so if delete_datareader succeeded above this drop is a
+    // no-op rather than a double unregister.
 }
 
 /// Get the effective QoS of a dynamic DataWriter.
@@ -1305,6 +1349,109 @@ define_handle_setter!(int2dds_dynamic_data_set_i64, i64);
 define_handle_setter!(int2dds_dynamic_data_set_u64, u64);
 define_handle_setter!(int2dds_dynamic_data_set_f32, f32);
 define_handle_setter!(int2dds_dynamic_data_set_f64, f64);
+
+// float128 crosses the C ABI as 16 little-endian bytes behind a pointer: a by-value 128-bit
+// integer or 16-byte struct is passed differently by MSVC, P/Invoke, cffi and JNI.
+
+pub(crate) unsafe fn read_f128(bytes: *const u8) -> Float128 {
+    let mut b = [0u8; 16];
+    std::ptr::copy_nonoverlapping(bytes, b.as_mut_ptr(), 16);
+    Float128::from_bits(u128::from_le_bytes(b))
+}
+
+pub(crate) unsafe fn write_f128(out: *mut u8, value: Float128) {
+    std::ptr::copy_nonoverlapping(value.to_bits().to_le_bytes().as_ptr(), out, 16);
+}
+
+/// Read a float128 field from a sample buffer into `out` (16 bytes, little-endian binary128).
+///
+/// # Safety
+/// - `bytes` must point to at least `len` readable bytes
+/// - `type_obj` must be a valid TypeObject handle
+/// - `field_name` must be a valid null-terminated C string
+/// - `out` must point to 16 writable bytes
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_dynamic_sample_get_f128(
+    bytes: *const u8,
+    len: usize,
+    type_obj: *const Int2DdsTypeObject,
+    field_name: *const c_char,
+    out: *mut u8,
+) -> Int2DdsRet {
+    check_null!(bytes);
+    check_null!(type_obj);
+    check_null!(field_name);
+    check_null!(out);
+    let slice = std::slice::from_raw_parts(bytes, len);
+    let name = match CStr::from_ptr(field_name).to_str() {
+        Ok(s) => s,
+        Err(_) => return INT2DDS_RET_INVALID_ARGUMENT,
+    };
+    let data = match decode_flat(slice, &*type_obj) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    match get_as::<Float128>(&data, name) {
+        Ok(v) => {
+            write_f128(out, v);
+            INT2DDS_RET_OK
+        }
+        Err(e) => e,
+    }
+}
+
+/// Read a float128 field into `out` (16 bytes, little-endian binary128).
+///
+/// # Safety
+/// - `data` must be a valid DynamicData handle
+/// - `field_path` must be a valid null-terminated C string
+/// - `out` must point to 16 writable bytes
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_dynamic_data_get_f128(
+    data: *const Int2DdsDynamicData,
+    field_path: *const c_char,
+    out: *mut u8,
+) -> Int2DdsRet {
+    check_null!(data);
+    check_null!(field_path);
+    check_null!(out);
+    let path = match CStr::from_ptr(field_path).to_str() {
+        Ok(s) => s,
+        Err(_) => return INT2DDS_RET_INVALID_ARGUMENT,
+    };
+    match get_as::<Float128>(&(*data).inner, path) {
+        Ok(v) => {
+            write_f128(out, v);
+            INT2DDS_RET_OK
+        }
+        Err(e) => e,
+    }
+}
+
+/// Set a top-level float128 field from `value` (16 bytes, little-endian binary128).
+///
+/// # Safety
+/// - `data` must be a valid DynamicData handle
+/// - `field` must be a valid null-terminated C string
+/// - `value` must point to 16 readable bytes
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_dynamic_data_set_f128(
+    data: *mut Int2DdsDynamicData,
+    field: *const c_char,
+    value: *const u8,
+) -> Int2DdsRet {
+    check_null!(data);
+    check_null!(field);
+    check_null!(value);
+    let name = match CStr::from_ptr(field).to_str() {
+        Ok(s) => s,
+        Err(_) => return INT2DDS_RET_INVALID_ARGUMENT,
+    };
+    match (*data).inner.set(name, read_f128(value)) {
+        Ok(()) => INT2DDS_RET_OK,
+        Err(_) => INT2DDS_RET_DYNAMIC_FIELD_NOT_FOUND,
+    }
+}
 
 /// Set a char8 field (given as its byte value) on a top-level field.
 ///

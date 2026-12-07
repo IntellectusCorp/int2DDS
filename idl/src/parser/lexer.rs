@@ -1,4 +1,4 @@
-/// IDL lexer / tokenizer.
+//! IDL lexer / tokenizer.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -72,6 +72,37 @@ pub struct SpannedToken {
     pub token: Token,
     pub line: usize,
     pub col: usize,
+    /// Comment lines that lead this token on their own lines, with no blank line
+    /// between them and it. Trailing comments and comments before a blank line are dropped.
+    pub leading_comments: Vec<String>,
+}
+
+/// Body of a `//` comment: the delimiter, one optional `/` (`///`) and one leading space removed.
+fn line_comment_body(text: &str) -> String {
+    let body = text.strip_prefix("//").unwrap_or(text);
+    let body = body.strip_prefix('/').unwrap_or(body);
+    body.strip_prefix(' ').unwrap_or(body).trim_end().to_string()
+}
+
+/// Lines of a `/* */` comment body: a leading `*` per line removed, outer empty lines dropped.
+fn block_comment_lines(body: &str) -> Vec<String> {
+    let body = body.strip_prefix('*').unwrap_or(body);
+    let mut lines: Vec<String> = body
+        .split('\n')
+        .enumerate()
+        .map(|(i, raw)| {
+            let l = if i == 0 { raw } else { raw.trim_start() };
+            let l = l.strip_prefix('*').unwrap_or(l);
+            l.strip_prefix(' ').unwrap_or(l).trim_end().to_string()
+        })
+        .collect();
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 #[derive(Debug)]
@@ -94,6 +125,11 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
     let mut pos = 0;
     let mut line = 1;
     let mut col = 1;
+    // Leading-comment attachment state: comments collect in `pending` until the next token
+    // takes them; a blank line or a `#` directive line clears them.
+    let mut pending: Vec<String> = Vec::new();
+    let mut last_content_line = 0usize;
+    let mut last_token_line = 0usize;
 
     while pos < len {
         // Skip whitespace
@@ -108,22 +144,32 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
             continue;
         }
 
-        // Skip line comments
+        // Line comments produce no token; their text is kept as a leading comment.
         if pos + 1 < len && chars[pos] == '/' && chars[pos + 1] == '/' {
+            let start = pos;
             pos += 2;
             col += 2;
             while pos < len && chars[pos] != '\n' {
                 pos += 1;
             }
+            if line > last_content_line + 1 {
+                pending.clear();
+            }
+            if line != last_token_line {
+                pending.push(line_comment_body(&chars[start..pos].iter().collect::<String>()));
+            }
+            last_content_line = line;
             continue;
         }
 
-        // Skip block comments
+        // Block comments (nesting allowed) produce no token; their text is kept as a
+        // leading comment.
         if pos + 1 < len && chars[pos] == '/' && chars[pos + 1] == '*' {
             let start_line = line;
             let start_col = col;
             pos += 2;
             col += 2;
+            let body_start = pos;
             let mut depth = 1;
             while pos < len && depth > 0 {
                 if pos + 1 < len && chars[pos] == '/' && chars[pos + 1] == '*' {
@@ -151,19 +197,36 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                     message: "unterminated block comment".to_string(),
                 });
             }
+            if start_line > last_content_line + 1 {
+                pending.clear();
+            }
+            if start_line != last_token_line {
+                let body: String = chars[body_start..pos - 2].iter().collect();
+                pending.extend(block_comment_lines(&body));
+            }
+            last_content_line = line;
             continue;
         }
 
-        // Skip preprocessor directives (#include, #pragma, etc.)
+        // Preprocessor directives (#include, #pragma, etc.) produce no token and cut
+        // comment attachment across them.
         if chars[pos] == '#' {
             while pos < len && chars[pos] != '\n' {
                 pos += 1;
             }
+            pending.clear();
+            last_content_line = line;
             continue;
         }
 
         let tok_line = line;
         let tok_col = col;
+        if tok_line > last_content_line + 1 {
+            pending.clear();
+        }
+        let leading = std::mem::take(&mut pending);
+        last_content_line = tok_line;
+        last_token_line = tok_line;
 
         // String literal
         if chars[pos] == '"' {
@@ -200,6 +263,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                 token: Token::StringLiteral(s),
                 line: tok_line,
                 col: tok_col,
+                leading_comments: leading,
             });
             continue;
         }
@@ -238,6 +302,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                     token: Token::IntLiteral(val),
                     line: tok_line,
                     col: tok_col,
+                    leading_comments: leading,
                 });
                 continue;
             }
@@ -286,6 +351,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                     token: Token::FloatLiteral(val),
                     line: tok_line,
                     col: tok_col,
+                    leading_comments: leading,
                 });
             } else {
                 let val: i64 = num_str.parse().map_err(|_| LexError {
@@ -297,6 +363,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                     token: Token::IntLiteral(val),
                     line: tok_line,
                     col: tok_col,
+                    leading_comments: leading,
                 });
             }
             continue;
@@ -364,6 +431,7 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                         token: Token::Ident(stripped.to_string()),
                         line: tok_line,
                         col: tok_col,
+                        leading_comments: leading,
                     });
                     continue;
                 }
@@ -414,7 +482,12 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
                 _ => Token::Ident(ident),
             };
 
-            tokens.push(SpannedToken { token, line: tok_line, col: tok_col });
+            tokens.push(SpannedToken {
+                token,
+                line: tok_line,
+                col: tok_col,
+                leading_comments: leading,
+            });
             continue;
         }
 
@@ -499,10 +572,15 @@ pub fn tokenize(source: &str) -> Result<Vec<SpannedToken>, LexError> {
             }
         };
 
-        tokens.push(SpannedToken { token, line: tok_line, col: tok_col });
+        tokens.push(SpannedToken {
+            token,
+            line: tok_line,
+            col: tok_col,
+            leading_comments: leading,
+        });
     }
 
-    tokens.push(SpannedToken { token: Token::Eof, line, col });
+    tokens.push(SpannedToken { token: Token::Eof, line, col, leading_comments: Vec::new() });
     Ok(tokens)
 }
 

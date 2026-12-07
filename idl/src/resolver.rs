@@ -1,18 +1,19 @@
-/// Type resolution pass: lowers AST to internal representation (IR).
-///
-/// - Resolves typedefs by substituting the underlying type
-/// - Validates all named type references exist
-/// - Auto-assigns enum discriminant values
-/// - Extracts annotations into structured fields (is_key, member_id, etc.)
-/// - Topologically sorts structs so nested types come first
+//! Type resolution pass: lowers AST to internal representation (IR).
+//!
+//! - Resolves typedefs by substituting the underlying type
+//! - Validates all named type references exist
+//! - Auto-assigns enum discriminant values
+//! - Extracts annotations into structured fields (is_key, member_id, etc.)
+//! - Topologically sorts structs so nested types come first
+
 use std::collections::{HashMap, HashSet};
 
 use crate::parser::ast::*;
 use crate::types::*;
 
 /// Compute member_id from a name using MD5 first 4 bytes (little-endian) masked to 28 bits.
-/// Must match `int2dds_derive::codegen::utils::compute_member_id_hash` bit-for-bit so that
-/// derive-macro output and IDL-generator output produce identical wire IDs.
+/// Matches the member IDs that `#[derive(DdsType)]` assigns, so derive-macro output and
+/// IDL-generator output produce identical wire IDs.
 pub fn compute_member_id_hash(name: &str) -> u32 {
     let digest = md5::compute(name.as_bytes());
     let bytes: [u8; 4] = [digest[0], digest[1], digest[2], digest[3]];
@@ -240,10 +241,18 @@ impl Resolver {
 
         let mut constants = Vec::new();
         for (qname, cdef) in &self.const_defs {
+            let resolved_type = self.resolve_type_spec(&cdef.type_spec)?;
+            // No target language has a binary128 literal; the value would need converting at
+            // generation time.
+            if matches!(resolved_type, ResolvedType::F128) {
+                return Err(ResolveError {
+                    message: format!("const '{}': long double constants are not supported", qname),
+                });
+            }
             constants.push(ResolvedConst {
                 name: cdef.name.clone(),
                 qualified_name: qname.to_string(),
-                resolved_type: self.resolve_type_spec(&cdef.type_spec)?,
+                resolved_type,
                 value: const_value(&cdef.value),
             });
         }
@@ -416,6 +425,7 @@ impl Resolver {
             autoid,
             base_type: sdef.base_type.clone(),
             members,
+            comments: sdef.comments.clone(),
         })
     }
 
@@ -465,6 +475,7 @@ impl Resolver {
             is_external,
             default_value,
             hashid,
+            comments: m.comments.clone(),
         })
     }
 
@@ -482,6 +493,7 @@ impl Resolver {
             TypeSpec::Uint64 => Ok(ResolvedType::U64),
             TypeSpec::Float32 => Ok(ResolvedType::F32),
             TypeSpec::Float64 => Ok(ResolvedType::F64),
+            TypeSpec::Float128 => Ok(ResolvedType::F128),
             TypeSpec::String(bound) => Ok(ResolvedType::String { bound: *bound }),
             TypeSpec::WString(bound) => Ok(ResolvedType::WString { bound: *bound }),
             TypeSpec::Sequence(elem, bound) => Ok(ResolvedType::Sequence {
@@ -496,7 +508,10 @@ impl Resolver {
                 let resolved_key = self.resolve_type_spec(key)?;
                 // A floating-point key has neither Eq nor Hash, so it cannot back a Rust
                 // map; reject it rather than emit non-compiling code (spec §7.2.4.2.5).
-                if matches!(resolved_key, ResolvedType::F32 | ResolvedType::F64) {
+                if matches!(
+                    resolved_key,
+                    ResolvedType::F32 | ResolvedType::F64 | ResolvedType::F128
+                ) {
                     return Err(ResolveError {
                         message: "floating-point map key is not supported".to_string(),
                     });

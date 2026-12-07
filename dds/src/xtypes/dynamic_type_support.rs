@@ -25,7 +25,7 @@ use super::dynamic_type::DynamicType;
 
 /// TypeSupport implementation for DynamicData.
 ///
-/// This enables DynamicData to be used with DataReader<DynamicData> and DataWriter<DynamicData>.
+/// This enables DynamicData to be used with `DataReader<DynamicData>` and `DataWriter<DynamicData>`.
 /// Created from a TypeObject received during discovery.
 #[derive(Clone, Debug)]
 pub struct DynamicTypeSupport {
@@ -346,6 +346,7 @@ fn dynamic_value_to_parameter(value: &DynamicValue) -> DdsResult<Parameter> {
         DynamicValue::Uint64(v) => Ok(Parameter::IntegerValue(*v as i128)),
         DynamicValue::Float32(v) => Ok(Parameter::FloatValue(*v as f64)),
         DynamicValue::Float64(v) => Ok(Parameter::FloatValue(*v)),
+        DynamicValue::Float128(v) => Ok(Parameter::FloatValue(v.to_f64())),
         DynamicValue::String(v) => Ok(Parameter::String(v.clone())),
         DynamicValue::WString(v) => Ok(Parameter::String(v.clone())),
         DynamicValue::Char8(v) => Ok(Parameter::CharValue(*v)),

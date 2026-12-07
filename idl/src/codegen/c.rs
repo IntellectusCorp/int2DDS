@@ -1,14 +1,15 @@
-/// C header code generation backend.
-///
-/// Generates .h files with struct definitions and inline CDR serialization functions
-/// that use the int2dds_cdr.h utility library.
+//! C header code generation backend.
+//!
+//! Generates .h files with struct definitions and inline CDR serialization functions
+//! that use the int2dds_cdr.h utility library.
+
 use crate::naming;
 use crate::types::*;
 
 /// String representation mode for C code generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StringMode {
-    /// Current behavior: char field[N] fixed arrays.
+    /// Current behavior: `char field[N]` fixed arrays.
     /// Default for backwards compatibility.
     #[default]
     FixedArray,
@@ -190,6 +191,27 @@ impl<'a> CGen<'a> {
             self.raw(&format!("    {} = {}{}\n", variant_name, v.value, comma));
         }
         self.raw(&format!("}} {};\n", e.name));
+        self.emit_enum_type_info_fn(e);
+    }
+
+    /// Emit `{Enum}_type_info()`: an enum builder carrying the literal values and names
+    /// the derive macro advertises (IDL enums are 32-bit; literal names in PascalCase like
+    /// the generated Rust variants), so enum-typed members resolve by content hash.
+    fn emit_enum_type_info_fn(&mut self, e: &ResolvedEnum) {
+        self.raw(&format!("static inline Int2DdsTypeInfo* {}_type_info(void) {{\n", e.name));
+        self.raw("    Int2DdsTypeInfo *ti;\n");
+        self.raw(&format!(
+            "    int2dds_type_info_create_enum(\"{}\", 32, &ti);\n",
+            e.qualified_name
+        ));
+        for v in &e.variants {
+            self.raw(&format!(
+                "    int2dds_type_info_add_enum_literal(ti, \"{}\", {}, 0);\n",
+                naming::to_pascal_case(&v.name),
+                v.value
+            ));
+        }
+        self.raw("    return ti;\n}\n");
     }
 
     // ---- Bitmask ----
@@ -202,6 +224,26 @@ impl<'a> CGen<'a> {
             let flag_name = format!("{}_{}", prefix, flag.name.to_uppercase());
             self.raw(&format!("#define {} (({})1 << {})\n", flag_name, c_type, flag.position));
         }
+        self.emit_bitmask_type_info_fn(b);
+    }
+
+    /// Emit `{Bitmask}_type_info()`: a bitmask builder with the bit bound and the flag
+    /// positions/names the derive macro advertises (PascalCase like the Rust variants).
+    fn emit_bitmask_type_info_fn(&mut self, b: &ResolvedBitmask) {
+        self.raw(&format!("static inline Int2DdsTypeInfo* {}_type_info(void) {{\n", b.name));
+        self.raw("    Int2DdsTypeInfo *ti;\n");
+        self.raw(&format!(
+            "    int2dds_type_info_create_bitmask(\"{}\", {}, &ti);\n",
+            b.qualified_name, b.bit_bound
+        ));
+        for flag in &b.flags {
+            self.raw(&format!(
+                "    int2dds_type_info_add_bitmask_flag(ti, \"{}\", {});\n",
+                naming::to_pascal_case(&flag.name),
+                flag.position
+            ));
+        }
+        self.raw("    return ti;\n}\n");
     }
 
     // ---- Bitset ----
@@ -252,6 +294,25 @@ impl<'a> CGen<'a> {
             bit_offset += f.bit_width;
         }
         self.raw("}\n");
+        self.emit_bitset_type_info_fn(b);
+    }
+
+    /// Emit `{Bitset}_type_info()`: a bitset builder whose bitfields carry the widths
+    /// and the holder kinds the generated Rust fields have (`u8` up to 8 bits, then
+    /// `u16`/`u32`/`u64`), so the TypeObject byte-matches the derive.
+    fn emit_bitset_type_info_fn(&mut self, b: &ResolvedBitset) {
+        self.raw(&format!("static inline Int2DdsTypeInfo* {}_type_info(void) {{\n", b.name));
+        self.raw("    Int2DdsTypeInfo *ti;\n");
+        self.raw(&format!("    int2dds_type_info_create_bitset(\"{}\", &ti);\n", b.qualified_name));
+        for f in &b.fields {
+            self.raw(&format!(
+                "    int2dds_type_info_add_bitfield(ti, \"{}\", {}, {});\n",
+                f.name,
+                f.bit_width,
+                bitfield_holder_constant(f.bit_width)
+            ));
+        }
+        self.raw("    return ti;\n}\n");
     }
 
     // ---- Union ----
@@ -421,6 +482,9 @@ impl<'a> CGen<'a> {
             self.raw("    if (r.xcdr2) { int2dds_cdr_read_dheader_end(&r, _u_sz, _u_sp); }\n");
         }
         self.raw("    return int2dds_cdr_reader_error(&r) == INT2DDS_CDR_OK;\n}\n");
+
+        self.raw("\n");
+        self.emit_union_type_info_fn(u);
     }
 
     fn union_label_c(&self, label: &ResolvedUnionLabel) -> String {
@@ -429,6 +493,45 @@ impl<'a> CGen<'a> {
             ResolvedUnionLabel::Bool(v) => if *v { "true" } else { "false" }.to_string(),
             ResolvedUnionLabel::Ident(name) => name.clone(),
         }
+    }
+
+    /// Emit `{Union}_type_info()`: a union builder with the discriminator kind, every
+    /// case member (added like a struct member, then given all of its labels) and the
+    /// `default:` member flagged `INT2DDS_MEMBER_DEFAULT` under the implicit default
+    /// discriminator the Rust generator assigns. Member order matches the Rust variants,
+    /// so the TypeObject byte-matches the derive apart from that flag.
+    fn emit_union_type_info_fn(&mut self, u: &ResolvedUnion) {
+        self.raw(&format!("static inline Int2DdsTypeInfo* {}_type_info(void) {{\n", u.name));
+        self.raw("    Int2DdsTypeInfo *ti;\n");
+        let disc = super::discriminator_kind(&u.discriminant_type);
+        self.raw(&format!(
+            "    int2dds_type_info_create_union(\"{}\", {}, {}, &ti);\n",
+            u.qualified_name,
+            super::extensibility_code(u.extensibility),
+            Self::resolved_type_to_field_constant(&disc).unwrap_or("INT2DDS_FIELD_INT32")
+        ));
+        for case in &u.cases {
+            let m = super::union_case_member(&case.member);
+            self.emit_type_info_field_with_flags(&m, "0", &u.name);
+            for label in &case.labels {
+                if let Some(value) = super::union_label_value(self.model, label) {
+                    self.raw(&format!(
+                        "    int2dds_type_info_add_union_label(ti, \"{}\", {});\n",
+                        m.name, value
+                    ));
+                }
+            }
+        }
+        if let Some(dc) = &u.default_case {
+            let m = super::union_case_member(dc);
+            self.emit_type_info_field_with_flags(&m, "INT2DDS_MEMBER_DEFAULT", &u.name);
+            self.raw(&format!(
+                "    int2dds_type_info_add_union_label(ti, \"{}\", {});\n",
+                m.name,
+                super::union_default_label(u)
+            ));
+        }
+        self.raw("    return ti;\n}\n");
     }
 
     // ---- Struct ----
@@ -486,6 +589,9 @@ impl<'a> CGen<'a> {
     }
 
     fn emit_struct_typedef(&mut self, s: &ResolvedStruct) {
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::C) {
+            self.raw(&format!("{}\n", l));
+        }
         self.raw(&format!("struct {} {{\n", s.name));
         // If there's a base type, insert parent as first member
         if let Some(base) = &s.base_type {
@@ -493,6 +599,9 @@ impl<'a> CGen<'a> {
             self.raw(&format!("    {} parent;\n", simple));
         }
         for m in &s.members {
+            for l in super::render_comments(&m.comments, "    ", super::CommentTarget::C) {
+                self.raw(&format!("{}\n", l));
+            }
             let field_decl = self.field_declaration(m);
             self.raw(&format!("    {};\n", field_decl));
         }
@@ -546,6 +655,7 @@ impl<'a> CGen<'a> {
             ResolvedType::U64 => format!("uint64_t {}", name),
             ResolvedType::F32 => format!("float {}", name),
             ResolvedType::F64 => format!("double {}", name),
+            ResolvedType::F128 => format!("Int2DdsFloat128 {}", name),
             ResolvedType::Char => format!("char {}", name),
             ResolvedType::WChar => format!("uint16_t {}", name),
             ResolvedType::String { bound } => match self.opts.string_mode {
@@ -619,6 +729,7 @@ impl<'a> CGen<'a> {
             ResolvedType::U64 => "uint64_t".to_string(),
             ResolvedType::F32 => "float".to_string(),
             ResolvedType::F64 => "double".to_string(),
+            ResolvedType::F128 => "Int2DdsFloat128".to_string(),
             ResolvedType::Char => "char".to_string(),
             ResolvedType::WChar => "uint16_t".to_string(),
             ResolvedType::String { .. } => match self.opts.string_mode {
@@ -881,6 +992,9 @@ impl<'a> CGen<'a> {
             ResolvedType::F64 => {
                 self.raw(&format!("{}int2dds_cdr_write_f64(&w, {});\n", indent, accessor));
             }
+            ResolvedType::F128 => {
+                self.raw(&format!("{}int2dds_cdr_write_f128(&w, {});\n", indent, accessor));
+            }
             ResolvedType::Char => {
                 self.raw(&format!("{}int2dds_cdr_write_u8(&w, (uint8_t){});\n", indent, accessor));
             }
@@ -895,7 +1009,7 @@ impl<'a> CGen<'a> {
                     "{}while (_wlen < {} && {}[_wlen]) _wlen++;\n",
                     indent, len, accessor
                 ));
-                self.raw(&format!("{}int2dds_cdr_write_u32(&w, _wlen);\n", indent));
+                self.raw(&format!("{}int2dds_cdr_write_u32(&w, _wlen * 2);\n", indent));
                 self.raw(&format!("{}for (uint32_t _wi = 0; _wi < _wlen; _wi++) int2dds_cdr_write_u16(&w, {}[_wi]);\n", indent, accessor));
                 self.raw(&format!("{}}}\n", indent));
             }
@@ -911,6 +1025,10 @@ impl<'a> CGen<'a> {
                 self.raw(&format!("{}{}(&w, ({}){});\n", indent, write_fn, cast_type, accessor));
             }
             ResolvedType::Sequence { element, .. } => {
+                let needs_dh = Self::element_needs_dheader(element);
+                if needs_dh {
+                    self.emit_write_dheader_begin("_seq_dh", indent);
+                }
                 self.raw(&format!(
                     "{}int2dds_cdr_write_seq_header(&w, {}.length);\n",
                     indent, accessor
@@ -932,8 +1050,15 @@ impl<'a> CGen<'a> {
                     );
                     self.raw(&format!("{}}}\n", indent));
                 }
+                if needs_dh {
+                    self.emit_write_dheader_end("_seq_dh", indent);
+                }
             }
             ResolvedType::Array { element, size } => {
+                let needs_dh = Self::element_needs_dheader(element);
+                if needs_dh {
+                    self.emit_write_dheader_begin("_arr_dh", indent);
+                }
                 if let Some(kind) = self.bulk_element(element) {
                     self.emit_bulk_write(kind, accessor, &size.to_string(), indent);
                 } else {
@@ -946,16 +1071,15 @@ impl<'a> CGen<'a> {
                     );
                     self.raw(&format!("{}}}\n", indent));
                 }
+                if needs_dh {
+                    self.emit_write_dheader_end("_arr_dh", indent);
+                }
             }
             ResolvedType::Map { key, value, .. } => {
-                let needs_dh = Self::sequence_element_needs_dheader(key)
-                    || Self::sequence_element_needs_dheader(value);
+                let needs_dh =
+                    Self::element_needs_dheader(key) || Self::element_needs_dheader(value);
                 if needs_dh {
-                    self.raw(&format!("{}{{ size_t _map_dh = 0;\n", indent));
-                    self.raw(&format!(
-                        "{}if (w.xcdr2) {{ int2dds_cdr_write_dheader_begin(&w, &_map_dh); }}\n",
-                        indent
-                    ));
+                    self.emit_write_dheader_begin("_map_dh", indent);
                 }
                 self.raw(&format!(
                     "{}int2dds_cdr_write_seq_header(&w, {}.length);\n",
@@ -971,11 +1095,7 @@ impl<'a> CGen<'a> {
                 self.emit_write_field_indented(value, &val_acc, &format!("{}    ", indent));
                 self.raw(&format!("{}}}\n", indent));
                 if needs_dh {
-                    self.raw(&format!(
-                        "{}if (w.xcdr2) {{ int2dds_cdr_write_dheader_finalize(&w, _map_dh); }}\n",
-                        indent
-                    ));
-                    self.raw(&format!("{}}}\n", indent));
+                    self.emit_write_dheader_end("_map_dh", indent);
                 }
             }
             ResolvedType::Struct(type_name) => {
@@ -1157,6 +1277,9 @@ impl<'a> CGen<'a> {
             ResolvedType::F64 => {
                 self.raw(&format!("{}int2dds_cdr_read_f64(&r, &{});\n", indent, accessor));
             }
+            ResolvedType::F128 => {
+                self.raw(&format!("{}int2dds_cdr_read_f128(&r, &{});\n", indent, accessor));
+            }
             ResolvedType::Char => {
                 self.raw(&format!("{}int2dds_cdr_read_u8(&r, (uint8_t*)&{});\n", indent, accessor));
             }
@@ -1187,6 +1310,7 @@ impl<'a> CGen<'a> {
                 let max_len = bound.unwrap_or(self.opts.default_string_bound);
                 self.raw(&format!("{}{{ uint32_t _wlen;\n", indent));
                 self.raw(&format!("{}int2dds_cdr_read_u32(&r, &_wlen);\n", indent));
+                self.raw(&format!("{}_wlen /= 2;\n", indent));
                 self.raw(&format!("{}if (_wlen > {}) _wlen = {};\n", indent, max_len, max_len));
                 self.raw(&format!("{}for (uint32_t _wi = 0; _wi < _wlen; _wi++) int2dds_cdr_read_u16(&r, &{}[_wi]);\n", indent, accessor));
                 self.raw(&format!("{}{}[_wlen] = 0;\n", indent, accessor));
@@ -1204,6 +1328,10 @@ impl<'a> CGen<'a> {
                 self.raw(&format!("{}{}(&r, ({}*)&{});\n", indent, read_fn, cast_type, accessor));
             }
             ResolvedType::Sequence { element, bound } => {
+                let needs_dh = Self::element_needs_dheader(element);
+                if needs_dh {
+                    self.emit_read_dheader_begin("_seq", indent);
+                }
                 self.raw(&format!(
                     "{}int2dds_cdr_read_seq_header(&r, &{}.length);\n",
                     indent, accessor
@@ -1255,8 +1383,15 @@ impl<'a> CGen<'a> {
                     );
                     self.raw(&format!("{}}}\n", indent));
                 }
+                if needs_dh {
+                    self.emit_read_dheader_end("_seq", indent);
+                }
             }
             ResolvedType::Array { element, size } => {
+                let needs_dh = Self::element_needs_dheader(element);
+                if needs_dh {
+                    self.emit_read_dheader_begin("_arr", indent);
+                }
                 if let Some(kind) = self.bulk_element(element) {
                     self.emit_bulk_read(kind, accessor, &size.to_string(), indent);
                 } else {
@@ -1269,16 +1404,15 @@ impl<'a> CGen<'a> {
                     );
                     self.raw(&format!("{}}}\n", indent));
                 }
+                if needs_dh {
+                    self.emit_read_dheader_end("_arr", indent);
+                }
             }
             ResolvedType::Map { key, value, .. } => {
-                let needs_dh = Self::sequence_element_needs_dheader(key)
-                    || Self::sequence_element_needs_dheader(value);
+                let needs_dh =
+                    Self::element_needs_dheader(key) || Self::element_needs_dheader(value);
                 if needs_dh {
-                    self.raw(&format!("{}{{ uint32_t _map_sz = 0; size_t _map_sp = 0;\n", indent));
-                    self.raw(&format!(
-                        "{}if (r.xcdr2) {{ int2dds_cdr_read_dheader(&r, &_map_sz, &_map_sp); }}\n",
-                        indent
-                    ));
+                    self.emit_read_dheader_begin("_map", indent);
                 }
                 self.raw(&format!(
                     "{}int2dds_cdr_read_seq_header(&r, &{}.length);\n",
@@ -1294,11 +1428,7 @@ impl<'a> CGen<'a> {
                 self.emit_read_field_indented(value, &val_acc, &format!("{}    ", indent));
                 self.raw(&format!("{}}}\n", indent));
                 if needs_dh {
-                    self.raw(&format!(
-                        "{}if (r.xcdr2) {{ int2dds_cdr_read_dheader_end(&r, _map_sz, _map_sp); }}\n",
-                        indent
-                    ));
-                    self.raw(&format!("{}}}\n", indent));
+                    self.emit_read_dheader_end("_map", indent);
                 }
             }
             ResolvedType::Struct(type_name) => {
@@ -1410,17 +1540,59 @@ impl<'a> CGen<'a> {
         self.raw(&format!("{}{};\n", indent, call));
     }
 
-    /// Check if a sequence needs an outer DHEADER in XCDR2.
-    fn sequence_element_needs_dheader(element: &ResolvedType) -> bool {
+    /// XCDR2 frames a collection with a DHEADER iff its element type is not a
+    /// primitive (DDS-XTypes 7.4.3.5.3 rules 9/12). Enums and bitmasks count as
+    /// non-primitive here, matching the Rust `IS_PRIMITIVE` split.
+    fn element_needs_dheader(element: &ResolvedType) -> bool {
         matches!(
             element,
             ResolvedType::String { .. }
                 | ResolvedType::WString { .. }
                 | ResolvedType::Struct(_)
+                | ResolvedType::Enum(_)
+                | ResolvedType::Bitmask(_)
                 | ResolvedType::Sequence { .. }
                 | ResolvedType::Array { .. }
                 | ResolvedType::Map { .. }
         )
+    }
+
+    /// Open a block that frames the following collection write with an XCDR2
+    /// DHEADER; `emit_write_dheader_end` closes it.
+    fn emit_write_dheader_begin(&mut self, token: &str, indent: &str) {
+        self.raw(&format!("{}{{ size_t {} = 0;\n", indent, token));
+        self.raw(&format!(
+            "{}if (w.xcdr2) {{ int2dds_cdr_write_dheader_begin(&w, &{}); }}\n",
+            indent, token
+        ));
+    }
+
+    fn emit_write_dheader_end(&mut self, token: &str, indent: &str) {
+        self.raw(&format!(
+            "{}if (w.xcdr2) {{ int2dds_cdr_write_dheader_finalize(&w, {}); }}\n",
+            indent, token
+        ));
+        self.raw(&format!("{}}}\n", indent));
+    }
+
+    /// Read-side counterpart of `emit_write_dheader_begin`; declares `<prefix>_sz`
+    /// and `<prefix>_sp`.
+    fn emit_read_dheader_begin(&mut self, prefix: &str, indent: &str) {
+        self.raw(&format!("{}{{ uint32_t {p}_sz = 0; size_t {p}_sp = 0;\n", indent, p = prefix));
+        self.raw(&format!(
+            "{}if (r.xcdr2) {{ int2dds_cdr_read_dheader(&r, &{p}_sz, &{p}_sp); }}\n",
+            indent,
+            p = prefix
+        ));
+    }
+
+    fn emit_read_dheader_end(&mut self, prefix: &str, indent: &str) {
+        self.raw(&format!(
+            "{}if (r.xcdr2) {{ int2dds_cdr_read_dheader_end(&r, {p}_sz, {p}_sp); }}\n",
+            indent,
+            p = prefix
+        ));
+        self.raw(&format!("{}}}\n", indent));
     }
 
     /// Look up a bitset by name, returning it if found.
@@ -1429,10 +1601,14 @@ impl<'a> CGen<'a> {
         self.model.bitsets.iter().find(|b| b.name == simple)
     }
 
-    /// Look up a bitmask by name, returning it if found.
+    /// Resolve a bitmask by qualified or leaf name across the local model and imported types.
     fn find_bitmask(&self, name: &str) -> Option<&ResolvedBitmask> {
         let simple = name.rsplit("::").next().unwrap_or(name);
-        self.model.bitmasks.iter().find(|b| b.name == simple)
+        self.model
+            .bitmasks
+            .iter()
+            .chain(self.model.imported.bitmasks.iter())
+            .find(|b| b.name == simple)
     }
 
     /// Generate a C struct member declaration for a map key or value field.
@@ -1516,6 +1692,7 @@ impl<'a> CGen<'a> {
             ResolvedType::U64 => Some("INT2DDS_FIELD_UINT64"),
             ResolvedType::F32 => Some("INT2DDS_FIELD_FLOAT32"),
             ResolvedType::F64 => Some("INT2DDS_FIELD_FLOAT64"),
+            ResolvedType::F128 => Some("INT2DDS_FIELD_FLOAT128"),
             ResolvedType::String { .. } => Some("INT2DDS_FIELD_STRING"),
             ResolvedType::WString { .. } => Some("INT2DDS_FIELD_WSTRING"),
             _ => None,
@@ -1535,6 +1712,7 @@ impl<'a> CGen<'a> {
             ResolvedType::U64 => "u64".to_string(),
             ResolvedType::F32 => "f32".to_string(),
             ResolvedType::F64 => "f64".to_string(),
+            ResolvedType::F128 => "Float128".to_string(),
             ResolvedType::Char => "char".to_string(),
             ResolvedType::WChar => "WChar".to_string(),
             ResolvedType::String { .. } => "String".to_string(),
@@ -1609,10 +1787,40 @@ impl<'a> CGen<'a> {
     }
 
     /// True when `name` resolves to a struct (local or imported), not an enum, bitmask,
-    /// bitset, union, or externally-declared type. Only such types have a generated
-    /// `{Name}_type_info()` builder to reference by content-hash.
+    /// bitset, union, or externally-declared type.
     fn is_model_struct(&self, name: &str) -> bool {
         self.find_struct(name).is_some()
+    }
+
+    /// Resolve an enum by qualified or leaf name across the local model and imported types.
+    fn find_enum(&self, name: &str) -> Option<&ResolvedEnum> {
+        let simple = name.rsplit("::").next().unwrap_or(name);
+        self.model.enums.iter().chain(self.model.imported.enums.iter()).find(|e| e.name == simple)
+    }
+
+    /// Resolve a local union by qualified or leaf name.
+    fn find_union(&self, name: &str) -> Option<&ResolvedUnion> {
+        let simple = name.rsplit("::").next().unwrap_or(name);
+        self.model.unions.iter().find(|u| u.name == simple)
+    }
+
+    /// The leaf name of the named type behind `ty` when a generated `{Name}_type_info()`
+    /// builder exists for it: a struct, union or bitset (all `ResolvedType::Struct` in the
+    /// IR), an enum, or a bitmask. `None` for scalars, collections and unresolved names.
+    fn nested_builder_name<'t>(&self, ty: &'t ResolvedType) -> Option<&'t str> {
+        let name = match ty {
+            ResolvedType::Struct(name)
+                if self.is_model_struct(name)
+                    || self.find_union(name).is_some()
+                    || self.find_bitset(name).is_some() =>
+            {
+                name
+            }
+            ResolvedType::Enum(name) if self.find_enum(name).is_some() => name,
+            ResolvedType::Bitmask(name) if self.find_bitmask(name).is_some() => name,
+            _ => return None,
+        };
+        Some(name.rsplit("::").next().unwrap_or(name))
     }
 
     /// All members including inherited ones (ancestors first), matching the C#/Python
@@ -1629,18 +1837,34 @@ impl<'a> CGen<'a> {
         all
     }
 
-    /// The nested in-model struct this member would reference via a content-hash
-    /// `{Name}_type_info()` call, if any — the same edges `try_emit_nested_ti` follows.
-    fn nested_struct_target(m: &ResolvedMember) -> Option<&str> {
-        match &m.resolved_type {
-            ResolvedType::Struct(sname) if !m.is_external => Some(sname.as_str()),
-            ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
-                match element.as_ref() {
-                    ResolvedType::Struct(ename) => Some(ename.as_str()),
-                    _ => None,
-                }
-            }
+    /// The nested in-model struct or union a member of type `ty` would reference via a
+    /// content-hash `{Name}_type_info()` call, if any — the same edges
+    /// `try_emit_nested_ti` follows. Enums, bitmasks and bitsets are leaves.
+    fn nested_target_type(ty: &ResolvedType) -> Option<&str> {
+        match ty {
+            ResolvedType::Struct(sname) => Some(sname.as_str()),
+            ResolvedType::Sequence { element, .. }
+            | ResolvedType::Array { element, .. }
+            | ResolvedType::Map { value: element, .. } => match element.as_ref() {
+                ResolvedType::Struct(ename) => Some(ename.as_str()),
+                _ => None,
+            },
             _ => None,
+        }
+    }
+
+    /// The member types the content-hash walk follows out of the struct or union `name`.
+    fn nested_member_types(&self, name: &str) -> Vec<ResolvedType> {
+        if let Some(s) = self.find_struct(name) {
+            self.collect_all_members(s).into_iter().map(|m| m.resolved_type).collect()
+        } else if let Some(u) = self.find_union(name) {
+            u.cases
+                .iter()
+                .map(|c| c.member.resolved_type.clone())
+                .chain(u.default_case.iter().map(|d| d.resolved_type.clone()))
+                .collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -1661,11 +1885,8 @@ impl<'a> CGen<'a> {
         if !visited.insert(from_simple.to_string()) {
             return false;
         }
-        let Some(s) = self.find_struct(from_simple) else {
-            return false;
-        };
-        for m in self.collect_all_members(s) {
-            if let Some(next) = Self::nested_struct_target(&m) {
+        for ty in self.nested_member_types(from_simple) {
+            if let Some(next) = Self::nested_target_type(&ty) {
                 if self.nested_reaches(next, target_simple, visited) {
                     return true;
                 }
@@ -1674,25 +1895,21 @@ impl<'a> CGen<'a> {
         false
     }
 
-    /// If `m` is (or is a sequence/array of) an in-model, non-@external nested struct,
-    /// emit its content-hash type_info field — build the nested `{Name}_type_info()`, add
-    /// it via the matching `*_nested_field` builder (content-hash CompleteTypeId, so the
-    /// runtime resolves the full definition and recurses into @key members, matching derive
-    /// and the C#/Python bindings), then destroy it — and return true. Otherwise return
-    /// false so the caller falls back to the name-hash / scalar paths.
+    /// If `m` is (or is a sequence/array/map-value of) an in-model named type with a
+    /// generated builder — struct, union, bitset, enum or bitmask — emit its content-hash
+    /// type_info field: build the nested `{Name}_type_info()`, add it via the matching
+    /// `*_nested_field` builder (content-hash CompleteTypeId, so the runtime resolves the
+    /// full definition and recurses into @key members, matching derive and the C#/Python
+    /// bindings), then destroy it — and return true. An `@external` nested struct takes
+    /// this same path with the EXTERNAL member flag, exactly as the derive treats
+    /// `Box<T>`. Otherwise return false so the caller falls back to the name-hash /
+    /// scalar paths.
     fn try_emit_nested_ti(&mut self, m: &ResolvedMember, flags: &str, owner: &str) -> bool {
         let name = &m.name;
         let var = format!("_nti_{}", name);
         let (nested_name, add_stmt) = match &m.resolved_type {
-            ResolvedType::Struct(sname) if !m.is_external && self.is_model_struct(sname) => (
-                sname,
-                format!(
-                    "int2dds_type_info_add_nested_field(ti, \"{}\", {}, {});",
-                    name, var, flags
-                ),
-            ),
-            ResolvedType::Sequence { element, bound } => match element.as_ref() {
-                ResolvedType::Struct(ename) if self.is_model_struct(ename) => (
+            ResolvedType::Sequence { element, bound } => match self.nested_builder_name(element) {
+                Some(ename) => (
                     ename,
                     format!(
                         "int2dds_type_info_add_sequence_of_nested_field(ti, \"{}\", {}, {}, {});",
@@ -1702,19 +1919,48 @@ impl<'a> CGen<'a> {
                         flags
                     ),
                 ),
-                _ => return false,
+                None => return false,
             },
-            ResolvedType::Array { element, size } => match element.as_ref() {
-                ResolvedType::Struct(ename) if self.is_model_struct(ename) => (
+            ResolvedType::Array { element, size } => match self.nested_builder_name(element) {
+                Some(ename) => (
                     ename,
                     format!(
                         "int2dds_type_info_add_array_of_nested_field(ti, \"{}\", {}, {}, {});",
                         name, var, size, flags
                     ),
                 ),
-                _ => return false,
+                None => return false,
             },
-            _ => return false,
+            ResolvedType::Map { key, value, bound } => {
+                let Some(key_const) = Self::resolved_type_to_field_constant(key) else {
+                    return false;
+                };
+                match self.nested_builder_name(value) {
+                    Some(vname) => (
+                        vname,
+                        format!(
+                            "int2dds_type_info_add_map_of_nested_field(ti, \"{}\", {}, {}, {}, {}, {});",
+                            name,
+                            key_const,
+                            super::scalar_string_bound(key),
+                            var,
+                            bound.unwrap_or(0),
+                            flags
+                        ),
+                    ),
+                    None => return false,
+                }
+            }
+            other => match self.nested_builder_name(other) {
+                Some(nname) => (
+                    nname,
+                    format!(
+                        "int2dds_type_info_add_nested_field(ti, \"{}\", {}, {});",
+                        name, var, flags
+                    ),
+                ),
+                None => return false,
+            },
         };
         // Cycle guard: emitting `{nested}_type_info()` inside `{owner}_type_info()` must not
         // close a call-graph cycle (self- or mutual recursion), or the generated C recurses
@@ -1723,9 +1969,8 @@ impl<'a> CGen<'a> {
         if self.nested_reaches(nested_name, owner, &mut visited) {
             return false;
         }
-        let simple = nested_name.rsplit("::").next().unwrap_or(nested_name);
         self.raw("    {\n");
-        self.raw(&format!("        Int2DdsTypeInfo *{} = {}_type_info();\n", var, simple));
+        self.raw(&format!("        Int2DdsTypeInfo *{} = {}_type_info();\n", var, nested_name));
         self.raw(&format!("        {}\n", add_stmt));
         self.raw(&format!("        int2dds_type_info_destroy({});\n", var));
         self.raw("    }\n");
@@ -1733,12 +1978,38 @@ impl<'a> CGen<'a> {
     }
 
     fn emit_type_info_field(&mut self, m: &ResolvedMember, owner: &str) {
+        let flags = Self::member_flags_literal(m);
+        self.emit_type_info_field_with_flags(m, &flags, owner);
+    }
+
+    /// Emit the builder call for member `m` of `owner` with an explicit `INT2DDS_MEMBER_*`
+    /// flags literal: nested named types by content hash, scalar maps by their key/value
+    /// kinds, then the name-hash and scalar fallbacks.
+    fn emit_type_info_field_with_flags(&mut self, m: &ResolvedMember, flags: &str, owner: &str) {
         let name = &m.name;
         let ty = &m.resolved_type;
-        let flags = Self::member_flags_literal(m);
 
-        if self.try_emit_nested_ti(m, &flags, owner) {
+        if self.try_emit_nested_ti(m, flags, owner) {
             return;
+        }
+
+        if let ResolvedType::Map { key, value, bound } = ty {
+            if let (Some(key_const), Some(value_const)) = (
+                Self::resolved_type_to_field_constant(key),
+                Self::resolved_type_to_field_constant(value),
+            ) {
+                self.raw(&format!(
+                    "    int2dds_type_info_add_map_field(ti, \"{}\", {}, {}, {}, {}, {}, {});\n",
+                    name,
+                    key_const,
+                    super::scalar_string_bound(key),
+                    value_const,
+                    super::scalar_string_bound(value),
+                    bound.unwrap_or(0),
+                    flags
+                ));
+                return;
+            }
         }
 
         match ty {
@@ -1828,17 +2099,12 @@ impl<'a> CGen<'a> {
     }
 
     fn emit_type_info_fn(&mut self, s: &ResolvedStruct) {
-        let ext_int = match s.extensibility {
-            ExtensibilityKind::Final => 0,
-            ExtensibilityKind::Appendable => 1,
-            ExtensibilityKind::Mutable => 2,
-        };
-
         self.raw(&format!("static inline Int2DdsTypeInfo* {}_type_info(void) {{\n", s.name));
         self.raw("    Int2DdsTypeInfo *ti;\n");
         self.raw(&format!(
             "    int2dds_type_info_create(\"{}\", {}, &ti);\n",
-            s.qualified_name, ext_int
+            s.qualified_name,
+            super::extensibility_code(s.extensibility)
         ));
 
         let members = self.collect_all_members(s);
@@ -2041,6 +2307,12 @@ fn bitfield_c_type(bit_width: u32) -> &'static str {
         17..=32 => "uint32_t",
         _ => "uint64_t",
     }
+}
+
+/// The `INT2DDS_FIELD_*` holder kind the derive advertises for a `bitfield<bit_width>`.
+fn bitfield_holder_constant(bit_width: u32) -> &'static str {
+    CGen::resolved_type_to_field_constant(&super::bitfield_holder_kind(bit_width))
+        .unwrap_or("INT2DDS_FIELD_UINT64")
 }
 
 #[cfg(test)]
@@ -2464,6 +2736,319 @@ mod tests {
         let code = generate(&model, "Data.idl", &COptions::default());
 
         assert!(code.contains("int32_t* large_data;"));
+    }
+
+    #[test]
+    fn test_external_nested_struct_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            @final
+            struct Inner {
+                long v;
+            };
+            @final
+            struct Outer {
+                @key long id;
+                @external Inner ext;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Outer.idl", &COptions::default());
+
+        assert!(code.contains("Int2DdsTypeInfo *_nti_ext = Inner_type_info();"), "{}", code);
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_nested_field(ti, \"ext\", _nti_ext, INT2DDS_MEMBER_EXTERNAL);"
+            ),
+            "{}",
+            code
+        );
+        assert!(!code.contains("add_named_type_field(ti, \"ext\""), "{}", code);
+    }
+
+    #[test]
+    fn test_enum_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            enum Color { RED, GREEN, BLUE };
+            @final
+            struct Painted {
+                @key long id;
+                Color color;
+                sequence<Color> palette;
+                Color corners[2];
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Painted.idl", &COptions::default());
+
+        assert!(
+            code.contains("static inline Int2DdsTypeInfo* Color_type_info(void) {"),
+            "{}",
+            code
+        );
+        assert!(code.contains("int2dds_type_info_create_enum(\"Color\", 32, &ti);"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_enum_literal(ti, \"Red\", 0, 0);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_enum_literal(ti, \"Blue\", 2, 0);"),
+            "{}",
+            code
+        );
+        assert!(code.contains("Int2DdsTypeInfo *_nti_color = Color_type_info();"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"color\", _nti_color, 0);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_sequence_of_nested_field(ti, \"palette\", _nti_palette, 0, 0);"
+            ),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_array_of_nested_field(ti, \"corners\", _nti_corners, 2, 0);"
+            ),
+            "{}",
+            code
+        );
+        assert!(!code.contains("_named_type_field(ti, \"color\""), "{}", code);
+        assert!(!code.contains("_named_field(ti, \"palette\""), "{}", code);
+    }
+
+    #[test]
+    fn test_bitmask_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            @bit_bound(8)
+            bitmask Perm { READ, WRITE, @position(5) ADMIN };
+            @final
+            struct Guarded {
+                @key long id;
+                Perm perm;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Guarded.idl", &COptions::default());
+
+        assert!(code.contains("static inline Int2DdsTypeInfo* Perm_type_info(void) {"), "{}", code);
+        assert!(code.contains("int2dds_type_info_create_bitmask(\"Perm\", 8, &ti);"), "{}", code);
+        assert!(code.contains("int2dds_type_info_add_bitmask_flag(ti, \"Read\", 0);"), "{}", code);
+        assert!(code.contains("int2dds_type_info_add_bitmask_flag(ti, \"Admin\", 5);"), "{}", code);
+        assert!(code.contains("Int2DdsTypeInfo *_nti_perm = Perm_type_info();"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"perm\", _nti_perm, 0);"),
+            "{}",
+            code
+        );
+        assert!(!code.contains("PermValue"), "{}", code);
+    }
+
+    #[test]
+    fn test_bitset_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            bitset Bits {
+                bitfield<3> a;
+                bitfield<10> b;
+                bitfield<20> c;
+            };
+            @final
+            struct Packed {
+                @key long id;
+                Bits bits;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Packed.idl", &COptions::default());
+
+        assert!(code.contains("static inline Int2DdsTypeInfo* Bits_type_info(void) {"), "{}", code);
+        assert!(code.contains("int2dds_type_info_create_bitset(\"Bits\", &ti);"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_bitfield(ti, \"a\", 3, INT2DDS_FIELD_BYTE);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_bitfield(ti, \"b\", 10, INT2DDS_FIELD_UINT16);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_bitfield(ti, \"c\", 20, INT2DDS_FIELD_UINT32);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"bits\", _nti_bits, 0);"),
+            "{}",
+            code
+        );
+    }
+
+    #[test]
+    fn test_union_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            @final
+            struct Inner { long x; };
+            union Choice switch (long) {
+                case 0:
+                case 1:
+                    long num;
+                case 2:
+                    string<16> text;
+                case 3:
+                    Inner inner;
+                default:
+                    octet other;
+            };
+            union Flag switch (boolean) {
+                case TRUE: long yes;
+                case FALSE: string no;
+            };
+            @final
+            struct Holder {
+                @key long id;
+                Choice choice;
+                Flag flag;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Holder.idl", &COptions::default());
+
+        assert!(
+            code.contains("static inline Int2DdsTypeInfo* Choice_type_info(void) {"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                "int2dds_type_info_create_union(\"Choice\", 1, INT2DDS_FIELD_INT32, &ti);"
+            ),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_field(ti, \"Num\", INT2DDS_FIELD_INT32, 0);"),
+            "{}",
+            code
+        );
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"Num\", 0);"), "{}", code);
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"Num\", 1);"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_string_field(ti, \"Text\", 16, 0);"),
+            "{}",
+            code
+        );
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"Text\", 2);"), "{}", code);
+        assert!(code.contains("Int2DdsTypeInfo *_nti_Inner = Inner_type_info();"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"Inner\", _nti_Inner, 0);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_field(ti, \"Other\", INT2DDS_FIELD_BYTE, INT2DDS_MEMBER_DEFAULT);"
+            ),
+            "{}",
+            code
+        );
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"Other\", -1);"), "{}", code);
+
+        assert!(
+            code.contains("int2dds_type_info_create_union(\"Flag\", 1, INT2DDS_FIELD_BYTE, &ti);"),
+            "{}",
+            code
+        );
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"Yes\", 1);"), "{}", code);
+        assert!(code.contains("int2dds_type_info_add_union_label(ti, \"No\", 0);"), "{}", code);
+
+        assert!(code.contains("Int2DdsTypeInfo *_nti_choice = Choice_type_info();"), "{}", code);
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"choice\", _nti_choice, 0);"),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains("int2dds_type_info_add_nested_field(ti, \"flag\", _nti_flag, 0);"),
+            "{}",
+            code
+        );
+        assert!(!code.contains("_named_type_field(ti, \"choice\""), "{}", code);
+        // Inner_type_info() must be defined before Choice_type_info() uses it.
+        let inner_def = code.find("Int2DdsTypeInfo* Inner_type_info(void)").unwrap();
+        let choice_def = code.find("Int2DdsTypeInfo* Choice_type_info(void)").unwrap();
+        assert!(inner_def < choice_def, "{}", code);
+    }
+
+    #[test]
+    fn test_map_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            enum Kind { A, B };
+            @final
+            struct Value { long code; };
+            @final
+            struct Table {
+                @key long id;
+                map<string, long> counts;
+                map<long, Value> values;
+                map<string<8>, double, 10> bounded;
+                map<Kind, long> by_kind;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Table.idl", &COptions::default());
+
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_map_field(ti, \"counts\", INT2DDS_FIELD_STRING, 0, INT2DDS_FIELD_INT32, 0, 0, 0);"
+            ),
+            "{}",
+            code
+        );
+        assert!(code.contains("Int2DdsTypeInfo *_nti_values = Value_type_info();"), "{}", code);
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_map_of_nested_field(ti, \"values\", INT2DDS_FIELD_INT32, 0, _nti_values, 0, 0);"
+            ),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                "int2dds_type_info_add_map_field(ti, \"bounded\", INT2DDS_FIELD_STRING, 8, INT2DDS_FIELD_FLOAT64, 0, 10, 0);"
+            ),
+            "{}",
+            code
+        );
+        // An enum key has no scalar kind: that member keeps the name-hash fallback.
+        assert!(
+            code.contains("int2dds_type_info_add_named_type_field(ti, \"by_kind\", \"HashMap < Kind , i32 >\", 0);"),
+            "{}",
+            code
+        );
+        assert!(!code.contains("\"HashMap < String , i32 >\""), "{}", code);
     }
 
     #[test]

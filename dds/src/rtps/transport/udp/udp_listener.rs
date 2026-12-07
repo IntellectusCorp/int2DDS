@@ -6,17 +6,29 @@ use core::net::{Ipv4Addr, SocketAddr};
 use log::{debug, error};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use socket2::{Domain, Protocol, SockAddr, Socket as Socket2, Type};
-use std::env;
 use std::net::UdpSocket as StdUdpSocket;
 
 use crate::rtps::common::locator::{Locator, MULTICAST_IP};
+use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::udp::recv_arena::{
     RecvArena, DEFAULT_RECV_ARENA_CHUNK_BYTES, MAX_UDP_PACKET_BYTES,
 };
+use crate::rtps::transport::udp::socket_buffer::configure_recv_buffer;
 
 // One arena per listener; reused across every incoming datagram on this socket.
 fn new_recv_arena() -> RecvArena {
     RecvArena::new(DEFAULT_RECV_ARENA_CHUNK_BYTES, MAX_UDP_PACKET_BYTES)
+}
+
+fn is_port_in_use(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+}
+
+fn unicast_bind_error(port: u16, participant_id: u32, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        format!("Failed to bind unicast port {port} for participant id {participant_id}: {error}"),
+    )
 }
 
 #[derive(Debug)]
@@ -24,8 +36,8 @@ pub(crate) struct UdpListener {
     port: u16,
     socket: Option<mio::net::UdpSocket>,
     recv_arena: RecvArena,
-    // What the kernel actually granted (getsockopt, post-set) - not what was
-    // requested. Linux clamps to net.core.rmem_max and then doubles the result.
+    // What the kernel actually granted (getsockopt, post-set) - not what was requested.
+    // Linux doubles a set size after capping it; an untouched socket reports rmem_default.
     recv_buffer_size: Option<usize>,
 }
 
@@ -36,30 +48,92 @@ impl Drop for UdpListener {
 }
 
 impl UdpListener {
-    // INT2DDS_UDP_SOCKET_BUFFER check
-    fn get_socket_buffer_size() -> Option<usize> {
-        env::var("INT2DDS_UDP_SOCKET_BUFFER").ok().and_then(|val| val.parse().ok())
+    // Binds the discovery and user unicast listeners of one participant id and
+    // returns them with the id. A searched id moves on while a port is in use.
+    pub(crate) fn bind_discovery_and_user_unicast_listeners(
+        port_manager: &PortManager,
+        domain_id: u32,
+        first_participant_id: u32,
+        is_participant_id_fixed: bool,
+    ) -> std::io::Result<(Self, Self, u32)> {
+        let max_participant_id = port_manager.max_unicast_participant_id()?;
+
+        if first_participant_id > max_participant_id {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "participant id {} is past the last unicast slot {} of domain {}",
+                    first_participant_id, max_participant_id, domain_id
+                ),
+            ));
+        }
+
+        let last_participant_id =
+            if is_participant_id_fixed { first_participant_id } else { max_participant_id };
+
+        for participant_id in first_participant_id..=last_participant_id {
+            let discovery_port =
+                port_manager.calculate_discovery_traffic_unicast_port(domain_id, participant_id)?;
+            let user_port =
+                port_manager.calculate_user_traffic_unicast_port(domain_id, participant_id)?;
+
+            let discovery_listener = match Self::new(discovery_port) {
+                Ok(listener) => listener,
+                Err(error) if is_port_in_use(&error) && !is_participant_id_fixed => {
+                    log::info!(
+                        "[UdpListener] Discovery port {} in use, trying participant id {}",
+                        discovery_port,
+                        participant_id + 1
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(unicast_bind_error(discovery_port, participant_id, error))
+                }
+            };
+
+            match Self::new(user_port) {
+                Ok(user_listener) => {
+                    return Ok((discovery_listener, user_listener, participant_id));
+                }
+                Err(error) if is_port_in_use(&error) && !is_participant_id_fixed => {
+                    log::info!(
+                        "[UdpListener] User port {} in use, closing discovery and trying participant id {}",
+                        user_port,
+                        participant_id + 1
+                    );
+
+                    // Release this id's discovery port so both ports are rebound at the next id
+                    drop(discovery_listener);
+                }
+                Err(error) => return Err(unicast_bind_error(user_port, participant_id, error)),
+            }
+        }
+
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!(
+                "No free unicast port pair in domain {}: participant ids {}..={} are all in use",
+                domain_id, first_participant_id, last_participant_id
+            ),
+        ))
     }
 
     pub(crate) fn new(port: u16) -> std::io::Result<Self> {
         let recv_buffer_size;
+        let bound_port;
         let socket = {
             let saddr: SocketAddr = SocketAddr::new("0.0.0.0".parse().unwrap(), port);
 
             let socket2 = Socket2::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            if let Some(size) = Self::get_socket_buffer_size() {
-                let _ = socket2.set_recv_buffer_size(size);
-            } else if let Ok(current) = socket2.recv_buffer_size() {
-                let new_size = current.saturating_mul(2);
-                let _ = socket2.set_recv_buffer_size(new_size);
-            }
-
-            // Re-read via getsockopt rather than trust what was requested: the OS
-            // may silently cap it (see set_recv_buffer_size above).
-            recv_buffer_size = socket2.recv_buffer_size().ok();
+            // Granted size, read back: the OS may silently cap the request.
+            recv_buffer_size = configure_recv_buffer(&socket2);
 
             let sock_addr = SockAddr::from(saddr);
             socket2.bind(&sock_addr)?;
+
+            // Port the OS bound, which differs from the requested port when it is 0.
+            bound_port = socket2.local_addr()?.as_socket().map_or(port, |addr| addr.port());
             socket2.set_nonblocking(true)?;
 
             let std_socket: StdUdpSocket = socket2.into();
@@ -68,16 +142,20 @@ impl UdpListener {
             mio::net::UdpSocket::from_std(std_socket)
         };
 
-        Ok(Self { socket: Some(socket), port, recv_arena: new_recv_arena(), recv_buffer_size })
+        Ok(Self {
+            socket: Some(socket),
+            port: bound_port,
+            recv_arena: new_recv_arena(),
+            recv_buffer_size,
+        })
     }
 
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
 
-    /// What `getsockopt(SO_RCVBUF)` reported right after this listener bound -
-    /// the value actually granted, already doubled by Linux. `None` if the
-    /// read-back failed.
+    /// What `getsockopt(SO_RCVBUF)` reported after the buffer was configured -
+    /// the value actually granted. `None` if the read-back failed.
     pub(crate) fn recv_buffer_size(&self) -> Option<usize> {
         self.recv_buffer_size
     }
@@ -120,12 +198,7 @@ impl UdpListener {
         #[cfg(unix)]
         socket.set_reuse_port(true)?;
 
-        if let Some(size) = Self::get_socket_buffer_size() {
-            let _ = socket.set_recv_buffer_size(size);
-        } else if let Ok(current) = socket.recv_buffer_size() {
-            let _ = socket.set_recv_buffer_size(current.saturating_mul(2));
-        }
-        let recv_buffer_size = socket.recv_buffer_size().ok();
+        let recv_buffer_size = configure_recv_buffer(&socket);
 
         #[cfg(target_os = "linux")]
         socket.set_multicast_all_v4(false)?;
@@ -195,13 +268,7 @@ impl UdpListener {
         #[cfg(unix)]
         socket.set_reuse_port(true)?;
 
-        if let Some(size) = Self::get_socket_buffer_size() {
-            let _ = socket.set_recv_buffer_size(size);
-        } else if let Ok(current) = socket.recv_buffer_size() {
-            let new_size = current.saturating_mul(2);
-            let _ = socket.set_recv_buffer_size(new_size);
-        }
-        let recv_buffer_size = socket.recv_buffer_size().ok();
+        let recv_buffer_size = configure_recv_buffer(&socket);
 
         if let Some(group) = group {
             Self::join_multicast_group(
@@ -215,7 +282,9 @@ impl UdpListener {
 
         let addr: SocketAddr = format!("0.0.0.0:{}", port).parse().unwrap();
         let sock_addr = SockAddr::from(addr);
-        socket.bind(&sock_addr)?;
+        socket.bind(&sock_addr).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("bind multicast port {}: {}", port, e))
+        })?;
         socket.set_nonblocking(true)?;
 
         let socket = mio::net::UdpSocket::from_std(socket.into());
@@ -348,7 +417,7 @@ mod tests {
 
     // Pins the fix this task is about: recv_buffer_size() must be what
     // getsockopt reads back after set_recv_buffer_size, not the pre-set value -
-    // Linux always doubles a granted SO_RCVBUF, so requested != granted.
+    // Linux doubles a granted SO_RCVBUF, so requested != granted.
     #[test]
     fn recv_buffer_size_reports_the_post_set_kernel_grant() {
         let listener = UdpListener::new(0).expect("bind ephemeral port");
@@ -356,21 +425,82 @@ mod tests {
 
         // Independent oracle: the same set-then-read-back sequence hand-rolled on a throwaway
         // socket rather than through UdpListener::new, so a broken capture cannot also break
-        // this. It has to branch on the env exactly as the listener does, or a run that sets
-        // INT2DDS_UDP_SOCKET_BUFFER compares two different requests. Where the kernel clamps
-        // both to the same ceiling that mismatch hides; where it grants what is asked, it does
-        // not.
+        // this. It has to follow the same request as the listener, or a run that sets an
+        // explicit size compares two different requests. Where the kernel clamps both to the
+        // same ceiling that mismatch hides; where it grants what is asked, it does not.
         let probe = Socket2::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-        if let Some(size) = std::env::var("INT2DDS_UDP_SOCKET_BUFFER")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
+        let current = probe.recv_buffer_size().unwrap();
+        if let Some(size) = crate::rtps::transport::udp::socket_buffer::recv_buffer_request()
+            .size_to_request(current)
         {
             let _ = probe.set_recv_buffer_size(size);
-        } else if let Ok(current) = probe.recv_buffer_size() {
-            let _ = probe.set_recv_buffer_size(current.saturating_mul(2));
         }
         let expected = probe.recv_buffer_size().unwrap();
 
         assert_eq!(granted, expected);
+    }
+
+    #[test]
+    fn port_reports_the_os_assigned_port_for_port_zero() {
+        let listener = UdpListener::new(0).expect("bind ephemeral port");
+        let bound_port = listener.socket.as_ref().unwrap().local_addr().unwrap().port();
+
+        assert_ne!(listener.port(), 0);
+        assert_eq!(listener.port(), bound_port);
+    }
+
+    #[test]
+    fn unicast_listener_search_moves_past_an_id_whose_ports_are_in_use() {
+        let domain_id = crate::test_utils::unique_domain_id() as u32;
+        let ports = PortManager::default();
+
+        // Another process may already hold lower ids of this domain, so only the
+        // step between two searches and the fixed-id failure are asserted.
+        let (first_discovery, first_user, first_id) =
+            UdpListener::bind_discovery_and_user_unicast_listeners(&ports, domain_id, 0, false)
+                .expect("first listeners");
+
+        let (_, _, second_id) =
+            UdpListener::bind_discovery_and_user_unicast_listeners(&ports, domain_id, 0, false)
+                .expect("second listeners");
+        assert_eq!(second_id, first_id + 1);
+
+        let error = UdpListener::bind_discovery_and_user_unicast_listeners(
+            &ports, domain_id, first_id, true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(error.to_string().contains(&format!("participant id {first_id}")), "{error}");
+
+        drop((first_discovery, first_user));
+    }
+
+    #[test]
+    fn unicast_listeners_reject_an_id_past_the_domain_block() {
+        let domain_id = crate::test_utils::unique_domain_id() as u32;
+        let ports = PortManager::default();
+
+        let error =
+            UdpListener::bind_discovery_and_user_unicast_listeners(&ports, domain_id, 120, false)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let error =
+            UdpListener::bind_discovery_and_user_unicast_listeners(&ports, domain_id, 120, true)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unicast_listeners_reject_a_domain_gain_that_leaves_no_unicast_slot() {
+        let domain_id = crate::test_utils::unique_domain_id() as u32;
+
+        // d3 = 11 does not fit below DG = 10, so participant id 0 already lands in the next domain
+        let ports = PortManager { domain_id_gain: 10, ..PortManager::default() };
+
+        let error =
+            UdpListener::bind_discovery_and_user_unicast_listeners(&ports, domain_id, 0, false)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

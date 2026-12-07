@@ -87,7 +87,7 @@ use crate::{
     infrastructure::{
         entity::{
             impl_dds_entity, impl_dds_entity_impl, BaseEntity, EnableChild, Entity, EntityInternal,
-            UpdateStatus,
+            EntityLifecycle, UpdateStatus,
         },
         qos_policy::{
             DeadlineQosPolicy, DestinationOrderQosPolicy, DestinationOrderQosPolicyKind,
@@ -102,7 +102,7 @@ use crate::{
     publication::{publisher::Publisher, publisher_listener::PublisherListener, qos::PublisherQos},
     rtps::{
         builtin::data::participant_message_data::ParticipantMessageData,
-        common::{guid::Guid, rtps_error_code::RtpsErrorCode},
+        common::{entity_id::EntityId, guid::Guid, rtps_error_code::RtpsErrorCode},
         dcps_bridge::dcps_bridge::DcpsBridge,
         entities::{
             entity::Entity as RtpsEntity, participant::Participant as RtpsParticipant,
@@ -144,22 +144,21 @@ pub struct DomainParticipant {
     status_condition: Arc<Mutex<StatusCondition<DomainParticipantQos>>>,
     pub(crate) self_ref: Option<Arc<DomainParticipant>>,
     enabled: Arc<AtomicBool>,
-    deleted: Arc<AtomicBool>,
+    lifecycle: Arc<EntityLifecycle>,
     // rtps_participant: Arc<Mutex<Option<RtpsParticipant>>>,
     dcps_bridge: Arc<Mutex<Option<DcpsBridge>>>,
     builtin_subscriber: Arc<Mutex<Option<Subscriber>>>,
     builtin_topics: Arc<Mutex<Vec<Topic>>>,
-    publishers: Arc<Mutex<Vec<Weak<Publisher>>>>,
+    publishers: Arc<Mutex<Vec<Arc<Publisher>>>>,
     publishers_by_handle: Arc<Mutex<HashMap<InstanceHandle, Weak<Publisher>>>>,
-    subscribers: Arc<Mutex<Vec<Weak<Subscriber>>>>,
+    subscribers: Arc<Mutex<Vec<Arc<Subscriber>>>>,
     subscribers_by_handle: Arc<Mutex<HashMap<InstanceHandle, Weak<Subscriber>>>>,
-    topics: Arc<Mutex<Vec<Weak<Topic>>>>,
+    topics: Arc<Mutex<Vec<Arc<Topic>>>>,
     topics_by_handle: Arc<Mutex<HashMap<InstanceHandle, Weak<Topic>>>>,
-    filtered_topics: Arc<Mutex<Vec<Weak<ContentFilteredTopic>>>>,
+    filtered_topics: Arc<Mutex<Vec<Arc<ContentFilteredTopic>>>>,
     filtered_topics_by_topic_handle:
         Arc<Mutex<HashMap<InstanceHandle, Vec<Weak<ContentFilteredTopic>>>>>,
     // multi_topics: Arc<Mutex<Vec<Weak<MultiTopic>>>>,
-    orphaned_entities: Arc<Mutex<OrphanedEntities>>,
     // Reference-counted type registry: each create_topic registers (+1) and each
     // delete_topic unregisters (-1); the entry is dropped only when the count reaches 0.
     // The count prevents a concurrent topic deletion from unregistering a type that a
@@ -184,46 +183,8 @@ impl Debug for DomainParticipant {
     }
 }
 
-impl Drop for DomainParticipant {
-    fn drop(&mut self) {
-        // Builtin entities are managed separately, skip orphan handling
-        if self.is_builtin {
-            return;
-        }
-
-        // Only handle drop for the last reference (not clones)
-        if let Some(ref self_arc) = self.self_ref {
-            if Arc::strong_count(self_arc) > 1 {
-                return; // This is a clone, skip orphan handling
-            }
-        } else {
-            return; // Never fully initialized
-        }
-
-        if !self.deleted.load(Ordering::SeqCst) {
-            let factory = DomainParticipantFactory::get_instance();
-            factory.handle_participant_drop(
-                &self.domain_id,
-                &InstanceHandle::from_guid(&self.guid().unwrap()),
-            );
-        }
-    }
-}
-
-/// A borrowed participant handle that skips the 25-refcount deep clone `get_participant` performs.
-///
-/// Returned by [`Subscriber::participant_arc`](crate::subscription::subscriber::Subscriber) for
-/// internal hot paths. It exists rather than a bare `Arc<DomainParticipant>` because
-/// `get_participant` force-sets `self_ref` on the value it hands back, so its temporary takes part
-/// in the `Drop` guard above and performs the factory orphan handoff when it is the last reference
-/// standing. A bare `Arc` would instead let the count fall to zero and drop the interior value,
-/// whose `self_ref` is `None` -- the participant would be destroyed rather than orphaned, chosen
-/// nondeterministically by whichever thread released last. The guard here reproduces the original
-/// behaviour for two atomic loads, against the ~52 read-modify-writes the clone cost.
-///
-/// The value behind it has `self_ref: None` (see `DomainParticipant::new`, which builds the `Arc`
-/// from a clone taken before `self_ref` is assigned), so it must not be used to reach
-/// `create_*`/`delete_*`, which read that field.
+// Borrowed participant handle for internal paths. The value behind it has `self_ref: None`,
+// so it must not be used to reach `create_*`/`delete_*`, which read that field.
 pub(crate) struct ParticipantRef(Arc<DomainParticipant>);
 
 impl ParticipantRef {
@@ -237,96 +198,6 @@ impl std::ops::Deref for ParticipantRef {
 
     fn deref(&self) -> &DomainParticipant {
         &self.0
-    }
-}
-
-impl Drop for ParticipantRef {
-    fn drop(&mut self) {
-        if self.0.is_builtin {
-            return;
-        }
-        // Plain loads, not read-modify-writes: this is the whole cost of the parity guard.
-        if Arc::strong_count(&self.0) > 1 {
-            return;
-        }
-        if self.0.deleted.load(Ordering::SeqCst) {
-            return;
-        }
-        if let Ok(guid) = self.0.guid() {
-            DomainParticipantFactory::get_instance()
-                .handle_participant_drop(&self.0.domain_id, &InstanceHandle::from_guid(&guid));
-        }
-    }
-}
-
-#[derive(Default, Clone)]
-struct OrphanedEntities {
-    topics: Vec<Arc<Topic>>,
-    publishers: Vec<Arc<Publisher>>,
-    subscribers: Vec<Arc<Subscriber>>,
-    content_filtered_topics: Vec<Arc<ContentFilteredTopic>>,
-}
-
-impl OrphanedEntities {
-    // Check if a specific entity is in orphaned and remove it
-    fn add_publisher(&mut self, target: Arc<Publisher>) {
-        if !self.publishers.iter().any(|c| Arc::ptr_eq(c, &target)) {
-            self.publishers.push(target);
-        }
-    }
-
-    fn add_subscriber(&mut self, target: Arc<Subscriber>) {
-        if !self.subscribers.iter().any(|c| Arc::ptr_eq(c, &target)) {
-            self.subscribers.push(target);
-        }
-    }
-
-    fn add_topic(&mut self, target: Arc<Topic>) {
-        if !self.topics.iter().any(|c| Arc::ptr_eq(c, &target)) {
-            self.topics.push(target);
-        }
-    }
-
-    fn add_content_filtered_topic(&mut self, target: Arc<ContentFilteredTopic>) {
-        if !self.content_filtered_topics.iter().any(|c| Arc::ptr_eq(c, &target)) {
-            self.content_filtered_topics.push(target);
-        }
-    }
-
-    fn remove_topic(&mut self, target: &Topic) -> bool {
-        if let Some(pos) = self.topics.iter().position(|t| &**t == target) {
-            self.topics.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_content_filtered_topic(&mut self, target: &ContentFilteredTopic) -> bool {
-        if let Some(pos) = self.content_filtered_topics.iter().position(|t| &**t == target) {
-            self.content_filtered_topics.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_publisher(&mut self, target: &Publisher) -> bool {
-        if let Some(pos) = self.publishers.iter().position(|p| &**p == target) {
-            self.publishers.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_subscriber(&mut self, target: &Subscriber) -> bool {
-        if let Some(pos) = self.subscribers.iter().position(|s| &**s == target) {
-            self.subscribers.remove(pos);
-            true
-        } else {
-            false
-        }
     }
 }
 
@@ -352,6 +223,22 @@ impl EnableChild for DomainParticipant {
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
     }
+    fn update_rtps_entity(&self, qos: &Self::Qos) -> DdsResult<()> {
+        if self.is_enabled().is_err() {
+            self.get_rtps_participant()?.set_local_user_data(qos.user_data.clone());
+            return Ok(());
+        }
+
+        let dcps_bridge = self.get_dcps_bridge()?;
+        let dcps_bridge = dcps_bridge
+            .as_ref()
+            .ok_or(DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
+
+        // This is the only changeable QoS for DomainParticipant.
+        dcps_bridge
+            .update_participant(qos.user_data.clone())
+            .map_err(|e| DdsError::Error(e.message))
+    }
     fn enable_child_entities(&self) -> DdsResult<()> {
         // Helper macro to reduce repetitive code
         macro_rules! enable_entities {
@@ -360,7 +247,6 @@ impl EnableChild for DomainParticipant {
                     .lock()
                     .map_err(|e| DdsError::Error(e.to_string()))?
                     .iter()
-                    .filter_map(|entity| entity.upgrade())
                     .try_for_each(|entity| entity.enable())
                     .map_err(|e| {
                         log::error!("Failed to enable {}: {:?}", $entity_type, e);
@@ -418,8 +304,8 @@ impl DomainParticipant {
         listener: Option<Arc<dyn DomainParticipantListener>>,
         mask: StatusMask,
     ) -> DdsResult<Self> {
-        let dcps_bridge = DcpsBridge::new(domain_id as u32, &qos.property)
-            .map_err(|e| DdsError::Error(e.message))?;
+        let dcps_bridge =
+            DcpsBridge::new(domain_id as u32, &qos).map_err(|e| DdsError::Error(e.message))?;
         let guid = dcps_bridge.get_participant().map_err(|e| DdsError::Error(e.message))?.guid();
 
         let mut participant = Self {
@@ -433,7 +319,7 @@ impl DomainParticipant {
             status_condition: Arc::new(Mutex::new(StatusCondition::new(None))),
             self_ref: None,
             enabled: Arc::new(AtomicBool::new(false)),
-            deleted: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(EntityLifecycle::default()),
             // rtps_participant: Arc::new(Mutex::new(None)),
             dcps_bridge: Arc::new(Mutex::new(Some(dcps_bridge))),
             builtin_subscriber: Arc::new(Mutex::new(None)),
@@ -447,7 +333,6 @@ impl DomainParticipant {
             filtered_topics: Arc::new(Mutex::new(Vec::new())),
             filtered_topics_by_topic_handle: Arc::new(Mutex::new(HashMap::new())),
             // multi_topics: Arc::new(Mutex::new(Vec::new())),
-            orphaned_entities: Arc::new(Mutex::new(OrphanedEntities::default())),
             types: Arc::new(RwLock::new(HashMap::new())),
             default_subscriber_qos: Arc::new(Mutex::new(None)),
             default_publisher_qos: Arc::new(Mutex::new(None)),
@@ -606,7 +491,6 @@ impl DomainParticipant {
     }
 
     pub(crate) fn has_active_entities(&self) -> DdsResult<bool> {
-        self.is_deleted()?;
         {
             // Check non-builtin publishers
             match self.get_publishers() {
@@ -656,7 +540,7 @@ impl DomainParticipant {
     }
 
     // TODO: RTPS layer implementation must be completed first (Built-in)
-    pub fn ignore_participant(&self, _handle: InstanceHandle) -> DdsResult<()> {
+    pub fn ignore_participant(&self, handle: InstanceHandle) -> DdsResult<()> {
         /*
             This operation allows the application to instruct the service to locally ignore a specific remote DomainParticipant.
             After this operation is called, the service will behave locally as if the remote participant does not exist.
@@ -678,29 +562,30 @@ impl DomainParticipant {
 
             Error codes that may be returned in addition to standard error codes: OUT_OF_RESOURCES.
         */
-        // match &self.rtps_participant {
-        //     None => DdsError::NotEnabled,
-        //     Some(participant) => {
-        //         if participant.ignore_participant(instance_handle_to_guid(handle).guid_prefix) {
-        //             DdsError::Ok
-        //         } else {
-        //             DdsError::BadParameter
-        //         }
-        //     }
-        // }
+        let _operation = self.lifecycle.begin_operation()?;
+        self.is_enabled()?;
+        self.reject_local_entity_handle(handle)?;
 
-        // Expected code..
-        // match self.is_enabled() {
-        //     DdsError::Ok => (),
-        //     err_code => return Err(err_code),
-        // }
-        // self.rtps_participant.ignore_participant(handle.to_guid().prefix())
+        let participant_prefix = handle.to_guid().prefix();
+        self.get_rtps_participant()?
+            .ignore_participant(participant_prefix)
+            .map_err(|e| DdsError::Error(e.message))?;
 
-        Err(DdsError::Unsupported)
+        // Every endpoint the participant announced loses its only writer.
+        self.revoke_sedp_writer_ownership_of_builtin_instances::<PublicationBuiltinTopicData>(
+            "DCPSPublication",
+            Guid::new(participant_prefix, EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER),
+            None,
+        )?;
+        self.revoke_sedp_writer_ownership_of_builtin_instances::<SubscriptionBuiltinTopicData>(
+            "DCPSSubscription",
+            Guid::new(participant_prefix, EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_WRITER),
+            None,
+        )
     }
 
     // TODO: RTPS layer implementation must be completed first (Built-in)
-    pub fn ignore_publication(&self, _handle: InstanceHandle) -> DdsResult<()> {
+    pub fn ignore_publication(&self, handle: InstanceHandle) -> DdsResult<()> {
         /*
             ignore_publication
             This operation allows the application to instruct the service to locally ignore a remote publication.
@@ -719,16 +604,24 @@ impl DomainParticipant {
 
             OUT_OF_RESOURCES
         */
-        // match self.is_enabled() {
-        //     DdsError::Ok => (),
-        //     err_code => return Err(err_code),
-        // }
+        let _operation = self.lifecycle.begin_operation()?;
+        self.is_enabled()?;
+        self.reject_local_entity_handle(handle)?;
 
-        Err(DdsError::Unsupported)
+        self.get_rtps_participant()?
+            .ignore_publication(handle.to_guid())
+            .map_err(|e| DdsError::Error(e.message))?;
+
+        // The remote SEDP writer stays matched, so only this instance loses its writer.
+        self.revoke_sedp_writer_ownership_of_builtin_instances::<PublicationBuiltinTopicData>(
+            "DCPSPublication",
+            Guid::new(handle.to_guid().prefix(), EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER),
+            Some(handle),
+        )
     }
 
     // TODO: RTPS layer implementation must be completed first (Built-in)
-    pub fn ignore_subscription(&self, _handle: InstanceHandle) -> DdsResult<()> {
+    pub fn ignore_subscription(&self, handle: InstanceHandle) -> DdsResult<()> {
         /*
             This operation allows the application to instruct the service to locally ignore a remote subscription.
             A subscription is defined by the combination of a topic name and the user data and partition set configured in the Subscriber
@@ -746,12 +639,20 @@ impl DomainParticipant {
 
             OUT_OF_RESOURCES
         */
-        // match self.is_enabled() {
-        //     DdsError::Ok => (),
-        //     err_code => return Err(err_code),
-        // }
+        let _operation = self.lifecycle.begin_operation()?;
+        self.is_enabled()?;
+        self.reject_local_entity_handle(handle)?;
 
-        Err(DdsError::Unsupported)
+        self.get_rtps_participant()?
+            .ignore_subscription(handle.to_guid())
+            .map_err(|e| DdsError::Error(e.message))?;
+
+        // The remote SEDP writer stays matched, so only this instance loses its writer.
+        self.revoke_sedp_writer_ownership_of_builtin_instances::<SubscriptionBuiltinTopicData>(
+            "DCPSSubscription",
+            Guid::new(handle.to_guid().prefix(), EntityId::SEDP_BUILTIN_SUBSCRIPTIONS_WRITER),
+            Some(handle),
+        )
     }
 
     /// Creates a new `Publisher` for publishing data.
@@ -764,7 +665,7 @@ impl DomainParticipant {
     ///
     /// # Arguments
     ///
-    /// * `qos` - Quality of Service policies for the publisher. Use `PublisherQos::default()` for defaults.
+    /// * `qos` - Quality of Service policies for the publisher. Use `PUBLISHER_QOS_DEFAULT` for the configured default.
     /// * `listener` - Optional listener for status notifications. Pass `None` if not needed.
     /// * `mask` - Status mask indicating which status changes trigger listener callbacks.
     ///
@@ -787,7 +688,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         // Resolution chain for QosKind::Default: registered default → configured
         // default profile → spec default. QosKind::Specific is used as-is.
@@ -806,6 +707,7 @@ impl DomainParticipant {
             }
         };
 
+        qos.check_values()?;
         qos.is_consistent()?;
         let handle = self.create_instance_handle()?;
 
@@ -821,6 +723,8 @@ impl DomainParticipant {
             }
         }
 
+        // Push this self_ref Arc, not Arc::new(publisher.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let publisher_ref = publisher
             .self_ref
             .as_ref()
@@ -830,7 +734,7 @@ impl DomainParticipant {
         {
             let mut publishers =
                 self.publishers.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            publishers.push(weak_publisher.clone());
+            publishers.push(publisher_ref.clone());
         }
         {
             let mut publishers_by_handle =
@@ -870,30 +774,16 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
-        match self.try_delete_publisher(&mut publisher) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let pub_ref = publisher
-                    .self_ref
-                    .as_ref()
-                    .ok_or(DdsError::Error("Publisher is not properly initialized".to_string()))?
-                    .clone();
-                self.orphaned_entities
-                    .lock()
-                    .map_err(|e| DdsError::Error(e.to_string()))?
-                    .add_publisher(pub_ref);
-                Err(e)
-            }
-        }
+        self.try_delete_publisher(&mut publisher)
     }
 
     fn try_delete_publisher(&self, publisher: &mut Publisher) -> DdsResult<()> {
-        {
-            let mut orphaned = self.orphaned_entities.lock().unwrap();
-            orphaned.remove_publisher(publisher)
-        };
+        if crate::utils::notify::in_listener_callback() {
+            log::debug!("[delete] refusing delete_publisher from inside a listener callback");
+            return Err(DdsError::IllegalOperation);
+        }
 
         if publisher.get_participant()?.get_instance_handle()? != self.get_instance_handle()? {
             return Err(DdsError::PreconditionNotMet);
@@ -904,70 +794,30 @@ impl DomainParticipant {
 
         let handle = publisher.get_instance_handle()?;
 
-        let mut publishers = self
-            .publishers
-            .lock()
-            .map_err(|_| DdsError::Error("Failed to lock publishers".to_string()))?;
-        let mut publishers_by_handle = self
-            .publishers_by_handle
-            .lock()
-            .map_err(|_| DdsError::Error("Failed to lock publishers_by_handle".to_string()))?;
+        {
+            let mut publishers = self
+                .publishers
+                .lock()
+                .map_err(|_| DdsError::Error("Failed to lock publishers".to_string()))?;
+            let mut publishers_by_handle = self
+                .publishers_by_handle
+                .lock()
+                .map_err(|_| DdsError::Error("Failed to lock publishers_by_handle".to_string()))?;
 
-        // Check existence by handle
-        if !publishers_by_handle.contains_key(&handle) {
-            return Err(DdsError::Error("Publisher not found".to_string()));
-        }
-
-        // Clean up dead references and remove the publisher
-        publishers.retain(|weak_publisher| {
-            match weak_publisher.upgrade() {
-                Some(p) => p.get_instance_handle().is_ok_and(|h| h != handle),
-                None => false, // Remove dead references
+            // Check existence by handle
+            if !publishers_by_handle.contains_key(&handle) {
+                return Err(DdsError::Error("Publisher not found".to_string()));
             }
-        });
 
-        publishers_by_handle.remove(&handle);
+            // Clean up dead references and remove the publisher
+            publishers.retain(|p| p.get_instance_handle().is_ok_and(|h| h != handle));
+
+            publishers_by_handle.remove(&handle);
+        }
 
         publisher.delete();
+
         Ok(())
-    }
-
-    pub(crate) fn handle_publisher_drop(&self, publisher_handle: &InstanceHandle) {
-        let mut found_publisher = None;
-        if let Ok(publishers) = self.publishers.lock() {
-            for weak_publisher in publishers.iter() {
-                if let Some(strong_publisher) = weak_publisher.upgrade() {
-                    if let Ok(handle) = strong_publisher.get_instance_handle() {
-                        if handle == *publisher_handle {
-                            found_publisher = Some(strong_publisher);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_publisher.is_none() {
-            if let Ok(publishers_by_topic_handle) = self.publishers_by_handle.lock() {
-                if let Some(weak_publisher) = publishers_by_topic_handle.get(publisher_handle) {
-                    if let Some(strong_publisher) = weak_publisher.upgrade() {
-                        if let Ok(handle) = strong_publisher.get_instance_handle() {
-                            if handle == *publisher_handle {
-                                found_publisher = Some(strong_publisher);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If found, add Publisher to orphaned_entities
-        if let Some(publisher) = found_publisher {
-            if let Ok(mut orphaned_entities) = self.orphaned_entities.lock() {
-                orphaned_entities.add_publisher(publisher);
-            }
-        }
-        // If not found, it has already been properly deleted via delete_publisher, so do nothing
     }
 
     /// Creates a new `Subscriber` for receiving data.
@@ -980,7 +830,7 @@ impl DomainParticipant {
     ///
     /// # Arguments
     ///
-    /// * `qos` - Quality of Service policies for the subscriber. Use `SubscriberQos::default()` for defaults.
+    /// * `qos` - Quality of Service policies for the subscriber. Use `SUBSCRIBER_QOS_DEFAULT` for the configured default.
     /// * `listener` - Optional listener for status notifications. Pass `None` if not needed.
     /// * `mask` - Status mask indicating which status changes trigger listener callbacks.
     ///
@@ -1003,7 +853,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let qos = match qos.into() {
             QosKind::Specific(q) => q,
@@ -1020,6 +870,7 @@ impl DomainParticipant {
             }
         };
 
+        qos.check_values()?;
         qos.is_consistent()?;
         let handle = self.create_instance_handle()?;
 
@@ -1035,6 +886,8 @@ impl DomainParticipant {
             }
         }
 
+        // Push this self_ref Arc, not Arc::new(subscriber.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let subscriber_ref = subscriber
             .self_ref
             .as_ref()
@@ -1044,7 +897,7 @@ impl DomainParticipant {
         {
             let mut subscribers =
                 self.subscribers.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            subscribers.push(weak_subscriber.clone());
+            subscribers.push(subscriber_ref.clone());
         }
         {
             let mut subscribers_by_handle =
@@ -1084,32 +937,16 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
-        match self.try_delete_subscriber(&mut subscriber) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let subscriber_ref = subscriber
-                    .self_ref
-                    .as_ref()
-                    .ok_or(DdsError::Error("Subscriber is not properly initialized".to_string()))?
-                    .clone();
-                self.orphaned_entities
-                    .lock()
-                    .map_err(|e| DdsError::Error(e.to_string()))?
-                    .add_subscriber(subscriber_ref);
-                Err(e)
-            }
-        }
+        self.try_delete_subscriber(&mut subscriber)
     }
 
     fn try_delete_subscriber(&self, subscriber: &mut Subscriber) -> DdsResult<()> {
-        self.is_deleted()?;
-
-        {
-            let mut orphaned = self.orphaned_entities.lock().unwrap();
-            orphaned.remove_subscriber(subscriber)
-        };
+        if crate::utils::notify::in_listener_callback() {
+            log::debug!("[delete] refusing delete_subscriber from inside a listener callback");
+            return Err(DdsError::IllegalOperation);
+        }
 
         if subscriber.get_participant()?.get_instance_handle()? != self.get_instance_handle()? {
             return Err(DdsError::PreconditionNotMet);
@@ -1121,70 +958,30 @@ impl DomainParticipant {
 
         let handle = subscriber.get_instance_handle()?;
 
-        let mut subscribers = self
-            .subscribers
-            .lock()
-            .map_err(|_| DdsError::Error("Failed to lock Subscribers".to_string()))?;
-        let mut subscribers_by_handle = self
-            .subscribers_by_handle
-            .lock()
-            .map_err(|_| DdsError::Error("Failed to lock subscribers_by_handle".to_string()))?;
+        {
+            let mut subscribers = self
+                .subscribers
+                .lock()
+                .map_err(|_| DdsError::Error("Failed to lock Subscribers".to_string()))?;
+            let mut subscribers_by_handle = self
+                .subscribers_by_handle
+                .lock()
+                .map_err(|_| DdsError::Error("Failed to lock subscribers_by_handle".to_string()))?;
 
-        // Check existence by handle
-        if !subscribers_by_handle.contains_key(&handle) {
-            return Err(DdsError::Error("Subscriber not found".to_string()));
-        }
-
-        // Clean up dead references and remove the subscriber
-        subscribers.retain(|weak_subscriber| {
-            match weak_subscriber.upgrade() {
-                Some(p) => p.get_instance_handle().is_ok_and(|h| h != handle),
-                None => false, // Remove dead references
+            // Check existence by handle
+            if !subscribers_by_handle.contains_key(&handle) {
+                return Err(DdsError::Error("Subscriber not found".to_string()));
             }
-        });
 
-        subscribers_by_handle.remove(&handle);
+            // Clean up dead references and remove the subscriber
+            subscribers.retain(|s| s.get_instance_handle().is_ok_and(|h| h != handle));
+
+            subscribers_by_handle.remove(&handle);
+        }
 
         subscriber.delete();
+
         Ok(())
-    }
-
-    pub(crate) fn handle_subscriber_drop(&self, subscriber_handle: &InstanceHandle) {
-        let mut found_subscriber = None;
-        if let Ok(subscribers) = self.subscribers.lock() {
-            for weak_subscriber in subscribers.iter() {
-                if let Some(strong_subscriber) = weak_subscriber.upgrade() {
-                    if let Ok(handle) = strong_subscriber.get_instance_handle() {
-                        if handle == *subscriber_handle {
-                            found_subscriber = Some(strong_subscriber);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_subscriber.is_none() {
-            if let Ok(subscribers_by_topic_handle) = self.subscribers_by_handle.lock() {
-                if let Some(weak_subscriber) = subscribers_by_topic_handle.get(subscriber_handle) {
-                    if let Some(strong_subscriber) = weak_subscriber.upgrade() {
-                        if let Ok(handle) = strong_subscriber.get_instance_handle() {
-                            if handle == *subscriber_handle {
-                                found_subscriber = Some(strong_subscriber);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If found, add Subscriber to orphaned_entities
-        if let Some(subscriber) = found_subscriber {
-            if let Ok(mut orphaned_entities) = self.orphaned_entities.lock() {
-                orphaned_entities.add_subscriber(subscriber);
-            }
-        }
-        // If not found, it has already been properly deleted via delete_subscriber, so do nothing
     }
 
     pub fn get_builtin_subscriber(&self) -> DdsResult<Subscriber> {
@@ -1196,7 +993,7 @@ impl DomainParticipant {
             Built-in Topics are used to convey information about other DomainParticipant, Topic, DataReader, and DataWriter objects.
             Descriptions of these built-in objects are covered in Section 2.2.5, Built-in Topics.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         self.builtin_subscriber
             .lock()
             .map_err(|e| DdsError::Error(e.to_string()))?
@@ -1229,7 +1026,7 @@ impl DomainParticipant {
             If the operation fails to find a TopicDescription, a platform-defined .nil. value is returned.
         */
 
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match self.find_topic_description_by_name(topic_name) {
             Ok(Some(topic)) => Ok(Some(topic)),
             Ok(None) => Ok(None),
@@ -1247,7 +1044,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         // let multi_topic = MultiTopic::new(
         //     type_name,
         //     topic_name,
@@ -1271,7 +1068,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Err(DdsError::Unsupported)
     }
 
@@ -1282,7 +1079,7 @@ impl DomainParticipant {
         filter_expression: &str,
         expression_parameters: Vec<String>,
     ) -> DdsResult<ContentFilteredTopic> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let topic_arc = self.find_internal_topic(related_topic)?;
 
@@ -1306,6 +1103,8 @@ impl DomainParticipant {
             self_ref,
         )?;
 
+        // Push this self_ref Arc, not Arc::new(filtered_topic.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let filtered_topic_ref = filtered_topic
             .self_ref
             .as_ref()
@@ -1316,7 +1115,7 @@ impl DomainParticipant {
         {
             let mut filtered_topics =
                 self.filtered_topics.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            filtered_topics.push(weak_filtered_topic.clone());
+            filtered_topics.push(filtered_topic_ref.clone());
         }
 
         {
@@ -1337,34 +1136,21 @@ impl DomainParticipant {
         &self,
         mut content_filtered_topic: ContentFilteredTopic,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
-        match self.try_delete_contentfilteredtopic(&mut content_filtered_topic) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let content_filtered_topic_ref = content_filtered_topic
-                    .self_ref
-                    .as_ref()
-                    .ok_or(DdsError::Error("Topic is not properly initialized".to_string()))?
-                    .clone();
-                self.orphaned_entities
-                    .lock()
-                    .map_err(|e| DdsError::Error(e.to_string()))?
-                    .content_filtered_topics
-                    .push(content_filtered_topic_ref);
-                Err(e)
-            }
-        }
+        self.try_delete_contentfilteredtopic(&mut content_filtered_topic)
     }
 
     fn try_delete_contentfilteredtopic(
         &self,
         content_filtered_topic: &mut ContentFilteredTopic,
     ) -> DdsResult<()> {
-        {
-            let mut orphaned = self.orphaned_entities.lock().unwrap();
-            orphaned.remove_content_filtered_topic(content_filtered_topic)
-        };
+        if crate::utils::notify::in_listener_callback() {
+            log::debug!(
+                "[delete] refusing delete_contentfilteredtopic from inside a listener callback"
+            );
+            return Err(DdsError::IllegalOperation);
+        }
 
         if content_filtered_topic.get_participant()?.get_instance_handle()?
             != self.get_instance_handle()?
@@ -1393,10 +1179,8 @@ impl DomainParticipant {
                 return Err(DdsError::Error("Topic not found".to_string()));
             }
 
-            content_filtered_topics.retain(|weak_cft| match weak_cft.upgrade() {
-                Some(cft) => cft.topic_instance_handle().is_ok_and(|h| h != handle),
-                None => false,
-            });
+            content_filtered_topics
+                .retain(|cft| cft.topic_instance_handle().is_ok_and(|h| h != handle));
 
             if let Some(cft_list) = filtered_topics_by_topic_handle.get_mut(&related_topic_handle) {
                 cft_list.retain(|weak_cft| match weak_cft.upgrade() {
@@ -1414,53 +1198,6 @@ impl DomainParticipant {
         Ok(())
     }
 
-    pub(crate) fn handle_contentfilteredtopic_drop(
-        &self,
-        topic_handle: &InstanceHandle,
-        content_filtered_topic_handle: &InstanceHandle,
-    ) {
-        let mut found_topic = None;
-        if let Ok(filtered_topics) = self.filtered_topics.lock() {
-            for weak_filtered_topic in filtered_topics.iter() {
-                if let Some(strong_filtered_topic) = weak_filtered_topic.upgrade() {
-                    if let Ok(handle) = strong_filtered_topic.topic_instance_handle() {
-                        if handle == *content_filtered_topic_handle {
-                            found_topic = Some(strong_filtered_topic);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_topic.is_none() {
-            if let Ok(filtered_topics_by_topic_handle) = self.filtered_topics_by_topic_handle.lock()
-            {
-                if let Some(weak_filtered_topics) =
-                    filtered_topics_by_topic_handle.get(topic_handle)
-                {
-                    for weak_filtered_topic in weak_filtered_topics.iter() {
-                        {
-                            if let Some(strong_filtered_topic) = weak_filtered_topic.upgrade() {
-                                if let Ok(handle) = strong_filtered_topic.topic_instance_handle() {
-                                    if handle == *content_filtered_topic_handle {
-                                        found_topic = Some(strong_filtered_topic);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(topic) = found_topic {
-            if let Ok(mut orphaned_entities) = self.orphaned_entities.lock() {
-                orphaned_entities.add_content_filtered_topic(topic);
-            }
-        }
-    }
-
     pub fn assert_liveliness(&self) -> DdsResult<()> {
         /*
             This operation manually asserts the Liveliness of the DomainParticipant.
@@ -1475,6 +1212,7 @@ impl DomainParticipant {
 
             For details, see Section 2.2.3.11 LIVELINESS.
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
 
         if !self.has_manual_by_participant_writers()? {
@@ -1504,7 +1242,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         {
             match self.get_publishers() {
                 Ok(publishers) => {
@@ -1595,9 +1333,10 @@ impl DomainParticipant {
     ///
     /// # Arguments
     ///
-    /// * `topic_name` - The name of the topic. Must be unique within the domain.
+    /// * `topic_name` - The name of the topic. A name already used in this participant
+    ///   with a different type is rejected.
     /// * `type_name` - The name of the data type. Can be the same as the Rust type name.
-    /// * `qos` - Quality of Service policies for the topic. Use `TopicQos::default()` for defaults.
+    /// * `qos` - Quality of Service policies for the topic. Use `TOPIC_QOS_DEFAULT` for the configured default.
     /// * `listener` - Optional listener for status notifications. Pass `None` if not needed.
     /// * `mask` - Status mask indicating which status changes trigger listener callbacks.
     ///
@@ -1612,27 +1351,6 @@ impl DomainParticipant {
     /// * The QoS policies are inconsistent
     /// * Type registration fails
     /// * A topic with the same name but different type already exists
-    /// Resolution chain for `QosKind::Default`: registered default → configured
-    /// default profile → spec default. `QosKind::Specific` is used as-is.
-    ///
-    /// Shared by `create_topic` and `create_topic_dynamic` so both entry points
-    /// resolve the default sentinel identically.
-    fn resolve_topic_qos(&self, qos: QosKind<TopicQos>) -> TopicQos {
-        match qos {
-            QosKind::Specific(q) => q,
-            QosKind::Default => {
-                if let Some(registered) = self.default_topic_qos.lock().ok().and_then(|g| g.clone())
-                {
-                    registered
-                } else {
-                    DomainParticipantFactory::get_instance()
-                        .get_topic_qos_from_profile("")
-                        .unwrap_or_default()
-                }
-            }
-        }
-    }
-
     pub fn create_topic<Foo>(
         &self,
         topic_name: &str,
@@ -1647,11 +1365,13 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let qos = self.resolve_topic_qos(qos.into());
 
+        qos.check_values()?;
         qos.is_consistent()?;
+        self.check_topic_type_matches(topic_name, type_name)?;
         let handle = self.create_instance_handle()?;
 
         let type_support = Foo::TypeSupport::default();
@@ -1672,6 +1392,8 @@ impl DomainParticipant {
             }
         }
 
+        // Push this self_ref Arc, not Arc::new(topic.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let topic_ref = topic
             .self_ref
             .as_ref()
@@ -1680,7 +1402,7 @@ impl DomainParticipant {
         let weak_topic = Arc::downgrade(&topic_ref);
         {
             let mut topics = self.topics.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            topics.push(weak_topic.clone());
+            topics.push(topic_ref.clone());
         }
         {
             let mut topics_by_handle =
@@ -1689,6 +1411,27 @@ impl DomainParticipant {
         }
 
         Ok(topic)
+    }
+
+    /// Resolution chain for `QosKind::Default`: registered default → configured
+    /// default profile → spec default. `QosKind::Specific` is used as-is.
+    ///
+    /// Shared by `create_topic` and `create_topic_dynamic` so both entry points
+    /// resolve the default sentinel identically.
+    fn resolve_topic_qos(&self, qos: QosKind<TopicQos>) -> TopicQos {
+        match qos {
+            QosKind::Specific(q) => q,
+            QosKind::Default => {
+                if let Some(registered) = self.default_topic_qos.lock().ok().and_then(|g| g.clone())
+                {
+                    registered
+                } else {
+                    DomainParticipantFactory::get_instance()
+                        .get_topic_qos_from_profile("")
+                        .unwrap_or_default()
+                }
+            }
+        }
     }
 
     /// Creates a new `Topic` using QoS settings from a loaded profile.
@@ -1796,7 +1539,8 @@ impl DomainParticipant {
             participant,
         );
 
-        // Add weak references to topics collection (for find_internal_topic lookup)
+        // Push this self_ref Arc, not Arc::new(topic.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let topic_ref = topic
             .self_ref
             .as_ref()
@@ -1806,7 +1550,7 @@ impl DomainParticipant {
         {
             let mut topics =
                 participant.topics.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            topics.push(weak_topic.clone());
+            topics.push(topic_ref.clone());
         }
         {
             let mut topics_by_handle =
@@ -1828,30 +1572,16 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
-        match self.try_delete_topic(&mut topic) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let topic_ref = topic
-                    .self_ref
-                    .as_ref()
-                    .ok_or(DdsError::Error("Topic is not properly initialized".to_string()))?
-                    .clone();
-                self.orphaned_entities
-                    .lock()
-                    .map_err(|e| DdsError::Error(e.to_string()))?
-                    .add_topic(topic_ref);
-                Err(e)
-            }
-        }
+        self.try_delete_topic(&mut topic)
     }
 
     fn try_delete_topic(&self, topic: &mut Topic) -> DdsResult<()> {
-        {
-            let mut orphaned = self.orphaned_entities.lock().unwrap();
-            orphaned.remove_topic(topic)
-        };
+        if crate::utils::notify::in_listener_callback() {
+            log::debug!("[delete] refusing delete_topic from inside a listener callback");
+            return Err(DdsError::IllegalOperation);
+        }
 
         if topic.get_participant()?.get_instance_handle()? != self.get_instance_handle()? {
             return Err(DdsError::PreconditionNotMet);
@@ -1879,12 +1609,7 @@ impl DomainParticipant {
             }
 
             // Clean up dead references and remove topic
-            topics.retain(|weak_topic| {
-                match weak_topic.upgrade() {
-                    Some(p) => p.get_instance_handle().is_ok_and(|h| h != handle),
-                    None => false, // Remove dead reference
-                }
-            });
+            topics.retain(|t| t.get_instance_handle().is_ok_and(|h| h != handle));
 
             topics_by_handle.remove(&handle);
         }
@@ -1898,44 +1623,6 @@ impl DomainParticipant {
 
         topic.delete();
         Ok(())
-    }
-
-    pub(crate) fn handle_topic_drop(&self, topic_handle: &InstanceHandle) {
-        let mut found_topic = None;
-        if let Ok(topics) = self.topics.lock() {
-            for weak_topic in topics.iter() {
-                if let Some(strong_topic) = weak_topic.upgrade() {
-                    if let Ok(handle) = strong_topic.get_instance_handle() {
-                        if handle == *topic_handle {
-                            found_topic = Some(strong_topic);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if found_topic.is_none() {
-            if let Ok(topics_by_topic_handle) = self.topics_by_handle.lock() {
-                if let Some(weak_topic) = topics_by_topic_handle.get(topic_handle) {
-                    if let Some(strong_topic) = weak_topic.upgrade() {
-                        if let Ok(handle) = strong_topic.get_instance_handle() {
-                            if handle == *topic_handle {
-                                found_topic = Some(strong_topic);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If found, add Publisher to orphaned_entities
-        if let Some(topic) = found_topic {
-            if let Ok(mut orphaned_entities) = self.orphaned_entities.lock() {
-                orphaned_entities.add_topic(topic);
-            }
-        }
-        // If not found, it has already been deleted by delete_topic, so do nothing
     }
 
     // Can be changed to support remote Topic propagation in the future
@@ -1957,21 +1644,21 @@ impl DomainParticipant {
            Regardless of whether the middleware provides Topic propagation, the delete_topic operation only deletes the local proxy object.
            If the operation reaches a timeout, it returns a platform-defined .nil. value.
         */
-        self.is_deleted()?;
-
-        if let Ok(Some(topic)) = self.find_topic_by_name(topic_name) {
-            return Ok((*topic).clone());
-        }
-
-        if timeout.is_zero() {
-            return Err(DdsError::Timeout);
-        }
-
         let start_time = Time::now();
 
         loop {
-            if let Ok(Some(topic)) = self.find_topic_by_name(topic_name) {
-                return Ok((*topic).clone());
+            // Held only for the probe. Keeping it across the sleep would pin the participant
+            // open, so a concurrent delete could never drain and the topic could never be created.
+            {
+                let _operation = self.lifecycle.begin_operation()?;
+
+                if let Ok(Some(topic)) = self.find_topic_by_name(topic_name) {
+                    return Ok((*topic).clone());
+                }
+            }
+
+            if timeout.is_zero() {
+                return Err(DdsError::Timeout);
             }
 
             if !timeout.is_infinite() {
@@ -1998,6 +1685,16 @@ impl DomainParticipant {
                 }
             }
             Err(err_code) => Err(err_code),
+        }
+    }
+
+    /// A participant cannot hold two topics with the same name but different types.
+    fn check_topic_type_matches(&self, topic_name: &str, type_name: &str) -> DdsResult<()> {
+        match self.find_topic_by_name(topic_name)? {
+            Some(existing) if existing.get_type_name() != type_name => {
+                Err(DdsError::PreconditionNotMet)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -2037,8 +1734,7 @@ impl DomainParticipant {
             Retrieves a list of DomainParticipants that the application has not specified to "ignore" through the ignore_participant operation.
             If the infrastructure does not maintain connectivity information locally
         */
-        // TODO: Filter out participants ignored via ignore_participant operation
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let rtps_participant = self.get_rtps_participant()?;
         let proxy_datas = rtps_participant.remote_participant_proxy_datas();
         let result = match proxy_datas.lock() {
@@ -2067,8 +1763,7 @@ impl DomainParticipant {
             The get_discovered_participants operation can be used to find currently discovered DomainParticipants.
             If the infrastructure does not maintain the information needed to fill participant_data,
         */
-        // TODO: Filter out participants ignored via ignore_participant operation
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let participant_guid = participant_handle.to_guid();
         let rtps_participant = self.get_rtps_participant()?;
         let proxy_datas = rtps_participant.remote_participant_proxy_datas();
@@ -2081,7 +1776,7 @@ impl DomainParticipant {
     }
 
     pub fn get_discovered_publications(&self) -> DdsResult<Vec<PublicationBuiltinTopicData>> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let rtps_participant = self.get_rtps_participant()?;
         let remote_publications = rtps_participant.remote_publications();
         let mut result = Vec::new();
@@ -2092,7 +1787,7 @@ impl DomainParticipant {
     }
 
     pub fn get_discovered_subscriptions(&self) -> DdsResult<Vec<SubscriptionBuiltinTopicData>> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let rtps_participant = self.get_rtps_participant()?;
         let remote_subscriptions = rtps_participant.remote_subscriptions();
         let mut result = Vec::new();
@@ -2108,7 +1803,7 @@ impl DomainParticipant {
             Among the Topics discovered in the domain,
             retrieves a list of Topics that the application has not specified to "ignore" through the ignore_topic operation.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Err(DdsError::Unsupported)
     }
 
@@ -2125,12 +1820,12 @@ impl DomainParticipant {
             If the infrastructure does not maintain the information needed to fill topic_data, this operation may fail and return UNSUPPORTED.
             This operation may also fail if the infrastructure does not maintain connectivity information locally, in which case it returns UNSUPPORTED.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Err(DdsError::Unsupported)
     }
 
     pub fn contains_entity(&self, handle: InstanceHandle) -> DdsResult<bool> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         match self.get_publishers_by_handle() {
             Ok(publishers_by_handle) => {
@@ -2180,7 +1875,7 @@ impl DomainParticipant {
     }
 
     pub fn get_current_time(&self) -> DdsResult<Time> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let now_system_time = SystemTime::now();
         match now_system_time.duration_since(UNIX_EPOCH) {
@@ -2195,11 +1890,12 @@ impl DomainParticipant {
         &self,
         qos: impl Into<QosKind<PublisherQos>>,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         match qos.into() {
             QosKind::Default => self.reset_default_publisher_qos(),
             QosKind::Specific(qos) => {
+                qos.check_values()?;
                 qos.is_consistent()?;
                 match self.default_publisher_qos.lock() {
                     Ok(mut default_qos) => {
@@ -2223,7 +1919,7 @@ impl DomainParticipant {
     }
 
     pub fn get_default_publisher_qos(&self) -> DdsResult<PublisherQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         Ok(self
             .default_publisher_qos
@@ -2243,7 +1939,7 @@ impl DomainParticipant {
     ///
     /// Returns an error if the participant is deleted or the profile is not found.
     pub fn get_publisher_qos_from_profile(&self, qos_path: &str) -> DdsResult<PublisherQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         DomainParticipantFactory::get_instance().get_publisher_qos_from_profile(qos_path)
     }
 
@@ -2251,11 +1947,12 @@ impl DomainParticipant {
         &self,
         qos: impl Into<QosKind<SubscriberQos>>,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         match qos.into() {
             QosKind::Default => self.reset_default_subscriber_qos(),
             QosKind::Specific(qos) => {
+                qos.check_values()?;
                 qos.is_consistent()?;
                 match self.default_subscriber_qos.lock() {
                     Ok(mut default_qos) => {
@@ -2279,7 +1976,7 @@ impl DomainParticipant {
     }
 
     pub fn get_default_subscriber_qos(&self) -> DdsResult<SubscriberQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         Ok(self
             .default_subscriber_qos
@@ -2299,16 +1996,17 @@ impl DomainParticipant {
     ///
     /// Returns an error if the participant is deleted or the profile is not found.
     pub fn get_subscriber_qos_from_profile(&self, qos_path: &str) -> DdsResult<SubscriberQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         DomainParticipantFactory::get_instance().get_subscriber_qos_from_profile(qos_path)
     }
 
     pub fn set_default_topic_qos(&self, qos: impl Into<QosKind<TopicQos>>) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         match qos.into() {
             QosKind::Default => self.reset_default_topic_qos(),
             QosKind::Specific(qos) => {
+                qos.check_values()?;
                 qos.is_consistent()?;
                 match self.default_topic_qos.lock() {
                     Ok(mut default_qos) => {
@@ -2332,7 +2030,7 @@ impl DomainParticipant {
     }
 
     pub fn get_default_topic_qos(&self) -> DdsResult<TopicQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         Ok(self
             .default_topic_qos
@@ -2352,12 +2050,12 @@ impl DomainParticipant {
     ///
     /// Returns an error if the participant is deleted or the profile is not found.
     pub fn get_topic_qos_from_profile(&self, qos_path: &str) -> DdsResult<TopicQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         DomainParticipantFactory::get_instance().get_topic_qos_from_profile(qos_path)
     }
 
     pub fn get_domain_id(&self) -> DdsResult<DomainId> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Ok(self.domain_id)
     }
 
@@ -2367,7 +2065,7 @@ impl DomainParticipant {
         listener: Option<Arc<dyn DomainParticipantListener>>,
         mask: StatusMask,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         {
             match self.listener.write() {
@@ -2390,7 +2088,7 @@ impl DomainParticipant {
 
     // For Entity
     pub fn get_listener(&self) -> DdsResult<Option<Arc<dyn DomainParticipantListener>>> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         match self.listener.read() {
             Ok(guard) => Ok(guard.clone()),
@@ -2398,74 +2096,30 @@ impl DomainParticipant {
         }
     }
 
-    fn get_publishers(&self) -> DdsResult<Vec<Arc<Publisher>>> {
+    pub(crate) fn get_publishers(&self) -> DdsResult<Vec<Arc<Publisher>>> {
         match self.publishers.lock() {
-            Ok(mut publishers) => {
-                let mut valid_publishers = Vec::new();
-                publishers.retain(|weak| {
-                    if let Some(arc) = weak.upgrade() {
-                        valid_publishers.push(arc);
-                        true // Keep valid Weak in vector
-                    } else {
-                        false // Remove invalid Weak from vector
-                    }
-                });
-                Ok(valid_publishers)
-            }
+            Ok(publishers) => Ok(publishers.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
     }
 
-    fn get_subscribers(&self) -> DdsResult<Vec<Arc<Subscriber>>> {
+    pub(crate) fn get_subscribers(&self) -> DdsResult<Vec<Arc<Subscriber>>> {
         match self.subscribers.lock() {
-            Ok(mut subscribers) => {
-                let mut valid_subscribers = Vec::new();
-                subscribers.retain(|weak| {
-                    if let Some(arc) = weak.upgrade() {
-                        valid_subscribers.push(arc);
-                        true // Keep valid Weak in vector
-                    } else {
-                        false // Remove invalid Weak from vector
-                    }
-                });
-                Ok(valid_subscribers)
-            }
+            Ok(subscribers) => Ok(subscribers.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
     }
 
     fn get_topics(&self) -> DdsResult<Vec<Arc<Topic>>> {
         match self.topics.lock() {
-            Ok(mut topics) => {
-                let mut valid_topics = Vec::new();
-                topics.retain(|weak| {
-                    if let Some(arc) = weak.upgrade() {
-                        valid_topics.push(arc);
-                        true // Keep valid Weak in vector
-                    } else {
-                        false // Remove invalid Weak from vector
-                    }
-                });
-                Ok(valid_topics)
-            }
+            Ok(topics) => Ok(topics.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
     }
 
     fn get_filtered_topics(&self) -> DdsResult<Vec<Arc<ContentFilteredTopic>>> {
         match self.filtered_topics.lock() {
-            Ok(mut filtered_topics) => {
-                let mut valid_topics = Vec::new();
-                filtered_topics.retain(|weak| {
-                    if let Some(arc) = weak.upgrade() {
-                        valid_topics.push(arc);
-                        true // Keep valid Weak in vector
-                    } else {
-                        false // Remove invalid Weak from vector
-                    }
-                });
-                Ok(valid_topics)
-            }
+            Ok(filtered_topics) => Ok(filtered_topics.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
     }
@@ -2671,7 +2325,7 @@ impl DomainParticipant {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         // Same default-resolution chain as the typed create_topic: a caller that wants
         // the QoS profile applied passes TOPIC_QOS_DEFAULT. Passing a concrete TopicQos
@@ -2679,10 +2333,12 @@ impl DomainParticipant {
         // existing callers are unaffected.
         let qos = self.resolve_topic_qos(qos.into());
 
+        qos.check_values()?;
         qos.is_consistent()?;
+        let type_name = type_support.get_type_name().to_string();
+        self.check_topic_type_matches(topic_name, &type_name)?;
         let handle = self.create_instance_handle()?;
 
-        let type_name = type_support.get_type_name().to_string();
         self.register_type_for_topic(type_support, &type_name)?;
 
         let self_ref = self
@@ -2698,7 +2354,8 @@ impl DomainParticipant {
             }
         }
 
-        // Store topic reference
+        // Push this self_ref Arc, not Arc::new(topic.clone()).
+        // Children's Weak points to this allocation; a separate Arc would not keep it alive.
         let topic_ref = topic
             .self_ref
             .as_ref()
@@ -2707,7 +2364,7 @@ impl DomainParticipant {
         let weak_topic = Arc::downgrade(&topic_ref);
         {
             let mut topics = self.topics.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            topics.push(weak_topic.clone());
+            topics.push(topic_ref.clone());
         }
         {
             let mut topics_by_handle =
@@ -2966,8 +2623,8 @@ impl DomainParticipant {
         let topic_arc = match self.topics.lock() {
             Ok(topics) => topics
                 .iter()
-                .filter_map(|weak_topic| weak_topic.upgrade())
-                .find(|topic| **topic == *external_topic)
+                .find(|topic| ***topic == *external_topic)
+                .cloned()
                 .ok_or(DdsError::BadParameter)?,
             Err(e) => return Err(DdsError::Error(e.to_string())),
         };
@@ -2982,8 +2639,8 @@ impl DomainParticipant {
         let topic_arc = match self.filtered_topics.lock() {
             Ok(filtered_topics) => filtered_topics
                 .iter()
-                .filter_map(|weak_topic| weak_topic.upgrade())
-                .find(|topic| **topic == *external_topic)
+                .find(|topic| ***topic == *external_topic)
+                .cloned()
                 .ok_or(DdsError::BadParameter)?,
             Err(e) => return Err(DdsError::Error(e.to_string())),
         };
@@ -3012,12 +2669,42 @@ impl DomainParticipant {
     }
 
     pub(crate) fn is_enabled(&self) -> DdsResult<()> {
-        self.is_deleted()?;
         if self.enabled.load(Ordering::SeqCst) {
             Ok(())
         } else {
             Err(DdsError::NotEnabled)
         }
+    }
+
+    // Returns BadParameter when the handle identifies this participant or one of its entities.
+    fn reject_local_entity_handle(&self, handle: InstanceHandle) -> DdsResult<()> {
+        let local_prefix = self.get_instance_handle()?.to_guid().prefix();
+
+        if handle.to_guid().prefix() == local_prefix {
+            log::debug!("Rejected ignore of local entity {}", handle);
+            return Err(DdsError::BadParameter);
+        }
+
+        Ok(())
+    }
+
+    // Marks the built-in topic instances announced by the SEDP writer NOT_ALIVE_NO_WRITERS. With
+    // None, every instance of that writer is marked.
+    fn revoke_sedp_writer_ownership_of_builtin_instances<Foo: 'static + Clone + Debug>(
+        &self,
+        builtin_topic_name: &str,
+        sedp_writer_guid: Guid,
+        instance_handle: Option<InstanceHandle>,
+    ) -> DdsResult<()> {
+        let builtin_reader =
+            self.get_builtin_subscriber()?.lookup_datareader::<Foo>(builtin_topic_name)?;
+
+        let datareader_cache = builtin_reader.get_datareader_cache()?;
+        let datareader_cache =
+            datareader_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        datareader_cache.revoke_writer_ownership(sedp_writer_guid, instance_handle, true, true)?;
+
+        Ok(())
     }
 
     pub(crate) fn disable(&self) -> DdsResult<()> {
@@ -3026,10 +2713,8 @@ impl DomainParticipant {
         {
             match self.publishers.lock() {
                 Ok(publishers) => {
-                    for weak_publisher in publishers.iter() {
-                        if let Some(publisher) = weak_publisher.upgrade() {
-                            publisher.disable()?;
-                        }
+                    for publisher in publishers.iter() {
+                        publisher.disable()?;
                     }
                 }
                 Err(e) => return Err(DdsError::Error(e.to_string())),
@@ -3039,10 +2724,8 @@ impl DomainParticipant {
         {
             match self.subscribers.lock() {
                 Ok(subscribers) => {
-                    for weak_subscriber in subscribers.iter() {
-                        if let Some(subscriber) = weak_subscriber.upgrade() {
-                            subscriber.disable()?;
-                        }
+                    for subscriber in subscribers.iter() {
+                        subscriber.disable()?;
                     }
                 }
                 Err(e) => return Err(DdsError::Error(e.to_string())),
@@ -3095,28 +2778,47 @@ impl DomainParticipant {
         Ok(*self.guid)
     }
 
+    /// Re-reads the TLS CA, CRL and list files and applies them to new connections; if any
+    /// file fails to load, the policy in force is kept. The certificate and key are not
+    /// re-read, since the GUID is bound to them. `PreconditionNotMet` when TLS is off.
+    pub fn reload_tls_policy(&self) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
+        let bridge = self.get_dcps_bridge()?;
+        let bridge =
+            bridge.as_ref().ok_or(DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
+        bridge.reload_tls_policy().map_err(|e| match e.kind() {
+            std::io::ErrorKind::Unsupported => DdsError::PreconditionNotMet,
+            _ => DdsError::Error(e.to_string()),
+        })
+    }
+
     pub(crate) fn delete(&mut self) -> DdsResult<()> {
         // Clean up builtin entities to break self-reference cycles
         self.cleanup_builtin_entities();
 
-        let mut bridge_guard =
-            self.dcps_bridge.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        {
+            let mut bridge_guard =
+                self.dcps_bridge.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        if let Some(dcps_bridge) = bridge_guard.as_mut() {
-            dcps_bridge.disable().map_err(|rtps_err| {
-                // Handle sending handler related errors specifically
-                match rtps_err.code {
-                    RtpsErrorCode::LockError | RtpsErrorCode::ThreadJoinError => {
-                        DdsError::PreconditionNotMet
+            if let Some(dcps_bridge) = bridge_guard.as_mut() {
+                dcps_bridge.disable().map_err(|rtps_err| {
+                    // Handle sending handler related errors specifically
+                    match rtps_err.code {
+                        RtpsErrorCode::LockError | RtpsErrorCode::ThreadJoinError => {
+                            DdsError::PreconditionNotMet
+                        }
+                        _ => DdsError::Error("Failed to disable RTPS participant".to_string()), // Or other appropriate mapping
                     }
-                    _ => DdsError::Error("Failed to disable RTPS participant".to_string()), // Or other appropriate mapping
-                }
-            })?;
+                })?;
+            }
+
+            // Drops the bridge, closing its socket and turning later bridge lookups into errors.
+            *bridge_guard = None;
         }
 
-        *bridge_guard = None;
         self.self_ref = None;
-        self.deleted.store(true, Ordering::SeqCst);
+
+        self.lifecycle.mark_deleted_and_await_operation_completion();
         Ok(())
     }
 
@@ -3134,14 +2836,6 @@ impl DomainParticipant {
             for mut topic in builtin_topics.drain(..) {
                 topic.delete();
             }
-        }
-    }
-
-    fn is_deleted(&self) -> DdsResult<()> {
-        if self.deleted.load(Ordering::SeqCst) {
-            Err(DdsError::AlreadyDeleted)
-        } else {
-            Ok(())
         }
     }
 }
@@ -3391,6 +3085,45 @@ mod domain_participant_tests {
     pub struct TestData {
         #[dds(key)]
         id: u32,
+    }
+
+    // find_topic must not hold the participant's lifecycle open across its wait. If it did, a
+    // concurrent delete could never drain and the topic that ends the wait could never be created.
+    #[test]
+    fn find_topic_does_not_hold_the_participant_open_against_a_delete() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // A name nothing creates, so every probe misses and the wait runs its full course.
+        let searcher_participant = participant.clone();
+        let searcher = thread::spawn(move || {
+            searcher_participant.find_topic("NeverCreatedTopic", Duration::from_seconds(10))
+        });
+
+        // Let the searcher reach its poll loop.
+        thread::sleep(StdDuration::from_millis(100));
+
+        participant.delete_contained_entities().unwrap();
+
+        let start = Instant::now();
+        factory.delete_participant(participant).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < StdDuration::from_secs(5),
+            "delete waited {elapsed:?} for find_topic to release the participant"
+        );
+        assert!(
+            matches!(searcher.join().unwrap(), Err(DdsError::AlreadyDeleted)),
+            "find_topic did not observe the deletion"
+        );
     }
 
     #[test]
@@ -3860,6 +3593,106 @@ mod domain_participant_tests {
     }
 
     #[test]
+    fn deleted_contentfilteredtopic_rejects_remaining_handles_and_is_freed() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "deleted_cft_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let cft = participant
+            .create_contentfilteredtopic::<HelloWorld>(
+                "deleted_cft_filtered",
+                &topic,
+                "index > %0",
+                vec!["10".to_string()],
+            )
+            .unwrap();
+        let cft_weak = Arc::downgrade(cft.self_ref.as_ref().unwrap());
+        let remaining_cft = cft.clone();
+
+        participant.delete_contentfilteredtopic(cft).unwrap();
+
+        assert!(matches!(remaining_cft.get_filter_expression(), Err(DdsError::AlreadyDeleted)));
+
+        drop(remaining_cft);
+        assert!(cft_weak.upgrade().is_none(), "Deleted ContentFilteredTopic was not freed");
+
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn contentfilteredtopic_stays_owned_by_participant_after_failed_delete() {
+        use crate::subscription::qos::{DataReaderQos, SubscriberQos};
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "cft_failed_delete_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let cft = participant
+            .create_contentfilteredtopic::<HelloWorld>(
+                "cft_failed_delete_filtered",
+                &topic,
+                "index > %0",
+                vec!["10".to_string()],
+            )
+            .unwrap();
+        let subscriber = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+        let reader = subscriber
+            .create_datareader::<HelloWorld>(
+                &cft,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let delete_result = participant.delete_contentfilteredtopic(cft);
+        assert!(matches!(delete_result, Err(DdsError::PreconditionNotMet)));
+
+        subscriber.delete_datareader(reader).unwrap();
+
+        assert!(
+            participant.delete_topic(topic.clone()).is_err(),
+            "ContentFilteredTopic freed after a failed delete"
+        );
+
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
     fn test_topic_drop_without_explicit_delete() {
         let domain_id = unique_domain_id();
         let factory = DomainParticipantFactory::get_instance();
@@ -3887,6 +3720,35 @@ mod domain_participant_tests {
         // Topic should still exist in participant
         let found_topic = participant.find_topic("test_topic", Duration::from_millis(0));
         assert!(found_topic.is_ok(), "Topic should still exist after being dropped");
+    }
+
+    #[test]
+    fn participant_survives_last_drop_while_bare_strong_ref_is_held() {
+        let domain_id = unique_domain_id();
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // Stands in for an internal path that upgrades the participant without ParticipantRef.
+        let participant_weak = Arc::downgrade(participant.self_ref.as_ref().unwrap());
+        let bare_participant = participant_weak.upgrade().unwrap();
+        drop(participant);
+        drop(bare_participant);
+
+        assert!(
+            participant_weak.upgrade().is_some(),
+            "Participant freed without delete_participant"
+        );
+
+        let owned_participant = factory.lookup_participant(domain_id).unwrap().unwrap();
+        owned_participant.delete_contained_entities().unwrap();
+        factory.delete_participant(owned_participant).unwrap();
     }
 
     #[test]
@@ -4730,5 +4592,39 @@ mod domain_participant_tests {
         // Should return error on deleted participant
         let result = participant_clone.get_builtin_subscriber();
         assert!(result.is_err(), "get_builtin_subscriber on deleted participant should fail");
+    }
+
+    #[test]
+    fn create_topic_rejects_same_name_with_different_type() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let _topic = participant
+            .create_topic::<HelloWorld>(
+                "dup_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let res = participant.create_topic::<TestData>(
+            "dup_topic",
+            "TestData",
+            TopicQos::default(),
+            None,
+            StatusMask::default(),
+        );
+        assert!(matches!(res, Err(DdsError::PreconditionNotMet)));
+
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
     }
 }

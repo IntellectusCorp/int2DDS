@@ -566,6 +566,7 @@ impl WlpLogic {
                 last_sn,
                 final_flag,
                 liveliness_flag,
+                None,
             ) {
                 Ok(buf) => buf,
                 Err(_) => continue,
@@ -1128,12 +1129,14 @@ impl WlpLogic {
             writer_info.set_not_alive();
             debug!("[WLP] Writer {} set to NOT_ALIVE (participant kept for recovery)", guid);
 
-            if let Some(writer) = participant.find_writer_from_entity_id(guid.entity_id()) {
+            if let Some(writer_lease) =
+                participant.find_writer_callback_lease_from_entity_id(guid.entity_id())
+            {
                 log::info!(
                     "[WLP] mark_asserting_writer_lost: Found LOCAL writer for guid={}",
                     guid
                 );
-                writer.update_status(StatusKind::LIVELINESS_LOST, None);
+                writer_lease.update_status(StatusKind::LIVELINESS_LOST, None);
             }
         }
     }
@@ -1146,15 +1149,21 @@ impl WlpLogic {
     ) {
         log::debug!("[WLP] mark_monitored_writer_lost: guid={}", guid);
 
-        if let Ok(readers) = participant.find_readers_matched_with_remote_writer(guid) {
-            for reader in readers {
+        if let Ok(leases) = participant.find_reader_callback_leases_matched_with_remote_writer(guid)
+        {
+            for lease in leases {
                 log::debug!(
                     "[WLP] mark_monitored_writer_lost: Notifying reader {} of LOST for writer {}",
-                    reader.guid(),
+                    lease.guid(),
                     guid
                 );
-                notify_reader_liveliness_changed(&reader, &guid, LivelinessTransition::Lost);
+                notify_reader_liveliness_changed(&lease, &guid, LivelinessTransition::Lost);
             }
+
+            // The group gate stops waiting for this writer. A failure here is logged where it
+            // is made.
+            let _ =
+                participant.set_remote_writer_liveliness_in_subscriber_history_caches(guid, false);
 
             if let Some(mut remote_writers) = remote_participants.get_mut(&guid.prefix()) {
                 if let Some(writer_info) = remote_writers.get_mut(&guid) {
@@ -1170,9 +1179,10 @@ impl WlpLogic {
         guid: Guid,
         transition: LivelinessTransition,
     ) {
-        if let Ok(readers) = participant.find_readers_matched_with_remote_writer(guid) {
-            for reader in readers {
-                notify_reader_liveliness_changed(&reader, &guid, transition);
+        if let Ok(leases) = participant.find_reader_callback_leases_matched_with_remote_writer(guid)
+        {
+            for lease in leases {
+                notify_reader_liveliness_changed(&lease, &guid, transition);
             }
         }
     }
@@ -1299,18 +1309,25 @@ impl WlpLogic {
                 // NOT_ALIVE -> ALIVE
                 if was_not_alive {
                     let participant = self.get_upgraded_participant()?;
-                    if let Ok(readers) =
-                        participant.find_readers_matched_with_remote_writer(writer_guid)
+                    if let Ok(leases) = participant
+                        .find_reader_callback_leases_matched_with_remote_writer(writer_guid)
                     {
-                        for reader in readers {
+                        for lease in leases {
                             // Recovery: was NOT_ALIVE, now ALIVE
                             notify_reader_liveliness_changed(
-                                &reader,
+                                &lease,
                                 &writer_guid,
                                 LivelinessTransition::Recovered,
                             );
                         }
                     }
+
+                    // The group gate waits for this writer again. A failure here is logged
+                    // where it is made.
+                    let _ = participant.set_remote_writer_liveliness_in_subscriber_history_caches(
+                        writer_guid,
+                        true,
+                    );
                 }
 
                 // LivelinessMonitor Timer Update (re-track if removed after LOST)
@@ -1539,6 +1556,7 @@ impl UnicastMessageProcessor for WlpLogic {
             cache_guard.get_seq_num_max().unwrap_or(wlp_last_change_sn),
             false,
             false,
+            None,
         ));
 
         debug!(

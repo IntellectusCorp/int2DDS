@@ -7,6 +7,174 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-11-03
+
+Outbound TCP follows the pinned egress address, SEDP recovers a participant
+dropped on one side only, and the crates ship on crates.io with their licenses.
+
+### Added
+
+- Outbound TCP connections bind to the address pinned by `INT2DDS_NETWORK_IP`
+  or `INT2DDS_NETWORK_INTERFACE` before connecting, instead of leaving the
+  source address to the routing table
+- `LICENSE`, `NOTICE` and the third-party notices ship in every binary
+  artifact, and `LICENSE` and `NOTICE` in every crate package
+- Crate-specific READMEs and crates.io metadata for `int2dds`, `int2dds-derive`,
+  `int2dds-idl` and `int2dds-rpc`. `int2dds-ffi` and `int2dds-java` are not
+  published
+- `INT2DDS_DISABLE_SAME_HOST_LOOPBACK` is documented in the environment guide
+
+### Changed
+
+- Doc comments across `int2dds`, `int2dds-derive`, `int2dds-idl` and
+  `int2dds-rpc` describe what the code does, and the docs.rs pages render
+  without rustdoc warnings
+
+### Fixed
+
+- `DataWriter::wait_for_acknowledgments` returns `Timeout` when a reliable
+  writer's samples are not all acknowledged within `max_wait`
+- `#[dds_type(no_additional_derives)]` applies to tuple structs
+- `PythonOptions::default` uses the `int2dds` module path like `new()`
+- The FFI type builder defaults an enum to its first literal, and enum and
+  union TypeObject flags follow XTypes (#500)
+- The SEDP preemptive ACKNACK is sent with base 1 and no final flag, and the
+  endpoints of a participant dropped on one side only are rediscovered: a
+  settled SEDP heartbeat keeps a 10 s keepalive, and a preemptive ACKNACK from
+  a reader that had acked restarts the fast heartbeat (#487)
+- With a pinned address, an outbound TCP connection to loopback stays unbound
+  unless the pinned address is itself loopback, so loopback initial peers no
+  longer leave discovery silent on Windows
+- A same-host TCP peer named by the pinned egress address is admitted when
+  this host owns that address
+- The non-Linux silent peer probe uses the bind address
+- The `int2dds` crate docs build from the packaged crate, and the internal
+  crate dependencies carry versions so the crates publish
+
+### Removed
+
+- The unused `LengthCode` enum from the CDR serializer module
+
+## [1.0.0] - 2026-10-30
+
+The first stable release. The network selection variables take effect in the
+core, and the hook registration symbols are gone.
+
+### Added
+
+- `INT2DDS_NETWORK_IP` and `INT2DDS_NETWORK_INTERFACE` take effect in the core.
+  A usable value pins every socket to that one IPv4 address, with
+  `INT2DDS_NETWORK_IP` checked first. A value that cannot be used logs a warning
+  and all interfaces are used
+
+### Changed
+
+- The hook seams are cleaned up
+
+### Removed
+
+- **Breaking:** the five `__int2dds_hook_set_*` registration symbols
+
+## [0.1.8] - 2026-10-06
+
+The IDL compiler emits Java, and the Java binding ships a documented build.
+
+### Added
+
+- Java code generation in `int2dds-idl` (`-j`/`--java <DIR>`, `--java-package <PKG>`).
+  Unlike the other language flags it takes a directory, because Java requires one
+  public top-level class per file. Generated classes implement the Java binding's
+  `IDdsType`, including a `typeInfo()` that describes every member so `createTopic`
+  advertises the same TypeObject the other bindings do. Batch `--output-dir` now
+  emits Java alongside the other targets.
+- `java/scripts/check-idl-java.sh`, which generates every `idl/input/*.idl` file and
+  compiles the result with `javac -Xlint:all`, then verifies the committed
+  `CdrGolden.java` still matches the generator. Wired into the `java` CI status.
+- `GeneratedTypeConformanceTest`, which hands bytes produced by a generated Java
+  type to the core's own deserializer rather than round-tripping against our own
+  reader.
+- `java/README.md`, documenting the binding's build, examples, and IDL workflow.
+- `gen-jni --count`, printing the size of the exported C ABI surface.
+
+### Changed
+
+- `java/examples`' `HelloWorld` type is now generated from `idl/input/HelloWorld.idl`
+  instead of hand-written. Verified byte-identical on the wire under both XCDR1 and
+  XCDR2 before the swap.
+
+### Fixed
+
+- The JNI generator's count guards no longer hardcode the FFI surface size in five
+  places and the CI symbol check in a sixth. Four of them now derive from the parsed
+  surface, so adding a C ABI function requires updating exactly one constant.
+
+## [0.1.7] - 2026-09-23
+
+The UDP socket buffers follow the OS default and can be sized per direction.
+
+### Added
+
+- `INT2DDS_UDP_RECV_BUFFER` and `INT2DDS_UDP_SEND_BUFFER` to size each UDP
+  socket buffer direction on its own
+
+### Changed
+
+- The UDP socket buffers keep the OS default, raised to at least 1 MiB receive
+  and 64 KiB send. `INT2DDS_UDP_SOCKET_BUFFER` still sets both directions
+
+### Fixed
+
+- A UDP socket buffer size the OS refuses is logged instead of the error being
+  discarded
+
+## [0.1.6] - 2026-09-22
+
+Discovery on the multicast path accepts only SPDP, and the per-peer fragment
+send window becomes opt-in.
+
+### Added
+
+- `INT2DDS_ENABLE_SEND_WINDOW` to turn the per-peer fragment send window on
+
+### Changed
+
+- The per-peer fragment send window is now opt-in. A fragmented sample goes out
+  in one burst unless `INT2DDS_ENABLE_SEND_WINDOW` is set
+
+### Fixed
+
+- The discovery multicast path handles only SPDP data: a builtin HEARTBEAT sent
+  to the SPDP group no longer registers a participant without locators or SEDP
+  endpoints, so the SPDP that follows is no longer dropped as already known
+- The thread registry is cleared when a participant is torn down, instead of
+  keeping the entries of a deleted participant
+
+## [0.1.5] - 2026-09-10
+
+Entity deletion no longer races with in-flight operations, and the TCP transport
+gets a peer list that settles on the peers that actually answer.
+
+### Added
+
+- The TCP peer search width can be set through the environment, both for an
+  explicit peer list and for a wildcard (`ip:0`) entry
+- A TCP peer list that narrows from what was declared to what answers, with a
+  peer that is gone leaving the announcement list
+
+### Fixed
+
+- Deleting an entity now waits for its in-flight operations instead of racing
+  them: callbacks are drained, readers and writers are unregistered before being
+  marked deleted, and public operations are gated on the lifecycle
+- Deleting a Publisher, Subscriber, Topic or DomainParticipant from inside a
+  listener is refused rather than deadlocking
+- A WaitSet waiter is woken when its condition's entity is deleted, and a reader
+  with an outstanding ReadCondition is not deleted underneath it
+- Each TCP Participant takes its own listen port within its domain block, so two
+  Participants on one host no longer collide
+- A same-host peer is accepted at the loopback address discovery substitutes for
+  it, and the dial gate opens for a same-host peer named by the wildcard
+
 ## [0.1.4] - 2026-09-04
 
 Same-host communication now settles on a single loopback address, plus a
@@ -333,7 +501,13 @@ repository were migrated together.
 - Unused C code-generation output in `idl` and unused declarations in the
   `hello_world` FFI example header.
 
-[unreleased]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.4...HEAD
+[unreleased]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.0...v1.0.1
+[1.0.0]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.8...v1.0.0
+[0.1.8]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.1...v0.1.3
 [0.1.1]: https://github.com/IntellectusCorp/int2DDS/releases/tag/v0.1.1

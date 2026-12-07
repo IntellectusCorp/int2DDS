@@ -21,8 +21,8 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard, RwLock, Weak,
     },
 };
 
@@ -49,14 +49,21 @@ use crate::{
         domain_entity::DomainEntity,
         entity::{
             impl_check_parent_enabled, impl_dds_entity, impl_dds_entity_impl, BaseEntity,
-            EnableChild, Entity, EntityInternal, UpdateStatus,
+            EnableChild, Entity, EntityInternal, EntityLifecycle, UpdateStatus,
         },
         qos_kind::QosKind,
-        qos_policy::Qos,
+        qos_policy::{PresentationQosAccessScopeKind, Qos},
         status::StatusMask,
         status_condition::StatusCondition,
     },
-    rtps::common::{entity_kind::EntityKind, guid::Guid},
+    rtps::{
+        common::{
+            entity_kind::EntityKind,
+            guid::{GroupDigest, Guid},
+            sequence::SequenceNumber,
+        },
+        entities::history::cache_change::PresentationInfo,
+    },
     topic::{qos::TopicQos, topic::Topic},
 };
 
@@ -73,23 +80,37 @@ pub struct Publisher {
     guid: Guid,
     qos: Arc<ArcSwap<PublisherQos>>,
     update_lock: Arc<Mutex<()>>,
+    // Serializes taking a sequence number and a group sequence number as one step.
+    gsn_allocation_lock: Arc<Mutex<()>>,
     listener: Arc<RwLock<Option<Arc<dyn PublisherListener>>>>,
     mask: Arc<RwLock<StatusMask>>,
     status_condition: Arc<Mutex<StatusCondition<PublisherQos>>>,
     pub(crate) self_ref: Option<Arc<Publisher>>,
     enabled: Arc<AtomicBool>,
-    deleted: Arc<AtomicBool>,
+    lifecycle: Arc<EntityLifecycle>,
     #[allow(clippy::type_complexity)]
     writers_by_topic_name:
-        Arc<Mutex<HashMap<String, Vec<Weak<dyn DataWriterInternal<Qos = DataWriterQos>>>>>>,
+        Arc<Mutex<HashMap<String, Vec<Arc<dyn DataWriterInternal<Qos = DataWriterQos>>>>>>,
     #[allow(clippy::type_complexity)]
     writers_by_topic_handle:
         Arc<Mutex<HashMap<InstanceHandle, Vec<Weak<dyn DataWriterInternal<Qos = DataWriterQos>>>>>>,
-    orphaned_writers: Arc<Mutex<Vec<Arc<dyn DataWriterInternal<Qos = DataWriterQos>>>>>,
     default_datawriter_qos: Arc<Mutex<Option<DataWriterQos>>>,
     participant: Option<Weak<DomainParticipant>>,
     // Nesting depth of begin/end_coherent_changes; the set is open while non-zero.
     coherent_depth: Arc<AtomicU32>,
+    group_seq_state: Arc<Mutex<GroupSeqState>>,
+    // Copy of the issued counter the attached writers read without taking the state lock.
+    last_group_seq_num: Arc<AtomicI64>,
+    // writerSet of WriterGroupInfo: digest of the attached writers; shared with the writers.
+    writer_set: Arc<RwLock<GroupDigest>>,
+}
+
+// Group sequence numbers issued to attached writers, and the first one of the open coherent
+// set. One lock so that opening a set cannot cross a write that takes the number it records.
+#[derive(Default)]
+struct GroupSeqState {
+    last_group_seq_num: i64,
+    coherent_set_start: Option<SequenceNumber>,
 }
 
 impl Debug for Publisher {
@@ -105,7 +126,7 @@ impl Debug for Publisher {
             .field("status_condition", &self.status_condition.lock().unwrap())
             .field("self_ref", &self.self_ref.as_ref().map(|_| "Arc<Publisher>"))
             .field("enabled", &self.enabled.load(std::sync::atomic::Ordering::Acquire))
-            .field("deleted", &self.deleted.load(std::sync::atomic::Ordering::Acquire))
+            .field("deleted", &self.lifecycle.is_deleted())
             .finish()
     }
 }
@@ -117,48 +138,23 @@ impl PartialEq for Publisher {
 }
 impl Eq for Publisher {}
 
-impl Drop for Publisher {
-    fn drop(&mut self) {
-        // Builtin entities are managed separately, skip orphan handling
-        if self.is_builtin {
-            return;
-        }
-
-        // Only handle drop for the last reference (not clones)
-        if let Some(ref self_arc) = self.self_ref {
-            if Arc::strong_count(self_arc) > 1 {
-                return; // This is a clone, skip orphan handling
-            }
-        } else {
-            return; // Never fully initialized
-        }
-
-        if !self.deleted.load(Ordering::SeqCst) {
-            if let Some(ref participant_weak) = self.participant {
-                if let Some(participant) = participant_weak.upgrade() {
-                    let publisher_handle = InstanceHandle::from_guid(&self.guid);
-                    participant.handle_publisher_drop(&publisher_handle);
-                }
-            }
-        }
-    }
-}
-
 impl_dds_entity!(Publisher, PublisherQos);
 impl EnableChild for Publisher {
     fn enable_child_entities(&self) -> DdsResult<()> {
         let writers_by_topic_name =
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        for weak_writers in writers_by_topic_name.values() {
-            for weak_writer in weak_writers.iter() {
-                if let Some(writer) = weak_writer.upgrade() {
-                    writer.enable()?; // Enable only live ones
-                }
+        for writers in writers_by_topic_name.values() {
+            for writer in writers.iter() {
+                writer.enable()?;
             }
         }
 
         Ok(())
+    }
+
+    fn update_rtps_entity(&self, _qos: &Self::Qos) -> DdsResult<()> {
+        Self::update_enabled_rtps_writers(self.get_datawriters_internal()?)
     }
 
     impl_check_parent_enabled!(get_participant);
@@ -179,19 +175,22 @@ impl Publisher {
             is_builtin,
             qos: Arc::new(ArcSwap::from_pointee(qos)),
             update_lock: Arc::new(Mutex::new(())),
+            gsn_allocation_lock: Arc::new(Mutex::new(())),
             guid: handle.to_guid(),
             listener: Arc::new(RwLock::new(listener)),
             mask: Arc::new(RwLock::new(mask)),
             status_condition: Arc::new(Mutex::new(StatusCondition::new(None))),
             self_ref: None,
             enabled: Arc::new(AtomicBool::new(false)),
-            deleted: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(EntityLifecycle::default()),
             writers_by_topic_name: Arc::new(Mutex::new(HashMap::new())),
             writers_by_topic_handle: Arc::new(Mutex::new(HashMap::new())),
-            orphaned_writers: Arc::new(Mutex::new(Vec::new())),
             default_datawriter_qos: Arc::new(Mutex::new(None)),
             participant: Some(Arc::downgrade(participant)),
             coherent_depth: Arc::new(AtomicU32::new(0)),
+            group_seq_state: Arc::new(Mutex::new(GroupSeqState::default())),
+            last_group_seq_num: Arc::new(AtomicI64::new(0)),
+            writer_set: Arc::new(RwLock::new(GroupDigest::EMPTY)),
         };
         let publisher_arc = Arc::new(publisher.clone());
         let weak_ref = Arc::downgrade(&publisher_arc);
@@ -214,8 +213,8 @@ impl Publisher {
     /// you can use the writer's `write()` method to send data samples to subscribers that are
     /// listening to the same topic.
     ///
-    /// The data writer will be automatically enabled if the participant's QoS policy
-    /// `autoenable_created_entities` is set to true (which is the default).
+    /// The data writer will be automatically enabled if this publisher is enabled and its
+    /// `entity_factory.autoenable_created_entities` is set to true (which is the default).
     ///
     /// # Type Parameters
     ///
@@ -224,7 +223,7 @@ impl Publisher {
     /// # Arguments
     ///
     /// * `topic` - The topic to publish to. Must belong to the same `DomainParticipant` as this publisher.
-    /// * `qos` - Quality of Service policies for the data writer. Use `DataWriterQos::default()` for defaults.
+    /// * `qos` - Quality of Service policies for the data writer. Use `DATAWRITER_QOS_DEFAULT` for the configured default.
     /// * `listener` - Optional listener for status notifications (e.g., publication matched, deadline missed). Pass `None` if not needed.
     /// * `mask` - Status mask indicating which status changes trigger listener callbacks.
     ///
@@ -235,33 +234,13 @@ impl Publisher {
     /// # Errors
     ///
     /// Returns an error if:
+    /// * `PreconditionNotMet` - This is a built-in publisher
+    /// * `PreconditionNotMet` - The access scope is GROUP and a coherent set is open
     /// * The publisher has been deleted
     /// * The topic does not belong to the same `DomainParticipant` as this publisher
     /// * Type support for the topic is not found
     /// * The QoS policies are inconsistent
     /// * The DCPS bridge is not initialized
-    /// Resolution chain for `QosKind::Default`: registered default → configured
-    /// default profile → spec default. `QosKind::Specific` is used as-is.
-    ///
-    /// Shared by `create_datawriter` and `create_datawriter_dynamic` so both entry
-    /// points resolve the default sentinel identically.
-    fn resolve_datawriter_qos(&self, qos: QosKind<DataWriterQos>) -> DataWriterQos {
-        match qos {
-            QosKind::Specific(q) => q,
-            QosKind::Default => {
-                if let Some(registered) =
-                    self.default_datawriter_qos.lock().ok().and_then(|g| g.clone())
-                {
-                    registered
-                } else {
-                    DomainParticipantFactory::get_instance()
-                        .get_datawriter_qos_from_profile("")
-                        .unwrap_or_default()
-                }
-            }
-        }
-    }
-
     pub fn create_datawriter<Foo: 'static + Clone>(
         &self,
         topic: &Topic,
@@ -272,18 +251,27 @@ impl Publisher {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let qos = self.resolve_datawriter_qos(qos.into());
 
-        let type_support = self.get_participant()?.find_typesupport(topic.get_type_name());
-        if type_support.is_none() {
-            return Err(DdsError::Error("Failed to create DataWriter: Topic does not belong to the same DomainParticipant as Publisher.".to_string()));
-        }
-        let type_support =
-            type_support.ok_or(DdsError::Error("TypeSupport not found for Topic".to_string()))?;
+        self.check_topic_participant(topic)?;
+        let type_support = self
+            .get_participant()?
+            .find_typesupport(topic.get_type_name())
+            .ok_or(DdsError::Error("TypeSupport not found for Topic".to_string()))?;
 
         self.create_datawriter_impl(type_support, topic, qos, listener, mask)
+    }
+
+    /// A writer may only use a topic created by this publisher's participant.
+    fn check_topic_participant(&self, topic: &Topic) -> DdsResult<()> {
+        if topic.get_participant()?.get_instance_handle()?
+            != self.get_participant()?.get_instance_handle()?
+        {
+            return Err(DdsError::BadParameter);
+        }
+        Ok(())
     }
 
     /// Internal implementation for creating a DataWriter with a provided TypeSupport.
@@ -295,10 +283,16 @@ impl Publisher {
         listener: Option<Arc<dyn DataWriterListener<Foo = Foo>>>,
         mask: StatusMask,
     ) -> DdsResult<DataWriter<Foo>> {
+        // Under GROUP scope the writer set is fixed while a coherent set is open.
+        if self.is_group_access_scope()? && self.in_coherent_changes() {
+            return Err(DdsError::PreconditionNotMet);
+        }
         let _ = self.cleanup_dead_writers();
 
+        self.check_topic_participant(topic)?;
         let topic_arc = self.get_participant()?.find_internal_topic(topic)?;
 
+        qos.check_values()?;
         qos.is_consistent()?;
 
         let self_ref = self
@@ -324,7 +318,8 @@ impl Publisher {
 
         drop(dcps_bridge);
 
-        let datawriter = DataWriter::new(
+        // writer_arc is the only owner until it is pushed into writers_by_topic_name.
+        let writer_arc = DataWriter::new(
             false,
             guid,
             type_support,
@@ -335,6 +330,7 @@ impl Publisher {
             self_ref,
             wlp_logic,
         )?;
+        let datawriter = (*writer_arc).clone();
 
         if let Ok(()) = self.is_enabled() {
             if self.get_qos_arc()?.entity_factory.autoenable_created_entities {
@@ -342,13 +338,9 @@ impl Publisher {
             }
         }
 
-        let writer_ops: Arc<dyn DataWriterInternal<Qos = DataWriterQos>> = datawriter
-            .self_ref
-            .lock()
-            .map_err(|e| DdsError::Error(e.to_string()))?
-            .as_ref()
-            .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?
-            .clone();
+        // Push the Arc from DataWriter::new, not Arc::new(datawriter.clone()).
+        // Lookup maps hold Weak to this allocation; a separate Arc would not keep it alive.
+        let writer_ops: Arc<dyn DataWriterInternal<Qos = DataWriterQos>> = writer_arc;
         let weak_writer = Arc::downgrade(&writer_ops);
         {
             let mut writers_by_topic_name = match self.writers_by_topic_name.lock() {
@@ -367,14 +359,37 @@ impl Publisher {
             writers_by_topic_name
                 .entry(topic_name)
                 .or_insert_with(Vec::new)
-                .push(weak_writer.clone());
+                .push(writer_ops.clone());
             writers_by_topic_handle
                 .entry(topic_handle)
                 .or_insert_with(Vec::new)
                 .push(weak_writer.clone());
         }
+        self.refresh_writer_set()?;
 
         Ok(datawriter)
+    }
+
+    /// Resolution chain for `QosKind::Default`: registered default → configured
+    /// default profile → spec default. `QosKind::Specific` is used as-is.
+    ///
+    /// Shared by `create_datawriter` and `create_datawriter_dynamic` so both entry
+    /// points resolve the default sentinel identically.
+    fn resolve_datawriter_qos(&self, qos: QosKind<DataWriterQos>) -> DataWriterQos {
+        match qos {
+            QosKind::Specific(q) => q,
+            QosKind::Default => {
+                if let Some(registered) =
+                    self.default_datawriter_qos.lock().ok().and_then(|g| g.clone())
+                {
+                    registered
+                } else {
+                    DomainParticipantFactory::get_instance()
+                        .get_datawriter_qos_from_profile("")
+                        .unwrap_or_default()
+                }
+            }
+        }
     }
 
     /// Creates a new `DataWriter` using QoS settings from a loaded profile.
@@ -471,7 +486,7 @@ impl Publisher {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         // Same default-resolution chain as the typed create_datawriter: a caller that
         // wants the QoS profile applied passes DATAWRITER_QOS_DEFAULT. Passing a
@@ -489,170 +504,110 @@ impl Publisher {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let arc_writer: Arc<dyn DataWriterInternal<Qos = DataWriterQos>> =
             Arc::new(datawriter.clone());
-        match self.try_delete_datawriter(&arc_writer) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let writer_ref: Arc<dyn DataWriterInternal<Qos = DataWriterQos>> = datawriter
-                    .self_ref
-                    .lock()
-                    .map_err(|e| DdsError::Error(e.to_string()))?
-                    .as_ref()
-                    .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?
-                    .clone();
-                let mut orphaned =
-                    self.orphaned_writers.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-                if !orphaned.iter().any(|c| Arc::ptr_eq(c, &writer_ref)) {
-                    orphaned.push(writer_ref);
-                }
-                Err(e)
-            }
-        }
+        self.try_delete_datawriter(&arc_writer)
     }
 
     fn try_delete_datawriter(
         &self,
         datawriter: &Arc<dyn DataWriterInternal<Qos = DataWriterQos>>,
     ) -> DdsResult<()> {
-        self.remove_orphaned_writer(datawriter);
+        // Deleting from inside a listener callback would block on the writer's in-flight-callback
+        // drain, which only this thread can release. Refuse instead of deadlocking. The caller must
+        // delete from another thread or after the callback returns.
+        if crate::utils::notify::in_listener_callback() {
+            log::debug!("[delete] refusing delete_datawriter from inside a listener callback");
+            return Err(DdsError::IllegalOperation);
+        }
+
         if datawriter.get_publisher()?.get_instance_handle()? != self.get_instance_handle()? {
+            return Err(DdsError::PreconditionNotMet);
+        }
+        // Under GROUP scope the writer set is fixed while a coherent set is open.
+        if self.is_group_access_scope()? && self.in_coherent_changes() {
             return Err(DdsError::PreconditionNotMet);
         }
         let handle = datawriter.get_instance_handle()?;
         let topic_name = datawriter.get_topic()?.get_name().to_string();
         let topic_handle = datawriter.get_topic()?.get_instance_handle()?;
+        let participant = self.get_participant()?;
 
-        {
-            let participant = self.get_participant()?;
-            let mut bridge_guard = participant.get_dcps_bridge()?;
-            match bridge_guard.as_mut() {
+        // Held until delete() returns, so in-flight calls can still upgrade self_ref during the drain.
+        let owned_writer = {
+            let mut writers_by_topic_name = self
+                .writers_by_topic_name
+                .lock()
+                .map_err(|_| DdsError::Error("Failed to lock writers_by_topic_name".to_string()))?;
+            let writers = writers_by_topic_name
+                .get_mut(&topic_name)
+                .ok_or(DdsError::Error("DataWriter not found".to_string()))?;
+            let position = writers
+                .iter()
+                .position(|writer| writer.get_instance_handle().is_ok_and(|h| h == handle))
+                .ok_or(DdsError::Error("DataWriter not found".to_string()))?;
+            let owned_writer = writers.remove(position);
+
+            if writers.is_empty() {
+                writers_by_topic_name.remove(&topic_name);
+            }
+            owned_writer
+        };
+
+        // Remove from the by-handle map as well
+        if let Ok(mut writers_by_topic_handle) = self.writers_by_topic_handle.lock() {
+            if let Some(writers) = writers_by_topic_handle.get_mut(&topic_handle) {
+                writers.retain(|weak_writer| {
+                    weak_writer
+                        .upgrade()
+                        .and_then(|writer| writer.get_instance_handle().ok())
+                        .is_some_and(|h| h != handle)
+                });
+
+                if writers.is_empty() {
+                    writers_by_topic_handle.remove(&topic_handle);
+                }
+            }
+        }
+
+        // The writer is no longer owned by this publisher, so every remaining step runs and the
+        // first error is returned.
+        let writer_set_refresh_result = self.refresh_writer_set();
+
+        // Close the writer to new API calls and drain in-flight ones before the rtps writer is
+        // torn down, so no admitted write is aborted or loses its sample.
+        datawriter.mark_deleted_and_await_operation_completion();
+
+        let rtps_writer_removal_result = match participant.get_dcps_bridge() {
+            Ok(mut bridge_guard) => match bridge_guard.as_mut() {
                 Some(bridge) => bridge
-                    .delete_rtps_writer(topic_name.clone(), handle.to_guid().entity_id())
-                    .map_err(|e| DdsError::Error(e.message))?,
-                None => return Err(DdsError::Error("DCPS Bridge is not initialized".to_string())),
-            };
+                    .delete_rtps_writer(topic_name, handle.to_guid().entity_id())
+                    .map_err(|e| DdsError::Error(e.message)),
+                None => Err(DdsError::Error("DCPS Bridge is not initialized".to_string())),
+            },
+            Err(e) => Err(e),
+        };
+
+        datawriter.delete();
+        drop(owned_writer);
+
+        if let Err(e) = &writer_set_refresh_result {
+            log::debug!(
+                "[delete] writer {:?} removed but refresh_writer_set failed: {}",
+                handle,
+                e
+            );
+        }
+        if let Err(e) = &rtps_writer_removal_result {
+            log::debug!(
+                "[delete] writer {:?} removed but rtps writer removal failed: {}",
+                handle,
+                e
+            );
         }
 
-        let mut removed = false;
-
-        {
-            if let Ok(mut writers_by_topic_name) = self.writers_by_topic_name.lock() {
-                if let Some(weak_writers) = writers_by_topic_name.get_mut(&topic_name) {
-                    // Clean up dead references
-                    weak_writers.retain(|weak_writer| weak_writer.upgrade().is_some());
-
-                    // Find and remove target writer
-                    let original_len = weak_writers.len();
-                    weak_writers.retain(|weak_writer| {
-                        weak_writer
-                            .upgrade()
-                            .and_then(|writer| writer.get_instance_handle().ok())
-                            .is_some_and(|h| h != handle)
-                    });
-
-                    removed = weak_writers.len() < original_len;
-
-                    if weak_writers.is_empty() {
-                        writers_by_topic_name.remove(&topic_name);
-                    }
-                }
-            } else {
-                return Err(DdsError::Error("Failed to lock writers_by_topic_name".to_string()));
-            }
-        }
-
-        // If found in first map, also remove from second map
-        if removed {
-            if let Ok(mut writers_by_topic_handle) = self.writers_by_topic_handle.lock() {
-                if let Some(writers) = writers_by_topic_handle.get_mut(&topic_handle) {
-                    writers.retain(|weak_writer| {
-                        weak_writer
-                            .upgrade()
-                            .and_then(|writer| writer.get_instance_handle().ok())
-                            .is_some_and(|h| h != handle)
-                    });
-
-                    if writers.is_empty() {
-                        writers_by_topic_handle.remove(&topic_handle);
-                    }
-                }
-            }
-            datawriter.delete();
-            Ok(())
-        } else {
-            Err(DdsError::Error("DataWriter not found".to_string()))
-        }
-    }
-
-    fn remove_orphaned_writer(
-        &self,
-        target: &Arc<dyn DataWriterInternal<Qos = DataWriterQos>>,
-    ) -> bool {
-        let mut orphaned_writers = self.orphaned_writers.lock().unwrap();
-        if let Some(pos) = orphaned_writers
-            .iter()
-            .position(|t| t.get_instance_handle().unwrap() == target.get_instance_handle().unwrap())
-        {
-            orphaned_writers.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn handle_writer_drop(
-        &self,
-        topic_name: &str,
-        topic_handle: &InstanceHandle,
-        writer_handle: &InstanceHandle,
-    ) {
-        let mut found_writer: Option<Arc<dyn DataWriterInternal<Qos = DataWriterQos>>> = None;
-
-        // First search in writers_by_topic_name
-        if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            if let Some(weak_writers) = writers_by_topic_name.get(topic_name) {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(strong_writer) = weak_writer.upgrade() {
-                        if let Ok(handle) = strong_writer.get_instance_handle() {
-                            if handle == *writer_handle {
-                                found_writer = Some(strong_writer);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If not found, search in writers_by_topic_handle
-        if found_writer.is_none() {
-            if let Ok(writers_by_topic_handle) = self.writers_by_topic_handle.lock() {
-                if let Some(weak_writers) = writers_by_topic_handle.get(topic_handle) {
-                    for weak_writer in weak_writers.iter() {
-                        if let Some(strong_writer) = weak_writer.upgrade() {
-                            if let Ok(handle) = strong_writer.get_instance_handle() {
-                                if handle == *writer_handle {
-                                    found_writer = Some(strong_writer);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If found, add to orphaned_writers
-        if let Some(writer) = found_writer {
-            if let Ok(mut orphaned_writers) = self.orphaned_writers.lock() {
-                if !orphaned_writers.iter().any(|c| Arc::ptr_eq(c, &writer)) {
-                    orphaned_writers.push(writer);
-                }
-            }
-        }
-        // If not found, it was already properly deleted via delete_writer, so do nothing
+        writer_set_refresh_result.and(rtps_writer_removal_result)
     }
 
     pub fn get_data_writers(&self) -> DdsResult<Vec<Arc<dyn DataWriterBase<Qos = DataWriterQos>>>> {
@@ -660,11 +615,9 @@ impl Publisher {
         let writers_guard =
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        for weak_writers in writers_guard.values() {
-            for weak_writer in weak_writers.iter() {
-                if let Some(writer) = weak_writer.upgrade() {
-                    result.push(writer as Arc<dyn DataWriterBase<Qos = DataWriterQos>>);
-                }
+        for writers in writers_guard.values() {
+            for writer in writers.iter() {
+                result.push(writer.clone() as Arc<dyn DataWriterBase<Qos = DataWriterQos>>);
             }
         }
         Ok(result)
@@ -673,19 +626,44 @@ impl Publisher {
     pub(crate) fn get_datawriters_internal(
         &self,
     ) -> DdsResult<Vec<Arc<dyn DataWriterInternal<Qos = DataWriterQos>>>> {
-        self.is_deleted()?;
         let mut result = Vec::new();
         let writers_by_topic_name =
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        for weak_writers in writers_by_topic_name.values() {
-            for weak_writer in weak_writers.iter() {
-                if let Some(writer) = weak_writer.upgrade() {
-                    result.push(writer as Arc<dyn DataWriterInternal<Qos = DataWriterQos>>);
-                }
-            }
+        for writers in writers_by_topic_name.values() {
+            result.extend(writers.iter().cloned());
         }
         Ok(result)
+    }
+
+    // Re-announces the enabled writers of `topic_name` with their current QoS.
+    pub(crate) fn update_rtps_writers_of_topic(&self, topic_name: &str) -> DdsResult<()> {
+        let writers: Vec<_> = self
+            .writers_by_topic_name
+            .lock()
+            .map_err(|e| DdsError::Error(e.to_string()))?
+            .get(topic_name)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+
+        Self::update_enabled_rtps_writers(writers)
+    }
+
+    fn update_enabled_rtps_writers(
+        writers: Vec<Arc<dyn DataWriterInternal<Qos = DataWriterQos>>>,
+    ) -> DdsResult<()> {
+        let enabled_writers: Vec<_> =
+            writers.into_iter().filter(|writer| writer.has_rtps_writer()).collect();
+
+        log::debug!("Re-announcing {} writers after a QoS change", enabled_writers.len());
+        for writer in enabled_writers {
+            let qos = writer.get_qos_arc()?;
+            writer.update_rtps_entity(&qos)?;
+        }
+
+        Ok(())
     }
 
     pub fn lookup_datawriter<Foo: 'static + Clone>(
@@ -693,19 +671,15 @@ impl Publisher {
         topic_name: &str,
     ) -> DdsResult<DataWriter<Foo>> {
         let _ = self.cleanup_dead_writers();
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         {
             let writers_guard =
                 self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-            if let Some(weak_writers) = writers_guard.get(topic_name) {
-                for weak_writer in weak_writers {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        if let Some(typed_writer) =
-                            writer.as_any().downcast_ref::<DataWriter<Foo>>()
-                        {
-                            return Ok(typed_writer.clone());
-                        }
+            if let Some(writers) = writers_guard.get(topic_name) {
+                for writer in writers {
+                    if let Some(typed_writer) = writer.as_any().downcast_ref::<DataWriter<Foo>>() {
+                        return Ok(typed_writer.clone());
                     }
                 }
             }
@@ -714,24 +688,21 @@ impl Publisher {
     }
 
     pub fn get_datawriters_of_type<Foo: 'static>(&self) -> DdsResult<Vec<Arc<DataWriter<Foo>>>> {
-        self.is_deleted()?;
         let target_type_id = TypeId::of::<Foo>();
         let mut result = Vec::new();
 
         if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            for weak_writers in writers_by_topic_name.values() {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        if writer.get_type_id() == target_type_id {
-                            // Convert from DataWriterBase to Arc<DataWriter<Foo>>
-                            if let Some(typed_writer) =
-                                writer.as_any().downcast_ref::<DataWriter<Foo>>()
-                            {
-                                // Get Arc through self_ref
-                                if let Ok(guard) = &typed_writer.self_ref.lock() {
-                                    if let Some(arc_writer) = guard.as_ref() {
-                                        result.push(arc_writer.clone());
-                                    }
+            for writers in writers_by_topic_name.values() {
+                for writer in writers.iter() {
+                    if writer.get_type_id() == target_type_id {
+                        // Convert from DataWriterBase to Arc<DataWriter<Foo>>
+                        if let Some(typed_writer) =
+                            writer.as_any().downcast_ref::<DataWriter<Foo>>()
+                        {
+                            // Get Arc through self_ref
+                            if let Ok(guard) = &typed_writer.self_ref.lock() {
+                                if let Some(arc_writer) = guard.as_ref().and_then(Weak::upgrade) {
+                                    result.push(arc_writer);
                                 }
                             }
                         }
@@ -748,21 +719,18 @@ impl Publisher {
         &self,
         topic_name: &str,
     ) -> DdsResult<Option<Arc<DataWriter<Foo>>>> {
-        self.is_deleted()?;
         let target_type_id = TypeId::of::<Foo>();
 
         if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            if let Some(weak_writers) = writers_by_topic_name.get(topic_name) {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        if writer.get_type_id() == target_type_id {
-                            if let Some(typed_writer) =
-                                writer.as_any().downcast_ref::<DataWriter<Foo>>()
-                            {
-                                if let Ok(guard) = &typed_writer.self_ref.lock() {
-                                    if let Some(arc_writer) = guard.as_ref() {
-                                        return Ok(Some(arc_writer.clone()));
-                                    }
+            if let Some(writers) = writers_by_topic_name.get(topic_name) {
+                for writer in writers.iter() {
+                    if writer.get_type_id() == target_type_id {
+                        if let Some(typed_writer) =
+                            writer.as_any().downcast_ref::<DataWriter<Foo>>()
+                        {
+                            if let Ok(guard) = &typed_writer.self_ref.lock() {
+                                if let Some(arc_writer) = guard.as_ref().and_then(Weak::upgrade) {
+                                    return Ok(Some(arc_writer));
                                 }
                             }
                         }
@@ -780,19 +748,16 @@ impl Publisher {
         topic_name: &str,
         f: impl FnOnce(&DataWriter<Foo>) -> R,
     ) -> DdsResult<Option<R>> {
-        self.is_deleted()?;
         let target_type_id = TypeId::of::<Foo>();
 
         if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            if let Some(weak_writers) = writers_by_topic_name.get(topic_name) {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        if writer.get_type_id() == target_type_id {
-                            if let Some(typed_writer) =
-                                writer.as_any().downcast_ref::<DataWriter<Foo>>()
-                            {
-                                return Ok(Some(f(typed_writer)));
-                            }
+            if let Some(writers) = writers_by_topic_name.get(topic_name) {
+                for writer in writers.iter() {
+                    if writer.get_type_id() == target_type_id {
+                        if let Some(typed_writer) =
+                            writer.as_any().downcast_ref::<DataWriter<Foo>>()
+                        {
+                            return Ok(Some(f(typed_writer)));
                         }
                     }
                 }
@@ -807,19 +772,16 @@ impl Publisher {
         &self,
         mut f: impl FnMut(&DataWriter<Foo>),
     ) -> DdsResult<()> {
-        self.is_deleted()?;
         let target_type_id = TypeId::of::<Foo>();
 
         if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            for weak_writers in writers_by_topic_name.values() {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        if writer.get_type_id() == target_type_id {
-                            if let Some(typed_writer) =
-                                writer.as_any().downcast_ref::<DataWriter<Foo>>()
-                            {
-                                f(typed_writer);
-                            }
+            for writers in writers_by_topic_name.values() {
+                for writer in writers.iter() {
+                    if writer.get_type_id() == target_type_id {
+                        if let Some(typed_writer) =
+                            writer.as_any().downcast_ref::<DataWriter<Foo>>()
+                        {
+                            f(typed_writer);
                         }
                     }
                 }
@@ -833,18 +795,15 @@ impl Publisher {
     pub fn get_writers_by_type(
         &self,
     ) -> DdsResult<HashMap<TypeId, Vec<Box<dyn DataWriterBase<Qos = DataWriterQos>>>>> {
-        self.is_deleted()?;
         let mut type_map: HashMap<TypeId, Vec<Box<dyn DataWriterBase<Qos = DataWriterQos>>>> =
             HashMap::new();
 
         if let Ok(writers_by_topic_name) = self.writers_by_topic_name.lock() {
-            for weak_writers in writers_by_topic_name.values() {
-                for weak_writer in weak_writers.iter() {
-                    if let Some(writer) = weak_writer.upgrade() {
-                        let type_id = writer.get_type_id();
-                        let type_writers = type_map.entry(type_id).or_default();
-                        type_writers.push(writer.clone_boxed());
-                    }
+            for writers in writers_by_topic_name.values() {
+                for writer in writers.iter() {
+                    let type_id = writer.get_type_id();
+                    let type_writers = type_map.entry(type_id).or_default();
+                    type_writers.push(writer.clone_boxed());
                 }
             }
         }
@@ -862,7 +821,7 @@ impl Publisher {
             After calling this operation, subsequent modifications must be matched by a call to resume_publications indicating that the modifications have completed.
             If the Publisher is deleted before resume_publications is called, any pending modifications that have not been propagated are discarded.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Err(DdsError::Unsupported)
     }
 
@@ -875,7 +834,7 @@ impl Publisher {
             The call to resume_publications must match a previous call to suspend_publications.
             Otherwise, this operation returns PRECONDITION_NOT_MET error.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         Err(DdsError::Unsupported)
     }
 
@@ -897,9 +856,20 @@ impl Publisher {
             This is useful, for example, when two data instances represent 'altitude' and 'velocity vector' that change together for the same aircraft.
             Without delivering both values together, readers might misinterpret them as indicating an aircraft on a collision course.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
+
+        // Holds off writes so that the set opens between two group sequence numbers.
+        let _allocation = self.lock_gsn_allocation()?;
+
         // Nested calls only deepen the current set; a new set starts at depth 0 -> 1.
-        self.coherent_depth.fetch_add(1, Ordering::AcqRel);
+        let previous_depth = self.coherent_depth.fetch_add(1, Ordering::AcqRel);
+
+        // The set's first sample takes the next group sequence number to be issued.
+        if previous_depth == 0 && self.in_coherent_changes() {
+            let mut state =
+                self.group_seq_state.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            state.coherent_set_start = Some(SequenceNumber::from_i64(state.last_group_seq_num + 1));
+        }
         Ok(())
     }
 
@@ -908,7 +878,7 @@ impl Publisher {
             This operation terminates the 'coherent set' initiated by begin_coherent_changes.
             If called without a matching begin_coherent_changes call, this operation returns PRECONDITION_NOT_MET error.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         // fetch_update returns the pre-decrement depth; checked_sub refuses to go below zero.
         match self
@@ -924,27 +894,130 @@ impl Publisher {
         }
     }
 
+    fn get_writer_set(&self) -> DdsResult<GroupDigest> {
+        Ok(*self.writer_set.read().map_err(|e| DdsError::Error(e.to_string()))?)
+    }
+
+    // Recompute the writerSet digest from the entity ids of the writers announced in discovery.
+    // A writer with no rtps writer has no publication in discovery, so it is left out.
+    pub(crate) fn refresh_writer_set(&self) -> DdsResult<()> {
+        if !self.is_group_access_scope()? {
+            return Ok(());
+        }
+
+        let mut writer_entity_ids = Vec::new();
+        for writer in self.get_datawriters_internal()? {
+            if !writer.has_rtps_writer() {
+                continue;
+            }
+
+            writer_entity_ids.push(writer.get_instance_handle()?.to_guid().entity_id());
+        }
+
+        *self.writer_set.write().map_err(|e| DdsError::Error(e.to_string()))? =
+            GroupDigest::from_entity_ids(&writer_entity_ids);
+        Ok(())
+    }
+
     // Ask every attached writer to close its open coherent set; returns the first error.
     fn end_writer_coherent_sets(&self) -> DdsResult<()> {
+        // Without coherent access there is no set to close and no End Coherent Set to send.
+        if !self.qos.load().presentation.coherent_access {
+            return Ok(());
+        }
+
+        // Under GROUP scope, holds off writes on this publisher for the whole close.
+        let _allocation = self.lock_gsn_allocation()?;
+
+        // Under GROUP scope every writer's End Coherent Set marker shares one group sequence
+        // number and the same group inline QoS; other scopes pass None.
+        let mut presentation_info = None;
+        if self.is_group_access_scope()? {
+            let group_seq_num = self.increment_group_seq_num()?;
+            let group_coherent_set = self.get_group_coherent_set_start()?.unwrap_or(group_seq_num);
+            let writer_set = self.get_writer_set()?;
+            log::debug!(
+                "group coherent set {} ends at gsn {} with writer set {}",
+                group_coherent_set.to_i64(),
+                group_seq_num.to_i64(),
+                writer_set
+            );
+            presentation_info = Some(PresentationInfo {
+                coherent_set: None,
+                group_seq_num: Some(group_seq_num),
+                group_coherent_set: Some(group_coherent_set),
+                writer_group_info: Some(writer_set),
+            });
+        }
+
+        // The start is cleared before the lock is released, so no later sample reads it.
+        self.group_seq_state
+            .lock()
+            .map_err(|e| DdsError::Error(e.to_string()))?
+            .coherent_set_start = None;
+
         let writers_by_topic_name =
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
         let mut result = Ok(());
-        for weak_writers in writers_by_topic_name.values() {
-            for weak_writer in weak_writers.iter() {
-                if let Some(writer) = weak_writer.upgrade() {
-                    let end_result = writer.end_coherent_set();
-                    if result.is_ok() {
-                        result = end_result;
-                    }
+        for writers in writers_by_topic_name.values() {
+            for writer in writers.iter() {
+                let end_result = writer.end_coherent_set(presentation_info.as_ref());
+                if result.is_ok() {
+                    result = end_result;
                 }
             }
         }
         result
     }
 
+    pub(crate) fn is_group_access_scope(&self) -> DdsResult<bool> {
+        Ok(self.get_qos_arc()?.presentation.access_scope == PresentationQosAccessScopeKind::Group)
+    }
+
+    // Lock the group sequence number allocation under GROUP access scope; None otherwise.
+    fn lock_gsn_allocation(&self) -> DdsResult<Option<MutexGuard<'_, ()>>> {
+        if !self.is_group_access_scope()? {
+            return Ok(None);
+        }
+
+        let allocation =
+            self.gsn_allocation_lock.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        Ok(Some(allocation))
+    }
+
     // True while a coherent set is open (begin called without matching end).
+    // True while a coherent set is open on a Publisher that offers coherent access.
     pub(crate) fn in_coherent_changes(&self) -> bool {
-        self.coherent_depth.load(Ordering::Acquire) > 0
+        self.qos.load().presentation.coherent_access
+            && self.coherent_depth.load(Ordering::Acquire) > 0
+    }
+
+    // Issue the next group sequence number; strictly increasing per publisher, starting at 1.
+    pub(crate) fn increment_group_seq_num(&self) -> DdsResult<SequenceNumber> {
+        let mut state = self.group_seq_state.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        state.last_group_seq_num += 1;
+        self.last_group_seq_num.store(state.last_group_seq_num, Ordering::Release);
+
+        Ok(SequenceNumber::from_i64(state.last_group_seq_num))
+    }
+
+    // Group sequence number of the open coherent set's first sample; None outside a set.
+    pub(crate) fn get_group_coherent_set_start(&self) -> DdsResult<Option<SequenceNumber>> {
+        let state = self.group_seq_state.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+
+        Ok(state.coherent_set_start)
+    }
+
+    pub(crate) fn get_last_group_seq_num_arc(&self) -> Arc<AtomicI64> {
+        Arc::clone(&self.last_group_seq_num)
+    }
+
+    pub(crate) fn get_gsn_allocation_lock_arc(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.gsn_allocation_lock)
+    }
+
+    pub(crate) fn get_writer_set_arc(&self) -> Arc<RwLock<GroupDigest>> {
+        Arc::clone(&self.writer_set)
     }
 
     pub fn delete_contained_entities(&self) -> DdsResult<()> {
@@ -958,7 +1031,7 @@ impl Publisher {
         if self.is_builtin {
             return Err(DdsError::PreconditionNotMet);
         }
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         {
             match self.get_datawriters_internal() {
                 Ok(writers) => {
@@ -975,10 +1048,11 @@ impl Publisher {
         &self,
         qos: impl Into<QosKind<DataWriterQos>>,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match qos.into() {
             QosKind::Default => self.reset_default_datawriter_qos(),
             QosKind::Specific(qos) => {
+                qos.check_values()?;
                 qos.is_consistent()?;
                 match self.default_datawriter_qos.lock() {
                     Ok(mut default_qos) => {
@@ -1002,7 +1076,7 @@ impl Publisher {
     }
 
     pub fn get_default_datawriter_qos(&self) -> DdsResult<DataWriterQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match self.default_datawriter_qos.lock() {
             Ok(default_datawriter_qos) => Ok(default_datawriter_qos.clone().unwrap_or_default()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1019,7 +1093,7 @@ impl Publisher {
     ///
     /// Returns an error if the publisher is deleted or the profile is not found.
     pub fn get_datawriter_qos_from_profile(&self, qos_path: &str) -> DdsResult<DataWriterQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         DomainParticipantFactory::get_instance().get_datawriter_qos_from_profile(qos_path)
     }
 
@@ -1028,7 +1102,7 @@ impl Publisher {
         mut datawriter_qos: DataWriterQos,
         topic_qos: &TopicQos,
     ) -> DdsResult<DataWriterQos> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         datawriter_qos.durability = topic_qos.durability;
         datawriter_qos.durability_service = topic_qos.durability_service;
         datawriter_qos.deadline = topic_qos.deadline;
@@ -1054,24 +1128,22 @@ impl Publisher {
             A return value of OK means that all written samples have been acknowledged by all matched reliable DataReaders.
             A return value of TIMEOUT means that not all data was acknowledged before the max_wait time elapsed.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let mut current = max_wait;
         let writers_by_topic_name =
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
         let participant = self.get_participant()?;
 
-        for weak_writers in writers_by_topic_name.values() {
-            for weak_writer in weak_writers {
-                if let Some(writer) = weak_writer.upgrade() {
-                    let begin = participant.get_current_time()?;
-                    writer.wait_for_acknowledgments(current)?;
-                    let end = participant.get_current_time()?;
+        for writers in writers_by_topic_name.values() {
+            for writer in writers {
+                let begin = participant.get_current_time()?;
+                writer.wait_for_acknowledgments(current)?;
+                let end = participant.get_current_time()?;
 
-                    current = current - (end - begin);
-                    if current < Duration::zero() {
-                        return Err(DdsError::Timeout);
-                    }
+                current = current - (end - begin);
+                if current < Duration::zero() {
+                    return Err(DdsError::Timeout);
                 }
             }
         }
@@ -1080,7 +1152,7 @@ impl Publisher {
     }
 
     pub fn get_participant(&self) -> DdsResult<DomainParticipant> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         if let Some(weak_ref) = self.participant.as_ref() {
             // Attempt to upgrade Weak<T> to Arc<T>
             if let Some(participant_arc) = weak_ref.upgrade() {
@@ -1096,21 +1168,15 @@ impl Publisher {
 
     /// Upgraded parent handle without the deep clone [`Self::get_participant`] performs.
     ///
-    /// Same failure modes and messages -- `AlreadyDeleted` when this publisher is deleted,
-    /// `Error` when the parent `Weak` has expired -- but two atomic read-modify-writes instead
-    /// of ~52. `get_participant` clones a struct of 25 `Arc` fields to call one method on it,
-    /// and `write()` does that on every sample.
-    ///
-    /// Returns [`ParticipantRef`], not a bare `Arc`: `get_participant` force-sets `self_ref` on
-    /// the value it hands back, so that value performs the factory orphan handoff when it is
-    /// the last reference standing. `ParticipantRef` reproduces it for two plain atomic loads.
+    /// Same failure modes and messages -- `Error` when the parent `Weak` has expired -- but two
+    /// atomic read-modify-writes instead of ~52. `get_participant` clones a struct of 25 `Arc`
+    /// fields to call one method on it, and `write()` does that on every sample.
     ///
     /// Only for internal call sites that need `get_current_time`, `get_listener`,
     /// `set_communication_status` or the QoS accessors. The value behind the returned handle
     /// has `self_ref: None`, so it must not reach `create_*`/`delete_*`; use
     /// [`Self::get_participant`] for those.
     pub(crate) fn participant_arc(&self) -> DdsResult<ParticipantRef> {
-        self.is_deleted()?;
         self.participant
             .as_ref()
             .and_then(|weak_ref| weak_ref.upgrade())
@@ -1121,17 +1187,14 @@ impl Publisher {
     }
 
     pub(crate) fn has_active_entities(&self) -> DdsResult<bool> {
-        self.is_deleted()?;
         {
             match self.writers_by_topic_name.lock() {
                 Ok(writers) => {
                     // Check for non-builtin writers
-                    for weak_writers in writers.values() {
-                        for weak_writer in weak_writers {
-                            if let Some(writer) = weak_writer.upgrade() {
-                                if !writer.is_builtin() {
-                                    return Ok(true);
-                                }
+                    for topic_writers in writers.values() {
+                        for writer in topic_writers {
+                            if !writer.is_builtin() {
+                                return Ok(true);
                             }
                         }
                     }
@@ -1143,15 +1206,13 @@ impl Publisher {
     }
 
     pub fn contains_entity(&self, handle: InstanceHandle) -> DdsResult<bool> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match self.writers_by_topic_name.lock() {
             Ok(writers_by_topic_name) => {
-                for weak_writers in writers_by_topic_name.values() {
-                    for weak_writer in weak_writers {
-                        if let Some(writer) = weak_writer.upgrade() {
-                            if writer.get_instance_handle()? == handle {
-                                return Ok(true);
-                            }
+                for writers in writers_by_topic_name.values() {
+                    for writer in writers {
+                        if writer.get_instance_handle()? == handle {
+                            return Ok(true);
                         }
                     }
                 }
@@ -1167,7 +1228,7 @@ impl Publisher {
         listener: Option<Arc<dyn PublisherListener>>,
         mask: StatusMask,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         {
             match self.listener.write() {
                 Ok(mut guard) => {
@@ -1189,7 +1250,7 @@ impl Publisher {
 
     // For Entity
     pub fn get_listener(&self) -> DdsResult<Option<Arc<dyn PublisherListener>>> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match self.listener.read() {
             Ok(guard) => Ok(guard.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1203,10 +1264,8 @@ impl Publisher {
             self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
         for topic_writers in writers.values() {
-            for weak_writer in topic_writers {
-                if let Some(writer) = weak_writer.upgrade() {
-                    writer.disable()?;
-                }
+            for writer in topic_writers {
+                writer.disable()?;
             }
         }
 
@@ -1214,7 +1273,6 @@ impl Publisher {
     }
 
     pub(crate) fn is_enabled(&self) -> DdsResult<()> {
-        self.is_deleted()?;
         if self.enabled.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -1232,16 +1290,8 @@ impl Publisher {
     }
 
     fn cleanup_dead_writers(&self) -> DdsResult<()> {
-        let mut writers_by_name =
-            self.writers_by_topic_name.lock().map_err(|e| DdsError::Error(e.to_string()))?;
         let mut writers_by_handle =
             self.writers_by_topic_handle.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-
-        // Clean up both data structures
-        for weak_writers in writers_by_name.values_mut() {
-            weak_writers.retain(|weak_writer| weak_writer.upgrade().is_some());
-        }
-        writers_by_name.retain(|_, writers| !writers.is_empty());
 
         for weak_writers in writers_by_handle.values_mut() {
             weak_writers.retain(|weak_writer| weak_writer.upgrade().is_some());
@@ -1253,15 +1303,8 @@ impl Publisher {
 
     pub(crate) fn delete(&mut self) {
         self.self_ref = None;
-        self.deleted.store(true, Ordering::SeqCst);
-    }
 
-    fn is_deleted(&self) -> DdsResult<()> {
-        if self.deleted.load(Ordering::SeqCst) {
-            Err(DdsError::AlreadyDeleted)
-        } else {
-            Ok(())
-        }
+        self.lifecycle.mark_deleted_and_await_operation_completion();
     }
 }
 
@@ -1281,6 +1324,305 @@ mod tests {
         pub message: String,
     }
 
+    use std::sync::mpsc::SyncSender;
+    use std::sync::Arc;
+
+    const DRAIN_CALLBACK_SLEEP: std::time::Duration = std::time::Duration::from_millis(400);
+    const DRAIN_MIN_BLOCK: std::time::Duration = std::time::Duration::from_millis(250);
+    const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+    struct MatchSleepWriterListener {
+        entered: SyncSender<()>,
+    }
+
+    impl DataWriterListener for MatchSleepWriterListener {
+        type Foo = HelloWorld;
+
+        fn on_publication_matched(
+            &self,
+            _writer: &DataWriter<Self::Foo>,
+            _status: &crate::infrastructure::status::PublicationMatchedStatus,
+        ) {
+            let _ = self.entered.try_send(());
+            std::thread::sleep(DRAIN_CALLBACK_SLEEP);
+        }
+    }
+
+    #[test]
+    fn deleting_a_writer_waits_for_its_in_flight_publication_matched_callback() {
+        use crate::{
+            core::time::Duration,
+            infrastructure::qos_policy::{ReliabilityQosPolicy, ReliabilityQosPolicyKind},
+            subscription::qos::{DataReaderQos, SubscriberQos},
+            test_utils::unique_domain_id,
+            topic::qos::TopicQos,
+        };
+        use std::time::Instant;
+
+        let reliable = ReliabilityQosPolicy {
+            kind: ReliabilityQosPolicyKind::Reliable,
+            max_blocking_time: Duration::from_millis(100),
+        };
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let domain_id = unique_domain_id();
+        let factory = DomainParticipantFactory::get_instance();
+
+        // Publisher side: the writer whose PUBLICATION_MATCHED callback we make in-flight.
+        let pub_participant = factory
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let pub_topic = pub_participant
+            .create_topic::<HelloWorld>(
+                "PubMatchDrainTopic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = pub_participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &pub_topic,
+                DataWriterQos { reliability: reliable.clone(), ..Default::default() },
+                Some(Arc::new(MatchSleepWriterListener { entered: entered_tx })),
+                StatusMask::PUBLICATION_MATCHED,
+            )
+            .unwrap();
+
+        // Subscriber side: a remote reader whose discovery matches the writer, firing
+        // PUBLICATION_MATCHED on the publisher participant's discovery thread.
+        let sub_participant = factory
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let sub_topic = sub_participant
+            .create_topic::<HelloWorld>(
+                "PubMatchDrainTopic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let subscriber = sub_participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+        let _reader = subscriber
+            .create_datareader::<HelloWorld>(
+                &sub_topic,
+                DataReaderQos { reliability: reliable, ..Default::default() },
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // on_publication_matched has started on the discovery thread and is now sleeping.
+        entered_rx.recv_timeout(DRAIN_DEADLINE).expect("on_publication_matched never ran");
+
+        let start = Instant::now();
+        publisher.delete_datawriter(writer).unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= DRAIN_MIN_BLOCK,
+            "delete returned in {elapsed:?}, so it did not wait for the in-flight publication-matched callback"
+        );
+
+        pub_participant.delete_contained_entities().unwrap();
+        factory.delete_participant(pub_participant).unwrap();
+        sub_participant.delete_contained_entities().unwrap();
+        factory.delete_participant(sub_participant).unwrap();
+    }
+
+    #[test]
+    fn increment_group_seq_num_starts_at_one_and_is_independent_per_publisher() {
+        use crate::test_utils::unique_domain_id;
+
+        let domain_participant_factory = DomainParticipantFactory::get_instance();
+        let participant = domain_participant_factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let first_publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let second_publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+
+        assert_eq!(first_publisher.increment_group_seq_num().unwrap().to_i64(), 1);
+        assert_eq!(first_publisher.increment_group_seq_num().unwrap().to_i64(), 2);
+        assert_eq!(first_publisher.increment_group_seq_num().unwrap().to_i64(), 3);
+        assert_eq!(second_publisher.increment_group_seq_num().unwrap().to_i64(), 1);
+
+        participant.delete_contained_entities().unwrap();
+        domain_participant_factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn get_group_coherent_set_start_is_the_next_gsn_at_begin_and_none_after_end() {
+        use crate::test_utils::unique_domain_id;
+
+        let domain_participant_factory = DomainParticipantFactory::get_instance();
+        let participant = domain_participant_factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+
+        assert_eq!(publisher.increment_group_seq_num().unwrap().to_i64(), 1);
+        assert_eq!(publisher.get_group_coherent_set_start().unwrap(), None);
+
+        publisher.begin_coherent_changes().unwrap();
+        assert_eq!(publisher.get_group_coherent_set_start().unwrap().map(|s| s.to_i64()), Some(2));
+        assert_eq!(publisher.increment_group_seq_num().unwrap().to_i64(), 2);
+        assert_eq!(publisher.increment_group_seq_num().unwrap().to_i64(), 3);
+        assert_eq!(publisher.get_group_coherent_set_start().unwrap().map(|s| s.to_i64()), Some(2));
+        publisher.end_coherent_changes().unwrap();
+
+        assert_eq!(publisher.get_group_coherent_set_start().unwrap(), None);
+        assert_eq!(publisher.increment_group_seq_num().unwrap().to_i64(), 4);
+
+        participant.delete_contained_entities().unwrap();
+        domain_participant_factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn group_scope_publisher_refuses_writer_changes_while_a_coherent_set_is_open() {
+        use crate::{
+            infrastructure::qos_policy::PresentationQosAccessScopeKind,
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let domain_participant_factory = DomainParticipantFactory::get_instance();
+        let participant = domain_participant_factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "GroupWriterSetTopic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        publisher.begin_coherent_changes().unwrap();
+        let create_result = publisher.create_datawriter::<HelloWorld>(
+            &topic,
+            DataWriterQos::default(),
+            None,
+            StatusMask::default(),
+        );
+        assert!(matches!(create_result, Err(DdsError::PreconditionNotMet)));
+        assert!(matches!(
+            publisher.delete_datawriter(writer.clone()),
+            Err(DdsError::PreconditionNotMet)
+        ));
+        publisher.end_coherent_changes().unwrap();
+
+        publisher.delete_datawriter(writer).unwrap();
+        publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        domain_participant_factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn topic_scope_publisher_allows_writer_changes_while_a_coherent_set_is_open() {
+        use crate::{
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let domain_participant_factory = DomainParticipantFactory::get_instance();
+        let participant = domain_participant_factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "TopicWriterSetTopic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+
+        publisher.begin_coherent_changes().unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        publisher.delete_datawriter(writer).unwrap();
+        publisher.end_coherent_changes().unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        domain_participant_factory.delete_participant(participant).unwrap();
+    }
+
     #[test]
     fn test_publisher_drop_without_delete() {
         let domain_participant_factory = DomainParticipantFactory::get_instance();
@@ -1296,6 +1638,246 @@ mod tests {
         drop(publisher);
         let contains_publisher = domain_participant.contains_entity(publisher_handle).unwrap();
         assert!(contains_publisher, "Publisher deleted!")
+    }
+
+    #[test]
+    fn publisher_survives_last_drop_while_internal_strong_ref_is_held() {
+        use crate::{
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "publisher_transient_ref_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // Stands in for a discovery thread holding the publisher during a status update.
+        let transient_publisher = writer.publisher_arc().unwrap();
+        drop(publisher);
+        drop(transient_publisher);
+
+        assert!(writer.get_publisher().is_ok(), "Publisher freed while its writer is alive");
+
+        drop(writer);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn publisher_stays_owned_by_participant_after_failed_delete() {
+        use crate::{
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "publisher_failed_delete_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher_handle = publisher.get_instance_handle().unwrap();
+
+        let delete_result = participant.delete_publisher(publisher);
+        assert!(matches!(delete_result, Err(DdsError::PreconditionNotMet)));
+
+        let publisher = writer.get_publisher().expect("Publisher freed after a failed delete");
+        assert_eq!(publisher.get_instance_handle().unwrap(), publisher_handle);
+
+        publisher.delete_datawriter(writer).unwrap();
+        participant.delete_publisher(publisher).unwrap();
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn deleted_publisher_rejects_remaining_handles_and_is_freed() {
+        use crate::test_utils::unique_domain_id;
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let publisher_weak = Arc::downgrade(publisher.self_ref.as_ref().unwrap());
+        let remaining_publisher = publisher.clone();
+
+        participant.delete_publisher(publisher).unwrap();
+
+        assert!(matches!(remaining_publisher.get_instance_handle(), Err(DdsError::AlreadyDeleted)));
+
+        drop(remaining_publisher);
+        assert!(publisher_weak.upgrade().is_none(), "Deleted publisher was not freed");
+
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn deleted_writer_rejects_remaining_handles_and_is_freed() {
+        use crate::{
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "deleted_writer_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let owned_writer =
+            publisher.get_datawriter::<HelloWorld>("deleted_writer_topic").unwrap().unwrap();
+        let writer_weak = Arc::downgrade(&owned_writer);
+        drop(owned_writer);
+        let remaining_writer = writer.clone();
+
+        publisher.delete_datawriter(writer).unwrap();
+
+        assert!(matches!(remaining_writer.get_instance_handle(), Err(DdsError::AlreadyDeleted)));
+
+        drop(remaining_writer);
+        assert!(writer_weak.upgrade().is_none(), "Deleted writer was not freed");
+
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writer_stays_owned_by_publisher_after_failed_delete() {
+        use crate::{
+            publication::qos::DataWriterQos, test_utils::unique_domain_id, topic::qos::TopicQos,
+        };
+
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "writer_failed_delete_topic",
+                "HelloWorld",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let owner_publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let other_publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = owner_publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let writer_handle = writer.get_instance_handle().unwrap();
+
+        let delete_result = other_publisher.delete_datawriter(writer);
+        assert!(matches!(delete_result, Err(DdsError::PreconditionNotMet)));
+
+        assert!(
+            owner_publisher.contains_entity(writer_handle).unwrap(),
+            "Writer removed from its publisher after a failed delete"
+        );
+        let writer = owner_publisher
+            .lookup_datawriter::<HelloWorld>("writer_failed_delete_topic")
+            .expect("Writer freed after a failed delete");
+        assert_eq!(writer.get_instance_handle().unwrap(), writer_handle);
+
+        owner_publisher.delete_datawriter(writer).unwrap();
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
     }
 
     #[test]

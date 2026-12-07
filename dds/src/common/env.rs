@@ -1,7 +1,7 @@
 //! Environment variable configuration.
 //!
 //! This module provides initialization from environment variables for configuring
-//! int2dds behavior, including transport type, logging, network interface
+//! int2DDS behavior, including transport type, logging, network interface
 //! selection, and performance monitoring features.
 
 use crate::{
@@ -38,8 +38,10 @@ pub fn init_from_env() {
     // - INT2DDS_NETWORK_IP: Set network IP address directly (e.g., 192.168.1.100) - Default: automatic selection
     // - INT2DDS_USE_LOOPBACK_INTERFACE: Enable loopback interface for discovery and endpoint communication (true, false) - Default: false
     // - INT2DDS_FORCE_LOOPBACK_MULTICAST: Force multicast egress through the loopback interface (127.0.0.1) for local-only testing (true, false) - Default: false
-    // - INT2DDS_DISABLE_SAME_HOST_LOOPBACK: Address a co-located peer at every address it announced instead of 127.0.0.1 (true, false) - Default: false
-    // - INT2DDS_UDP_SOCKET_BUFFER: Set UDP socket buffer size (bytes) - Default: OS default
+    // - INT2DDS_DISABLE_SAME_HOST_LOOPBACK: Address a co-located peer at every address it announced instead of one same-host destination (127.0.0.1, or the address pinned by INT2DDS_NETWORK_IP / INT2DDS_NETWORK_INTERFACE) (true, false) - Default: false
+    // - INT2DDS_UDP_SOCKET_BUFFER: Set UDP receive and send socket buffer sizes (bytes) - Default: OS default, with 1048576 (1MiB) receive / 65536 (64KiB) send requested when the default is smaller
+    // - INT2DDS_UDP_RECV_BUFFER: Set the UDP receive socket buffer size (bytes), overriding INT2DDS_UDP_SOCKET_BUFFER for that direction - Default: INT2DDS_UDP_SOCKET_BUFFER
+    // - INT2DDS_UDP_SEND_BUFFER: Set the UDP send socket buffer size (bytes), overriding INT2DDS_UDP_SOCKET_BUFFER for that direction - Default: INT2DDS_UDP_SOCKET_BUFFER
     // - INT2DDS_SHM_BUFFER_SIZE: Set shared memory buffer size (bytes) - Default: 1048576 (1MB)
     // - INT2DDS_DATA_FRAG_SIZE: Set DATA_FRAG fragment size (1-65000) when the writer QoS specifies none - Default: 65000
     // - INT2DDS_MAX_MESSAGE_SIZE: Set max UDP message size (1-65000), header-inclusive datagram budget bounding fragments packed per message - Default: 65000
@@ -50,15 +52,16 @@ pub fn init_from_env() {
     // - INT2DDS_NACK_FRAG_MAX_RETRIES: Reader retries before yielding to the periodic heartbeat - Default: 10
     // - INT2DDS_NACK_RESPONSE_DELAY_MS: Writer delay before answering an ACKNACK or NACK_FRAG (ms) - Default: 0
     // - INT2DDS_SEND_CREDIT_BACKSTOP_MS: Writer age at which a send charge toward a silent peer stops counting (ms) - Default: 250
+    // - INT2DDS_ENABLE_SEND_WINDOW: Bound a fragment burst by the peer's receive buffer. Unset sends every fragment of a change in one go (true, false) - Default: false
+    // - INT2DDS_XTYPES_RTI_KEY_COMPAT: Skip the XTypes 1.3 Table 19 key member rules in type matching, as RTI Connext does (true, false) - Default: false
 
     // - INT2DDS_INITIAL_PEERS: Set initial peers for SPDP unicast discovery (comma-separated, e.g., "192.168.1.10:7400,192.168.1.11:7400") - Default: none
+    // - INT2DDS_INITIAL_PEERS_MULTICAST: Use SPDP multicast alongside the initial peers; false sends SPDP to the initial peers only and skips joining the multicast group (true, false) - Default: true
     // - INT2DDS_TCP_PEER_SEARCH_SLOTS: Set how many participant slots a TCP peer named with the wildcard port stands for (1-125, one domain's port block) - Default: 16
 
     // - INT2DDS_MULTICAST_TTL: Set IPv4 multicast TTL fallback (0-255) when no PropertyQosPolicy entry is present - Default: OS default (1)
 
     // - INT2DDS_EXTERNAL_ADDRESS: Public IPv4 advertised in SPDP for NAT/WAN traversal. Sockets still bind to local NICs.
-    // - INT2DDS_META_PORT: Pinned metatraffic unicast port; ignores domain_id when set, applies +2*pid offset for multi-participant.
-    // - INT2DDS_USER_PORT: Pinned user-traffic unicast port; ignores domain_id when set, applies +2*pid offset for multi-participant.
 
     // - TCP transport is configured per-participant via the
     //   int2dds.transport.TCPv4.* QoS properties (see dcps::infrastructure::qos_policy),
@@ -90,7 +93,7 @@ pub fn set_default_qos_profile(path: &str) {
     unsafe { std::env::set_var("DDS_DEFAULT_QOS_PROFILE", path) };
 }
 
-/// Get QoS profile JSON file paths to auto-load.
+/// Get QoS profile file paths (JSON or XML) to auto-load.
 /// Returns an empty vector if no profile files are configured/found.
 pub fn get_qos_profile_paths() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -242,6 +245,34 @@ pub fn set_udp_socket_buffer_size(size: usize) {
     unsafe { std::env::set_var("INT2DDS_UDP_SOCKET_BUFFER", size.to_string()) };
 }
 
+/// Read a buffer size in bytes from `name`.
+/// Returns `None` when unset, empty, or not a non-negative integer.
+fn get_buffer_size_override(name: &str) -> Option<usize> {
+    let raw = std::env::var(name).ok().filter(|s| !s.is_empty())?;
+    match raw.parse::<usize>() {
+        Ok(size) => Some(size),
+        Err(e) => {
+            log::warn!("Invalid {} value '{}': {}. Ignoring env override.", name, raw, e);
+            None
+        }
+    }
+}
+
+/// Read the UDP socket buffer size from `INT2DDS_UDP_SOCKET_BUFFER`, applied to both directions.
+pub fn get_udp_socket_buffer_size_override() -> Option<usize> {
+    get_buffer_size_override("INT2DDS_UDP_SOCKET_BUFFER")
+}
+
+/// Read the receive-only UDP socket buffer size from `INT2DDS_UDP_RECV_BUFFER`.
+pub fn get_udp_recv_buffer_size_override() -> Option<usize> {
+    get_buffer_size_override("INT2DDS_UDP_RECV_BUFFER")
+}
+
+/// Read the send-only UDP socket buffer size from `INT2DDS_UDP_SEND_BUFFER`.
+pub fn get_udp_send_buffer_size_override() -> Option<usize> {
+    get_buffer_size_override("INT2DDS_UDP_SEND_BUFFER")
+}
+
 /// Set the shared memory buffer size via environment variable
 pub fn set_shm_buffer_size(size: usize) {
     log::info!("Environment variable set: INT2DDS_SHM_BUFFER_SIZE = {}", size);
@@ -249,27 +280,26 @@ pub fn set_shm_buffer_size(size: usize) {
 }
 
 /// Get initial peers from environment variable for SPDP unicast discovery.
-/// When set, SPDP messages are sent via unicast to these peers instead of multicast.
+/// When set, SPDP messages are sent via unicast to these peers in addition to multicast.
 ///
 /// Reads INT2DDS_INITIAL_PEERS environment variable.
-/// Format: "ip:port,ip:port,..." or "ip,ip,..." (port-less entries default to TCP physical port 7400)
+/// Format: "ip:port,ip:port,..." (entries without a port are ignored)
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use int2dds::common::env::get_initial_peers;
 ///
-/// // With explicit ports:
 /// // INT2DDS_INITIAL_PEERS="192.168.1.10:7400,192.168.1.11:7400"
-///
-/// // Without ports (defaults to 7400):
-/// // INT2DDS_INITIAL_PEERS="192.168.1.10,192.168.1.11"
 ///
 /// let peers = get_initial_peers();
 /// for peer in peers {
 ///     println!("Initial peer: {}", peer);
 /// }
 /// ```
+pub fn get_initial_peers() -> Vec<std::net::SocketAddr> {
+    std::env::var("INT2DDS_INITIAL_PEERS").ok().map(|s| parse_initial_peers(&s)).unwrap_or_default()
+}
 
 /// Parse a comma-separated initial peers string into `SocketAddr`s.
 pub fn parse_initial_peers(peers_str: &str) -> Vec<std::net::SocketAddr> {
@@ -288,10 +318,6 @@ pub fn parse_initial_peers(peers_str: &str) -> Vec<std::net::SocketAddr> {
         .collect()
 }
 
-pub fn get_initial_peers() -> Vec<std::net::SocketAddr> {
-    std::env::var("INT2DDS_INITIAL_PEERS").ok().map(|s| parse_initial_peers(&s)).unwrap_or_default()
-}
-
 /// Set initial peers via environment variable
 ///
 /// # Arguments
@@ -304,10 +330,15 @@ pub fn set_initial_peers(peers: &[std::net::SocketAddr]) {
     unsafe { std::env::set_var("INT2DDS_INITIAL_PEERS", peers_str) };
 }
 
+/// Read `INT2DDS_INITIAL_PEERS_MULTICAST`. `None` when unset or invalid.
+pub fn get_initial_peers_multicast() -> Option<bool> {
+    get_bool_env("INT2DDS_INITIAL_PEERS_MULTICAST")
+}
+
 /// Read the IPv4 multicast TTL override from `INT2DDS_MULTICAST_TTL`.
 ///
 /// Returns `None` when the variable is unset, empty, or fails to parse as `u8`
-/// (0-255). Used as a fallback by `TransportConfig::from_property` when the
+/// (0-255). Used as a fallback by `UdpConfig::from_property` when the
 /// `PropertyQosPolicy` does not carry an explicit `int2dds.transport.UDPv4.multicast_ttl`
 /// entry, so explicit code- or profile-driven settings always win.
 pub fn get_multicast_ttl_override() -> Option<u8> {
@@ -326,8 +357,7 @@ pub fn get_multicast_ttl_override() -> Option<u8> {
 }
 
 /// Set the IPv4 multicast TTL fallback via the `INT2DDS_MULTICAST_TTL` environment
-/// variable. Must be called before the first `DomainParticipant` is created in
-/// order to take effect.
+/// variable. Read when each `DomainParticipant` is created.
 pub fn set_multicast_ttl(ttl: u8) {
     log::info!("Environment variable set: INT2DDS_MULTICAST_TTL = {}", ttl);
     unsafe { std::env::set_var("INT2DDS_MULTICAST_TTL", ttl.to_string()) };
@@ -588,6 +618,30 @@ pub fn set_send_credit_backstop_ms(ms: u32) {
     unsafe { std::env::set_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS", ms.to_string()) };
 }
 
+// Read the send-window gate from `INT2DDS_ENABLE_SEND_WINDOW`. Off, a writer puts every fragment
+// of a change on the wire in one go instead of bounding the burst by the peer's receive buffer.
+pub fn get_enable_send_window() -> bool {
+    get_bool_env("INT2DDS_ENABLE_SEND_WINDOW").unwrap_or(false)
+}
+
+// Set the send-window gate via `INT2DDS_ENABLE_SEND_WINDOW`.
+pub fn set_enable_send_window(is_enabled: bool) {
+    log::info!("Environment variable set: INT2DDS_ENABLE_SEND_WINDOW = {}", is_enabled);
+    unsafe { std::env::set_var("INT2DDS_ENABLE_SEND_WINDOW", is_enabled.to_string()) };
+}
+
+// Read `INT2DDS_XTYPES_RTI_KEY_COMPAT`. On, type matching skips the Table 19 key member rules
+// (enum literals, union labels, KeyHolder) and key bounds follow the ignore_*_bounds flags.
+pub fn get_xtypes_rti_key_compat() -> bool {
+    get_bool_env("INT2DDS_XTYPES_RTI_KEY_COMPAT").unwrap_or(false)
+}
+
+// Set the RTI key-assignability mode via `INT2DDS_XTYPES_RTI_KEY_COMPAT`.
+pub fn set_xtypes_rti_key_compat(is_enabled: bool) {
+    log::info!("Environment variable set: INT2DDS_XTYPES_RTI_KEY_COMPAT = {}", is_enabled);
+    unsafe { std::env::set_var("INT2DDS_XTYPES_RTI_KEY_COMPAT", is_enabled.to_string()) };
+}
+
 // Read the public IPv4 advertised in SPDP from `INT2DDS_EXTERNAL_ADDRESS`.
 pub fn get_external_address() -> Option<std::net::Ipv4Addr> {
     let raw = std::env::var("INT2DDS_EXTERNAL_ADDRESS").ok().filter(|s| !s.is_empty())?;
@@ -604,36 +658,15 @@ pub fn get_external_address() -> Option<std::net::Ipv4Addr> {
     }
 }
 
-// Read the pinned metatraffic unicast port from `INT2DDS_META_PORT`.
-pub fn get_meta_port_override() -> Option<u16> {
-    parse_port_env("INT2DDS_META_PORT")
-}
-
-// Read the pinned user-traffic unicast port from `INT2DDS_USER_PORT`.
-pub fn get_user_port_override() -> Option<u16> {
-    parse_port_env("INT2DDS_USER_PORT")
-}
-
-fn parse_port_env(name: &str) -> Option<u16> {
-    let raw = std::env::var(name).ok().filter(|s| !s.is_empty())?;
-    match raw.parse::<u16>() {
-        Ok(port) => Some(port),
-        Err(e) => {
-            log::error!("Invalid {} value '{}': {}. Falling back to default.", name, raw, e);
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        get_disable_preemptive, get_multicast_ttl_override, get_nack_frag_max_retries_override,
-        get_nack_frag_response_delay_ms_override, get_nack_frag_retry_ms_override,
-        get_nack_response_delay_ms_override, get_send_credit_backstop_ms_override,
-        set_disable_preemptive, set_multicast_ttl, set_nack_frag_max_retries,
-        set_nack_frag_response_delay_ms, set_nack_frag_retry_ms, set_nack_response_delay_ms,
-        set_send_credit_backstop_ms,
+        get_disable_preemptive, get_enable_send_window, get_multicast_ttl_override,
+        get_nack_frag_max_retries_override, get_nack_frag_response_delay_ms_override,
+        get_nack_frag_retry_ms_override, get_nack_response_delay_ms_override,
+        get_send_credit_backstop_ms_override, set_disable_preemptive, set_enable_send_window,
+        set_multicast_ttl, set_nack_frag_max_retries, set_nack_frag_response_delay_ms,
+        set_nack_frag_retry_ms, set_nack_response_delay_ms, set_send_credit_backstop_ms,
     };
 
     const ENV_KEY: &str = "INT2DDS_MULTICAST_TTL";
@@ -751,6 +784,24 @@ mod tests {
 
         unsafe { std::env::set_var(KEY, "-1") };
         assert_eq!(get_nack_frag_max_retries_override(), None, "negative → None");
+
+        unsafe { std::env::remove_var(KEY) };
+    }
+
+    #[test]
+    fn send_window_gate_env_round_trips_and_rejects_invalid() {
+        const KEY: &str = "INT2DDS_ENABLE_SEND_WINDOW";
+        unsafe { std::env::remove_var(KEY) };
+        assert!(!get_enable_send_window(), "unset sends every fragment in one go");
+
+        set_enable_send_window(true);
+        assert!(get_enable_send_window());
+
+        set_enable_send_window(false);
+        assert!(!get_enable_send_window());
+
+        unsafe { std::env::set_var(KEY, "neither") };
+        assert!(!get_enable_send_window(), "unparsable falls back to unbounded");
 
         unsafe { std::env::remove_var(KEY) };
     }

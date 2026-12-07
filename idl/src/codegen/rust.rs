@@ -1,6 +1,7 @@
-/// Rust code generation backend.
-///
-/// Generates .rs files with `#[derive(DdsType)]` structs from the resolved IDL model.
+//! Rust code generation backend.
+//!
+//! Generates .rs files with `#[derive(DdsType)]` structs from the resolved IDL model.
+
 use crate::naming;
 use crate::types::*;
 
@@ -266,7 +267,7 @@ impl<'a> RustGen<'a> {
             let variant_name =
                 naming::escape_keyword(&naming::to_pascal_case(&dc.name), naming::TargetLang::Rust);
             let type_str = self.type_to_rust(&dc.resolved_type);
-            let disc_val = self.default_discriminant(u, repr);
+            let disc_val = super::union_default_label(u);
 
             self.line("#[dds(default)]");
             self.line(&format!("{}({}) = {},", variant_name, type_str, disc_val));
@@ -274,36 +275,6 @@ impl<'a> RustGen<'a> {
 
         self.indent -= 1;
         self.line("}");
-    }
-
-    fn default_discriminant(&self, u: &ResolvedUnion, repr: &str) -> String {
-        let used: std::collections::HashSet<i64> = u
-            .cases
-            .iter()
-            .flat_map(|c| &c.labels)
-            .filter_map(|l| match l {
-                ResolvedUnionLabel::Int(v) => Some(*v),
-                ResolvedUnionLabel::Bool(b) => Some(*b as i64),
-                ResolvedUnionLabel::Ident(_) => None,
-            })
-            .collect();
-
-        // Signed discriminators default to -1, or, when -1 is already a declared label,
-        // the negative value closest to zero that no label uses (spec §7.14.2).
-        // Unsigned discriminators use the value closest to zero that no label uses.
-        if matches!(repr, "i8" | "i16" | "i32" | "i64") {
-            let mut candidate = -1i64;
-            while used.contains(&candidate) {
-                candidate -= 1;
-            }
-            candidate.to_string()
-        } else {
-            let mut candidate = 0i64;
-            while used.contains(&candidate) {
-                candidate += 1;
-            }
-            candidate.to_string()
-        }
     }
 
     fn discriminant_repr(&self, ty: &ResolvedType) -> &'static str {
@@ -332,6 +303,10 @@ impl<'a> RustGen<'a> {
 
     fn emit_struct(&mut self, s: &ResolvedStruct) {
         let rust_name = naming::to_pascal_case(&s.name);
+
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::Rust) {
+            self.line(&l);
+        }
 
         // Derives
         self.line("#[derive(DdsType)]");
@@ -385,6 +360,9 @@ impl<'a> RustGen<'a> {
     }
 
     fn emit_field(&mut self, m: &ResolvedMember, struct_autoid: Option<AutoIdKind>) {
+        for l in super::render_comments(&m.comments, "", super::CommentTarget::Rust) {
+            self.line(&l);
+        }
         // Build field-level #[dds(...)] attributes
         let mut dds_attrs = Vec::new();
         if m.is_key {
@@ -501,6 +479,7 @@ impl<'a> RustGen<'a> {
             ResolvedType::U64 => "u64".to_string(),
             ResolvedType::F32 => "f32".to_string(),
             ResolvedType::F64 => "f64".to_string(),
+            ResolvedType::F128 => format!("{}::serialize::Float128", self.opts.crate_path),
             ResolvedType::Char => "u8".to_string(),
             ResolvedType::WChar => "WChar".to_string(),
             ResolvedType::String { .. } => "String".to_string(),

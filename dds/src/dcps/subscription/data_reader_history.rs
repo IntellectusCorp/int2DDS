@@ -719,6 +719,26 @@ impl<Foo: 'static + Clone + Debug> DataReaderHistoryCache<Foo> {
             .unwrap_or_default()
     }
 
+    // GROUP ordered_access: flatten the per-instance buckets into one list sorted by group
+    // sequence number, the order the samples were published in.
+    pub(crate) fn get_changes_for_group_scoped_ordered_access(&self) -> Vec<Arc<CacheChange>> {
+        self.instance_map
+            .lock()
+            .map(|map| {
+                let mut changes: Vec<Arc<CacheChange>> = map.values().flatten().cloned().collect();
+
+                // A sample without a group sequence number sorts last, not first.
+                changes.sort_by_key(|change| {
+                    let group_seq_num = change.presentation_info().group_seq_num;
+
+                    (group_seq_num.is_none(), group_seq_num)
+                });
+
+                changes
+            })
+            .unwrap_or_default()
+    }
+
     // Must be called immediately after DataReaderHistoryCache creation.
     pub(crate) fn set_datareader(&mut self, data_reader: Weak<DataReader<Foo>>) {
         self.data_reader = data_reader;
@@ -1082,27 +1102,40 @@ fn deliver_held_sample<Foo: 'static + Clone + Debug>(
     let Ok(rtps_reader) = data_reader.get_rtps_reader() else { return };
     let Ok(cache_arc) = data_reader.get_datareader_cache() else { return };
 
-    let pending = match cache_arc.lock() {
-        Ok(cache) => {
-            cache.time_based_filter.take_pending_on_timer(instance_handle, RtpsTime::now())
-        }
-        Err(_) => return,
-    };
-    let Some(change) = pending else { return };
+    // Raise the in-flight count, then deliver only if the reader is not being deleted. A late
+    // timer that starts after remove_reader drained sees the mark and skips. A live one keeps the
+    // count raised across the delivery so the delete drains it. enter/exit bracket the whole
+    // section with no early return between them.
+    rtps_reader.enter_callback();
 
-    match rtps_reader.reader_cache().lock() {
-        // Re-deliver without the filter (already decided) so it stores and notifies.
-        Ok(mut reader_cache) => match reader_cache.add_change((*change).clone(), false) {
-            Ok(delivered) => {
-                drop(reader_cache);
-                for change in delivered {
-                    rtps_reader.on_change(change);
-                }
+    if rtps_reader.is_deleted() {
+        debug!("[TimeBasedFilter] reader is being deleted, skipping held-sample delivery");
+    } else {
+        let pending = match cache_arc.lock() {
+            Ok(cache) => {
+                cache.time_based_filter.take_pending_on_timer(instance_handle, RtpsTime::now())
             }
-            Err(e) => debug!("[TimeBasedFilter] Failed to deliver held sample: {:?}", e),
-        },
-        Err(e) => debug!("[TimeBasedFilter] Failed to lock reader cache: {:?}", e),
+            Err(_) => None,
+        };
+
+        if let Some(change) = pending {
+            match rtps_reader.reader_cache().lock() {
+                // Re-deliver without the filter (already decided) so it stores and notifies.
+                Ok(mut reader_cache) => match reader_cache.add_change((*change).clone(), false) {
+                    Ok(delivered) => {
+                        drop(reader_cache);
+                        for change in delivered {
+                            rtps_reader.on_change(change);
+                        }
+                    }
+                    Err(e) => debug!("[TimeBasedFilter] Failed to deliver held sample: {:?}", e),
+                },
+                Err(e) => debug!("[TimeBasedFilter] Failed to lock reader cache: {:?}", e),
+            }
+        }
     }
+
+    rtps_reader.exit_callback();
 }
 
 #[cfg(test)]
@@ -1624,6 +1657,56 @@ mod tests {
         DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
     }
 
+    // The TIME_BASED_FILTER timer is the one entity-owned timer that reaches a user listener. Once
+    // the reader is marked deleted, deliver_held_sample must skip so on_data_available cannot fire
+    // after the delete drains.
+    #[test]
+    fn deliver_held_sample_skips_a_deleted_reader() {
+        let (participant, reader) = create_with_key_datareader(DataReaderQos::default());
+        let handle = InstanceHandle::new([9; 16]);
+        let now = RtpsTime::now();
+        let min_separation_nanos = 10_000_000_000u64;
+
+        let cache_arc = reader.get_datareader_cache().unwrap();
+        {
+            let cache = cache_arc.lock().unwrap();
+            assert!(matches!(
+                cache.time_based_filter.on_alive_sample(
+                    &create_change_with_key(1, handle),
+                    min_separation_nanos,
+                    now
+                ),
+                FilterOutcome::Deliver
+            ));
+            assert!(matches!(
+                cache.time_based_filter.on_alive_sample(
+                    &create_change_with_key(2, handle),
+                    min_separation_nanos,
+                    now
+                ),
+                FilterOutcome::Held { .. }
+            ));
+        }
+
+        reader.get_rtps_reader().unwrap().mark_deleted();
+
+        let reader_arc = Arc::new(reader.clone());
+        deliver_held_sample(&Arc::downgrade(&reader_arc), handle);
+
+        assert!(
+            cache_arc
+                .lock()
+                .unwrap()
+                .time_based_filter
+                .take_pending_on_timer(handle, now)
+                .is_some(),
+            "deliver_held_sample delivered on a deleted reader instead of skipping"
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
     #[test]
     fn get_changes_returns_instance_blocks_not_insertion_order() {
         // Interleave two instances so insertion order (B1,A2,B3,A4) differs from
@@ -1790,6 +1873,52 @@ mod tests {
             .map(|c| c.sequence_number().to_i64())
             .collect();
         assert_eq!(merged, vec![1, 2, 3, 4]);
+
+        drop(datareader_cache);
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn group_ordered_reorders_instances_by_group_sequence_number() {
+        // Two instances A,B whose samples interleave in group order. get_changes() returns
+        // instance blocks, get_changes_for_group_scoped_ordered_access() sorts the buckets by
+        // group sequence number.
+        let mut reader_qos = DataReaderQos {
+            history: HistoryQosPolicy { kind: HistoryQosPolicyKind::KeepAll, strict: true },
+            ..Default::default()
+        };
+        reader_qos.destination_order.kind = DestinationOrderQosPolicyKind::BySourceTimestamp;
+
+        let (participant, data_reader) = create_with_key_datareader(reader_qos);
+        let datareader_cache = data_reader.get_datareader_cache().unwrap();
+        let mut datareader_cache = datareader_cache.lock().unwrap();
+
+        let a = InstanceHandle::new([1; 16]);
+        let b = InstanceHandle::new([2; 16]);
+        for (seq, handle, group_seq_num) in [(1, a, 3), (2, b, 1), (3, a, 4), (4, b, 2)] {
+            let mut change =
+                create_change_with_key_src(seq, handle, RtpsTime::from_nanos(seq as u64 * 10));
+            change.set_presentation_info(PresentationInfo {
+                group_seq_num: Some(SequenceNumber::from_i64(group_seq_num)),
+                ..Default::default()
+            });
+
+            datareader_cache.add_change_with_cleanup(Arc::new(change), false).unwrap();
+        }
+
+        // INSTANCE scope: bucket A (seq 1,3) then bucket B (seq 2,4).
+        let blocks: Vec<i64> =
+            datareader_cache.get_changes().iter().map(|c| c.sequence_number().to_i64()).collect();
+        assert_eq!(blocks, vec![1, 3, 2, 4]);
+
+        // GROUP+ordered: group sequence number order across buckets.
+        let ordered: Vec<i64> = datareader_cache
+            .get_changes_for_group_scoped_ordered_access()
+            .iter()
+            .map(|c| c.sequence_number().to_i64())
+            .collect();
+        assert_eq!(ordered, vec![2, 4, 1, 3]);
 
         drop(datareader_cache);
         participant.delete_contained_entities().unwrap();

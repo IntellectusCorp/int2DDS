@@ -7,7 +7,10 @@ use super::{
     rtps_messages::RtpsMessage,
     submessages::info::{InfoDestination, InfoReply, InfoSource, InfoTimestamp},
 };
+use crate::rtps::transport::tls::identity::IDENTITY_LEN;
+use crate::rtps::transport::tls::policy::TlsPolicyHandle;
 use crate::{
+    infrastructure::qos_policy::UserDataQosPolicy,
     rtps::common::parameters::{ParameterValue, PlCdrParameter as Parameter},
     rtps::common::types::DomainId,
     rtps::{
@@ -19,7 +22,7 @@ use crate::{
             entity_id::EntityId,
             guid::{Guid, GuidPrefix, GUIDPREFIX_UNKNOWN},
             locator::{
-                Locator, LOCATOR_ADDRESS_INVALID, LOCATOR_INVALID, LOCATOR_KIND_UDP_V4,
+                udp_locator_kind, Locator, LOCATOR_ADDRESS_INVALID, LOCATOR_INVALID,
                 LOCATOR_PORT_INVALID,
             },
             parameters::{ParameterId, ParameterId as CommonParameterId, ParameterList},
@@ -82,24 +85,43 @@ pub(crate) struct MessageReceiver {
     rtps_message: Option<Arc<RtpsMessage<'static>>>,
     sender_addr: SocketAddr, // for extended discovery message
     arrival_multicast_group: Option<Locator>,
+    // Identity of the certificate the message's connection authenticated with.
+    peer_identity: Option<[u8; IDENTITY_LEN]>,
+    identity_required: bool,
+    tls_policy: Option<Arc<TlsPolicyHandle>>,
 }
 
 #[allow(dead_code)]
 impl MessageReceiver {
     // 8.3.4 Initial state of Receiver
     pub(crate) fn new(participant_guid_prefix: GuidPrefix, from_addr: &SocketAddr) -> Self {
+        let locator_kind = udp_locator_kind(&from_addr.ip());
+
+        Self::new_with_locator_kind(participant_guid_prefix, from_addr, locator_kind)
+    }
+
+    // Initial state of a Receiver whose reply locators carry the kind of the
+    // transport the message arrived on.
+    pub(crate) fn new_with_locator_kind(
+        participant_guid_prefix: GuidPrefix,
+        from_addr: &SocketAddr,
+        locator_kind: i32,
+    ) -> Self {
+        let source_address = Locator::from_ip(from_addr.ip(), LOCATOR_PORT_INVALID).address;
+
         Self {
             source_version: ProtocolVersion::PROTOCOLVERSION,
             source_vendor_id: VENDORID_UNKNOWN,
             source_guid_prefix: GUIDPREFIX_UNKNOWN,
             dest_guid_prefix: participant_guid_prefix,
             participant_guid_prefix,
-            unicast_reply_locator_list: SmallVec::from_buf([Locator::from_ip(
-                from_addr.ip(),
+            unicast_reply_locator_list: SmallVec::from_buf([Locator::new(
+                locator_kind,
                 LOCATOR_PORT_INVALID,
+                source_address,
             )]),
             multicast_reply_locator_list: SmallVec::from_buf([Locator::new(
-                LOCATOR_KIND_UDP_V4,
+                locator_kind,
                 LOCATOR_PORT_INVALID,
                 LOCATOR_ADDRESS_INVALID,
             )]),
@@ -108,7 +130,54 @@ impl MessageReceiver {
             rtps_message: None,
             sender_addr: *from_addr,
             arrival_multicast_group: None,
+            peer_identity: None,
+            identity_required: false,
+            tls_policy: None,
         }
+    }
+
+    /// When `required`, the header prefix has to carry `peer_identity` in bytes
+    /// 2..8, or the whole message is refused.
+    pub(crate) fn authenticate(
+        &mut self,
+        required: bool,
+        peer_identity: Option<[u8; IDENTITY_LEN]>,
+        tls_policy: Option<Arc<TlsPolicyHandle>>,
+    ) {
+        self.identity_required = required;
+        self.peer_identity = peer_identity;
+        self.tls_policy = tls_policy;
+    }
+
+    fn owns_prefix(&self, prefix: GuidPrefix) -> bool {
+        !self.identity_required
+            || self.peer_identity.is_some_and(|identity| prefix[2..8] == identity)
+    }
+
+    /// Whether `guid` belongs to the sender itself, the only participant an
+    /// authenticated sender may announce or terminate.
+    pub(crate) fn sender_owns(&self, guid: Guid) -> bool {
+        !self.identity_required
+            || self
+                .rtps_message
+                .as_ref()
+                .is_some_and(|message| message.header.guid_prefix() == guid.prefix())
+    }
+
+    /// Reports the refusal to the TLS policy as well as building the error:
+    /// every refusal passes here, and most callers discard the error.
+    pub(crate) fn unauthenticated(&self, prefix: GuidPrefix) -> RtpsError {
+        if let Some(policy) = &self.tls_policy {
+            policy.report_identity_mismatch(self.sender_addr, self.peer_identity, prefix);
+        }
+        RtpsError::new(
+            RtpsErrorCode::UnauthenticatedSource,
+            format!(
+                "prefix {} does not belong to the certificate of {}",
+                Guid::guid_prefix_to_string(&prefix),
+                self.sender_addr
+            ),
+        )
     }
 
     pub(crate) fn new_multicast(
@@ -251,6 +320,9 @@ impl MessageReceiver {
         if !header.is_valid() {
             return Err(RtpsError::new(RtpsErrorCode::InvalidRtpsHeader, None));
         }
+        if !self.owns_prefix(header.guid_prefix()) {
+            return Err(self.unauthenticated(header.guid_prefix()));
+        }
 
         let mut message = RtpsMessage::new(header);
         let mut submessages_buffer: Bytes = buffer.slice(RTPS_HEADER_LENGTH as usize..);
@@ -308,6 +380,7 @@ impl MessageReceiver {
                 }
 
                 let mut inline_qos_params: Option<ParameterList> = None;
+                let mut carries_spdp_data = false;
 
                 for (index, submessage) in submessages.iter().enumerate() {
                     if log_on {
@@ -319,6 +392,7 @@ impl MessageReceiver {
                             if data.writer_id != EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER {
                                 continue;
                             }
+                            carries_spdp_data = true;
 
                             inline_qos_params = data.inline_qos();
 
@@ -387,6 +461,12 @@ impl MessageReceiver {
                     );
                 }
 
+                // Only SPDP data may produce a participant: without it the
+                // result would carry no locators and no builtin endpoints.
+                if !carries_spdp_data {
+                    return None;
+                }
+
                 Some((spdp_discovered_participant_data, inline_qos_params))
             }
             None => {
@@ -441,6 +521,17 @@ impl MessageReceiver {
             match &parameter.value {
                 ParameterValue::Locator(locator) => {
                     let rtps_locator = self.convert_locator(locator);
+
+                    if !rtps_locator.is_port_valid() {
+                        log::warn!(
+                            "Ignoring locator {} with port {} out of range in parameter 0x{:04X}",
+                            rtps_locator,
+                            rtps_locator.port(),
+                            parameter.id as u16
+                        );
+                        continue;
+                    }
+
                     match parameter.id {
                         CommonParameterId::PidMetatrafficUnicastLocator => {
                             if log_on {
@@ -601,6 +692,7 @@ impl MessageReceiver {
                     if log_on {
                         debug!("Parameter {}: User data ({} bytes)", index, data.len());
                     }
+                    spdp_data.set_user_data(UserDataQosPolicy { value: data.to_vec() });
                 }
                 ParameterValue::TopicData(data) => {
                     if log_on {
@@ -646,6 +738,13 @@ impl MessageReceiver {
                 for parameter in parameter_list.parameters() {
                     if parameter.parameter_id() == ParameterId::PidMetatrafficUnicastLocator {
                         match Locator::read_from_buffer(parameter.value()) {
+                            Ok(locator) if !locator.is_port_valid() => {
+                                log::warn!(
+                                    "Ignoring metatraffic unicast locator {} with port {} out of range",
+                                    locator,
+                                    locator.port()
+                                );
+                            }
                             Ok(locator) => {
                                 spdp_data.add_metatraffic_unicast_locator(locator);
                             }
@@ -759,9 +858,78 @@ impl MessageReceiver {
 mod tests {
     use super::*;
     use crate::rtps::common::guid::GUIDPREFIX_UNKNOWN;
+    use crate::rtps::common::locator::{LOCATOR_KIND_SHM, LOCATOR_KIND_UDP_V4};
+    use crate::rtps::transport::tls::test_pki::{LeafSpec, TestCa};
 
     fn receiver() -> MessageReceiver {
         MessageReceiver::new(GUIDPREFIX_UNKNOWN, &"127.0.0.1:0".parse().unwrap())
+    }
+
+    fn tls_policy(dir: &std::path::Path) -> Arc<TlsPolicyHandle> {
+        let ca = TestCa::root("ca");
+        let config = ca.issue(LeafSpec::named("own")).config(dir, &[&ca]);
+        Arc::new(TlsPolicyHandle::new(&config).unwrap())
+    }
+
+    fn header_with_prefix(prefix: GuidPrefix) -> Bytes {
+        let mut datagram = Vec::new();
+        datagram.extend_from_slice(b"RTPS");
+        datagram.extend_from_slice(&[2, 4, 1, 3]);
+        datagram.extend_from_slice(&prefix);
+        Bytes::from(datagram)
+    }
+
+    #[test]
+    fn a_prefix_the_certificate_does_not_own_is_refused_and_reported() {
+        const IDENTITY: [u8; IDENTITY_LEN] = [1, 2, 3, 4, 5, 6];
+        let dir = tempfile::tempdir().unwrap();
+        let policy = tls_policy(dir.path());
+        let from_addr: SocketAddr = "127.0.0.1:7410".parse().unwrap();
+        let forged: GuidPrefix = [9; 12];
+
+        let mut receiver = MessageReceiver::new(GUIDPREFIX_UNKNOWN, &from_addr);
+        receiver.authenticate(true, Some(IDENTITY), Some(Arc::clone(&policy)));
+        let error = receiver.init(&header_with_prefix(forged)).unwrap_err();
+
+        assert_eq!(error.code, RtpsErrorCode::UnauthenticatedSource);
+        assert_eq!(policy.take_forged_peers(), [from_addr]);
+    }
+
+    #[test]
+    fn a_prefix_the_certificate_owns_reports_nothing() {
+        const IDENTITY: [u8; IDENTITY_LEN] = [1, 2, 3, 4, 5, 6];
+        let dir = tempfile::tempdir().unwrap();
+        let policy = tls_policy(dir.path());
+        let mut owned: GuidPrefix = [9; 12];
+        owned[2..8].copy_from_slice(&IDENTITY);
+
+        let mut receiver = receiver();
+        receiver.authenticate(true, Some(IDENTITY), Some(Arc::clone(&policy)));
+        assert!(receiver.init(&header_with_prefix(owned)).is_ok());
+
+        assert!(policy.take_forged_peers().is_empty());
+    }
+
+    #[test]
+    fn reply_locators_carry_the_receiving_transport_kind() {
+        let from_addr: SocketAddr = "127.0.0.1:7410".parse().unwrap();
+
+        let udp = MessageReceiver::new(GUIDPREFIX_UNKNOWN, &from_addr);
+        assert_eq!(udp.unicast_reply_locator_list[0].kind(), LOCATOR_KIND_UDP_V4);
+        assert_eq!(udp.multicast_reply_locator_list[0].kind(), LOCATOR_KIND_UDP_V4);
+
+        let shm = MessageReceiver::new_with_locator_kind(
+            GUIDPREFIX_UNKNOWN,
+            &from_addr,
+            LOCATOR_KIND_SHM,
+        );
+        assert_eq!(shm.unicast_reply_locator_list[0].kind(), LOCATOR_KIND_SHM);
+        assert_eq!(shm.unicast_reply_locator_list[0].port(), LOCATOR_PORT_INVALID);
+        assert_eq!(
+            shm.unicast_reply_locator_list[0].to_ip_v4_addr(),
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(shm.multicast_reply_locator_list[0].kind(), LOCATOR_KIND_SHM);
     }
 
     /// A datagram whose last submessage header claims more bytes than the datagram holds.
@@ -808,6 +976,35 @@ mod tests {
         receiver().process_discovery_parameters(&parameters, &mut proxy, VENDORID_INT2);
 
         assert_eq!(proxy.receive_buffer_size(), None);
+    }
+
+    #[test]
+    fn discovery_locators_with_an_out_of_range_port_are_dropped() {
+        let locator_parameter = |id: ParameterId, port: u32| Parameter {
+            id,
+            value: ParameterValue::Locator(Locator::new(
+                LOCATOR_KIND_UDP_V4,
+                port,
+                LOCATOR_ADDRESS_INVALID,
+            )),
+        };
+        let mut proxy = empty_proxy();
+        let parameters = vec![
+            locator_parameter(ParameterId::PidMetatrafficUnicastLocator, 0),
+            locator_parameter(ParameterId::PidMetatrafficUnicastLocator, 65536),
+            locator_parameter(ParameterId::PidMetatrafficUnicastLocator, 7410),
+            locator_parameter(ParameterId::PidDefaultUnicastLocator, 0),
+            locator_parameter(ParameterId::PidDefaultUnicastLocator, 7411),
+        ];
+
+        receiver().process_discovery_parameters(&parameters, &mut proxy, VENDORID_INT2);
+
+        let metatraffic_ports: Vec<u32> =
+            proxy.metatraffic_unicast_locator_list().iter().map(Locator::port).collect();
+        let default_ports: Vec<u32> =
+            proxy.default_unicast_locator_list().iter().map(Locator::port).collect();
+        assert_eq!(metatraffic_ports, vec![7410]);
+        assert_eq!(default_ports, vec![7411]);
     }
 
     // A legitimate value, from our own vendor, must round-trip unchanged.

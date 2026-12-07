@@ -25,7 +25,7 @@ use std::{
     marker::PhantomData,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, MutexGuard, RwLock, Weak,
     },
 };
 
@@ -51,7 +51,7 @@ use crate::{
         domain_entity::DomainEntity,
         entity::{
             impl_check_parent_enabled, impl_dds_entity, impl_dds_entity_impl, BaseEntity,
-            EnableChild, Entity, EntityInternal, UpdateStatus,
+            EnableChild, Entity, EntityInternal, EntityLifecycle, UpdateStatus,
         },
         history_cache::HistoryCache as _,
         qos_policy::{
@@ -101,7 +101,11 @@ impl SerializedWriteLoan {
     }
 }
 
-use super::{data_writer_listener::DataWriterListener, publisher::Publisher, qos::DataWriterQos};
+use super::{
+    data_writer_listener::DataWriterListener, publisher::Publisher,
+    publisher_listener::PublisherListener, qos::DataWriterQos,
+};
+use crate::domain::domain_participant_listener::DomainParticipantListener;
 
 // Since Pub/Sub must contain multiple types of DataWriter/Reader<Foo>,
 // trait objects are used for runtime polymorphism instead of generics
@@ -122,15 +126,16 @@ pub trait DataWriterBase: DomainEntity + Send + Any {
     fn wait_for_acknowledgments(&self, max_wait: Duration) -> DdsResult<()>;
 }
 
-pub(crate) trait DataWriterInternal: DataWriterBase {
+pub(crate) trait DataWriterInternal: DataWriterBase + EnableChild {
+    fn has_rtps_writer(&self) -> bool;
     fn disable(&self) -> DdsResult<()>;
     fn clone_boxed(&self) -> Box<dyn DataWriterInternal<Qos = DataWriterQos> + Send>;
     fn as_any(&self) -> &dyn Any;
     fn get_type_id(&self) -> TypeId;
     fn delete(&self);
-    fn is_deleted(&self) -> DdsResult<()>;
+    fn mark_deleted_and_await_operation_completion(&self);
     fn is_builtin(&self) -> bool;
-    fn end_coherent_set(&self) -> DdsResult<()>;
+    fn end_coherent_set(&self, presentation_info: Option<&PresentationInfo>) -> DdsResult<()>;
 }
 
 pub struct DataWriter<Foo> {
@@ -144,15 +149,16 @@ pub struct DataWriter<Foo> {
     is_builtin: bool,
     guid: Guid,
     qos: Arc<ArcSwap<DataWriterQos>>,
-    // Serializes set_qos so that (cache store + update_rtps_entity) executes
-    // as a unit. get_qos reads are lock-free via ArcSwap.
+    // Serializes set_qos so the cache store and update_rtps_entity run as one step.
     update_lock: Arc<Mutex<()>>,
+    // The owning publisher's lock, shared by every writer attached to it.
+    gsn_allocation_lock: Arc<Mutex<()>>,
     listener: Arc<RwLock<Option<Arc<dyn DataWriterListener<Foo = Foo>>>>>,
     mask: Arc<RwLock<StatusMask>>,
     status_condition: Arc<Mutex<StatusCondition<DataWriterQos>>>,
-    pub(crate) self_ref: Arc<Mutex<Option<Arc<DataWriter<Foo>>>>>,
+    pub(crate) self_ref: Arc<Mutex<Option<Weak<DataWriter<Foo>>>>>,
     enabled: Arc<AtomicBool>,
-    deleted: Arc<AtomicBool>,
+    lifecycle: Arc<EntityLifecycle>,
     topic: Option<Weak<Topic>>,
     type_support: Arc<dyn TypeSupport>,
     publisher: Option<Weak<Publisher>>,
@@ -184,9 +190,9 @@ impl<Foo> Debug for DataWriter<Foo> {
             )
             .field("mask", &self.mask.read().unwrap())
             .field("status_condition", &self.status_condition.lock().unwrap())
-            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Arc<DataWriter>"))
+            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Weak<DataWriter>"))
             .field("enabled", &self.enabled.load(std::sync::atomic::Ordering::Acquire))
-            .field("deleted", &self.deleted.load(std::sync::atomic::Ordering::Acquire))
+            .field("deleted", &self.lifecycle.is_deleted())
             .field("topic", &self.topic.as_ref().map(|_| "Weak<Topic>"))
             .field("type_support", &"Arc<dyn TypeSupport>")
             .field("publisher", &self.publisher.as_ref().map(|_| "Weak<Publisher>"))
@@ -219,12 +225,13 @@ impl<Foo: 'static + Clone> Clone for DataWriter<Foo> {
             guid: self.guid,
             qos: self.qos.clone(),
             update_lock: self.update_lock.clone(),
+            gsn_allocation_lock: self.gsn_allocation_lock.clone(),
             listener: self.listener.clone(),
             mask: self.mask.clone(),
             status_condition: self.status_condition.clone(),
             self_ref: self.self_ref.clone(),
             enabled: self.enabled.clone(),
-            deleted: self.deleted.clone(),
+            lifecycle: self.lifecycle.clone(),
             topic: self.topic.clone(),
             type_support: self.type_support.clone(),
             publisher: self.publisher.clone(),
@@ -245,56 +252,18 @@ impl<Foo: 'static + Clone> Clone for DataWriter<Foo> {
     }
 }
 
-// When user doesn't call delete_datawriter and automatic drop occurs when going out of scope,
-// it must not be deleted from Publisher.
-impl<Foo> Drop for DataWriter<Foo> {
-    #[allow(clippy::match_result_ok)]
-    fn drop(&mut self) {
-        // Builtin entities are managed separately, skip orphan handling
-        if self.is_builtin {
-            return;
-        }
-
-        // Only handle drop for the last reference (not clones)
-        if let Some(guard) = self.self_ref.lock().ok() {
-            if let Some(self_arc) = guard.as_ref() {
-                if Arc::strong_count(self_arc) > 1 {
-                    return;
-                }
-            }
-        } else {
-            return; // Never fully initialized
-        }
-
-        if !self.deleted.load(Ordering::SeqCst) {
-            if let Some(ref publisher_weak) = self.publisher {
-                if let Some(publisher) = publisher_weak.upgrade() {
-                    if let Some(ref topic_weak) = self.topic {
-                        if let Some(topic) = topic_weak.upgrade() {
-                            match topic.get_instance_handle() {
-                                Ok(topic_handle) => {
-                                    let writer_handle = InstanceHandle::from_guid(&self.guid);
-                                    publisher.handle_writer_drop(
-                                        topic.get_name(),
-                                        &topic_handle,
-                                        &writer_handle,
-                                    );
-                                }
-                                Err(e) => log::error!("Failed to get topic handle: {:?}", e),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 impl_dds_entity!(DataWriter<Foo>, DataWriterQos, Foo: 'static + Clone);
 impl<Foo: 'static + Clone> DomainEntity for DataWriter<Foo> {}
 impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
     fn enable_rtps_entities(&self) -> DdsResult<()> {
         let publisher = self.get_publisher()?;
+
+        // Under GROUP scope the writer set is fixed while a coherent set is open, and enabling
+        // announces this writer into it.
+        if publisher.is_group_access_scope()? && publisher.in_coherent_changes() {
+            return Err(DdsError::PreconditionNotMet);
+        }
+
         let participant = publisher.get_participant()?;
         let topic = self.get_topic()?;
         let writer_qos = self.get_qos_arc()?;
@@ -305,6 +274,7 @@ impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
         publication_builtin_topic_data.set_topic_name(topic.get_name().to_string());
         publication_builtin_topic_data.set_type_name(topic.get_type_name().to_string());
         publication_builtin_topic_data.set_endpoint_guid(self.guid);
+        publication_builtin_topic_data.set_group_guid(publisher.get_instance_handle()?.to_guid());
 
         // Set TypeIdentifier and TypeObject for DDS-XTypes discovery
         if let Some(type_id) = self.type_support.get_type_identifier() {
@@ -344,6 +314,14 @@ impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
                 Some(Arc::downgrade(&rtps_writer));
         }
 
+        // A GROUP-scope stateful writer reports its publisher's group state.
+        if publisher.is_group_access_scope()? {
+            if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
+                stateful_writer.set_last_group_seq_num(publisher.get_last_group_seq_num_arc());
+                stateful_writer.set_writer_set(publisher.get_writer_set_arc());
+            }
+        }
+
         // A volatile, keep-all writer has no reason to keep samples acked by all readers,
         // so register a callback that removes them unless the user opted into strict mode
         let qos = self.get_qos_arc()?;
@@ -364,9 +342,17 @@ impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
             }
         }
 
+        // This writer is now announced in discovery, so it joins the writerSet digest.
+        publisher.refresh_writer_set()?;
+
         Ok(())
     }
     fn update_rtps_entity(&self, qos: &Self::Qos) -> DdsResult<()> {
+        // A disabled writer has no RTPS writer yet. Enabling it announces the current QoS.
+        if self.is_enabled().is_err() {
+            return Ok(());
+        }
+
         let publisher = self.get_publisher()?;
         let topic = self.get_topic()?;
         let publisher_qos = publisher.get_qos_arc()?;
@@ -376,6 +362,7 @@ impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
         publication_builtin_topic_data.set_topic_name(topic.get_name().to_string());
         publication_builtin_topic_data.set_type_name(topic.get_type_name().to_string());
         publication_builtin_topic_data.set_endpoint_guid(self.guid);
+        publication_builtin_topic_data.set_group_guid(publisher.get_instance_handle()?.to_guid());
 
         // Set TypeIdentifier and TypeObject for DDS-XTypes discovery
         if let Some(type_id) = self.type_support.get_type_identifier() {
@@ -462,14 +449,11 @@ impl<Foo: 'static + Clone> UpdateStatus for DataWriter<Foo> {
 impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// Upgraded parent handle without the deep clone [`DataWriterBase::get_publisher`] performs.
     ///
-    /// Same failure modes and messages -- `AlreadyDeleted` when this writer is deleted, `Error`
-    /// when the parent `Weak` has expired -- but two atomic read-modify-writes instead of ~26.
-    /// Needs no drop guard, unlike the participant equivalent: the value inside the `Arc` has
-    /// `self_ref: None`, so `Drop for Publisher` early-returns either way.
+    /// Same failure mode and message -- `Error` when the parent `Weak` has expired -- but two
+    /// atomic read-modify-writes instead of ~26. The value inside the `Arc` has `self_ref: None`.
     ///
     /// Only for internal call sites that never read `Publisher::self_ref`.
     pub(crate) fn publisher_arc(&self) -> DdsResult<Arc<Publisher>> {
-        self.is_deleted()?;
         self.publisher
             .as_ref()
             .and_then(|weak_ref| weak_ref.upgrade())
@@ -489,12 +473,13 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         mask: StatusMask,
         publisher: &Arc<Publisher>,
         wlp_logic: Option<WlpLogic>,
-    ) -> DdsResult<Self> {
+    ) -> DdsResult<Arc<Self>> {
         let writer = Self {
             is_builtin,
             guid,
             qos: Arc::new(ArcSwap::from_pointee(qos.clone())),
             update_lock: Arc::new(Mutex::new(())),
+            gsn_allocation_lock: publisher.get_gsn_allocation_lock_arc(),
             listener: Arc::new(RwLock::new(listener)),
             mask: Arc::new(RwLock::new(mask)),
             status_condition: Arc::new(Mutex::new(StatusCondition::new(None))),
@@ -506,7 +491,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             key_instances: Arc::new(Mutex::new(HashMap::new())),
             instances: Arc::new(Mutex::new(HashMap::new())),
             enabled: Arc::new(AtomicBool::new(false)),
-            deleted: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(EntityLifecycle::default()),
             liveliness_lost_status: Arc::new(Mutex::new(LivelinessLostStatus::default())),
             offered_deadline_missed_status: Arc::new(Mutex::new(
                 OfferedDeadlineMissedStatus::default(),
@@ -541,12 +526,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         {
             let mut datawriter_cache =
                 writer.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            datawriter_cache.set_datawriter(weak_ref);
+            datawriter_cache.set_datawriter(weak_ref.clone());
         }
         {
             let mut self_ref =
                 writer.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            *self_ref = Some(writer_arc);
+            *self_ref = Some(weak_ref);
         }
         let period = writer.get_qos_arc()?.deadline.period;
         if !period.is_infinite()
@@ -558,7 +543,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 writer.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))?;
             *deadline_monitor = Some(DeadlineMonitor::new(period, status_callback, true));
         }
-        Ok(writer)
+        Ok(writer_arc)
     }
 
     fn resolve_serialization_format(
@@ -694,6 +679,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         timestamp: Time,
     ) -> DdsResult<()> {
         // let start_time = Time::now();
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
 
         if !self.type_support.is_compute_key_provided() {
@@ -717,8 +703,9 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// assigns a source timestamp when this operation is called. This timestamp is available
     /// to DataReaders through the `source_timestamp` field in `SampleInfo`.
     ///
-    /// As a side effect, this operation asserts liveliness for the DataWriter, its Publisher,
-    /// and the DomainParticipant.
+    /// As a side effect, this operation asserts liveliness according to the LIVELINESS kind:
+    /// the DomainParticipant for MANUAL_BY_PARTICIPANT and the DataWriter for MANUAL_BY_TOPIC.
+    /// Nothing is asserted for AUTOMATIC.
     ///
     /// # Arguments
     ///
@@ -734,8 +721,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// # Errors
     ///
     /// Returns an error if:
-    /// * `PreconditionNotMet` - The handle is valid but doesn't match the data instance
-    /// * `BadParameter` - The handle is invalid
+    /// * `PreconditionNotMet` - The handle is not `InstanceHandle::NIL` and doesn't match the data instance
+    /// * `BadParameter` - The source timestamp is invalid
     /// * `Timeout` - Reliability QoS is RELIABLE and max_blocking_time expired before space became available
     /// * `OutOfResources` - Resource limits exceeded and space won't become available
     /// * The writer has been deleted
@@ -808,6 +795,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         on_identity_assigned: impl FnOnce(&mut Foo, Guid, SequenceNumber),
     ) -> DdsResult<(Guid, SequenceNumber)> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         let timestamp = self.publisher_arc()?.participant_arc()?.get_current_time()?;
         Self::validate_timestamp(&timestamp)?;
@@ -868,6 +856,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         timestamp: Time,
     ) -> DdsResult<SequenceNumber> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
 
@@ -913,8 +902,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     ///
     /// # Arguments
     /// * `serialized_data` - CDR-encoded bytes (with encapsulation header)
-    /// * `serialized_key` - CDR-encoded key bytes for instance identification.
-    ///   If `None`, `InstanceHandle::NIL` is used (unkeyed topic).
+    /// * `serialized_key` - Ignored. The key and instance handle are always computed from
+    ///   `serialized_data`.
     pub fn write_serialized(
         &self,
         serialized_data: &[u8],
@@ -931,6 +920,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         serialized_key: Option<&[u8]>,
         timestamp: Time,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
 
@@ -955,6 +945,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     }
 
     pub fn prepare_serialized_write(&self, capacity: usize) -> DdsResult<SerializedWriteLoan> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         let mut change = {
             let mut datawriter_cache =
@@ -977,6 +968,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         actual_size: usize,
         serialized_key: Option<&[u8]>,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
+
         if actual_size > loan.change.data_mut().capacity() {
             return Err(DdsError::BadParameter);
         }
@@ -998,15 +991,22 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             self.resolve_write_instance(key_info, InstanceHandle::NIL, timestamp)?;
 
         let rtps_writer = self.get_rtps_writer()?;
-        let seq_num = rtps_writer.allocate_sequence_number();
-        loan.change.reset(
-            ChangeKind::Alive,
-            rtps_writer.guid(),
-            instance_handle,
-            seq_num,
-            Some(timestamp.into()),
-        );
-        self.configure_coherent_set(&mut loan.change, seq_num)?;
+        {
+            let _allocation = self.lock_gsn_allocation()?;
+            let mut coherent_start =
+                self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+
+            let seq_num = rtps_writer.allocate_sequence_number();
+            loan.change.reset(
+                ChangeKind::Alive,
+                rtps_writer.guid(),
+                instance_handle,
+                seq_num,
+                Some(timestamp.into()),
+            );
+            self.set_presentation_info(&mut loan.change, seq_num, &mut coherent_start)?;
+        }
+
         unsafe {
             loan.change.data_mut().set_len(actual_size);
         }
@@ -1076,6 +1076,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         sample: &[u8],
         timestamp: Time,
     ) -> DdsResult<InstanceHandle> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
 
@@ -1100,6 +1101,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         timestamp: Time,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
 
@@ -1130,6 +1132,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         timestamp: Time,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
 
@@ -1146,6 +1149,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// Dispose an instance identified only by its handle; the serialized key is
     /// looked up from the writer's instance registry.
     pub fn dispose_serialized_by_handle(&self, handle: InstanceHandle) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         let timestamp = self.publisher_arc()?.participant_arc()?.get_current_time()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
@@ -1163,6 +1167,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         &self,
         handle: InstanceHandle,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         let timestamp = self.publisher_arc()?.participant_arc()?.get_current_time()?;
         self.is_enabled()?;
         Self::validate_timestamp(&timestamp)?;
@@ -1206,6 +1211,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             If the InstanceHandle_t given as a_handle does not correspond to an existing data object known by the DataWriter, this operation may return BAD_PARAMETER.
             If the implementation cannot check for an invalid handle, the result in this situation is undefined (i.e., may exhibit unspecified behavior).
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
 
         if handle.is_nil() {
@@ -1231,7 +1237,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             }
         }
     }
-    /// Look up an instance handle using pre-serialized key bytes.
+    /// Look up the instance handle for the key fields of `instance`.
     pub fn lookup_instance(&self, instance: &Foo) -> DdsResult<InstanceHandle> {
         // in: instance: <Foo>
         // out: InstanceHandle
@@ -1243,7 +1249,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             or if for any other reason the service cannot provide an instance handle,
             the service returns the special value HANDLE_NIL.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         let handle = self.type_support.compute_key(instance as &dyn Any);
 
         // Verify that the handle is actually registered
@@ -1263,7 +1269,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         listener: Option<Arc<dyn DataWriterListener<Foo = Foo>>>,
         mask: StatusMask,
     ) -> DdsResult<()> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         {
             match self.listener.write() {
                 Ok(mut guard) => {
@@ -1285,7 +1291,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
 
     // For Entity
     pub fn get_listener(&self) -> DdsResult<Option<Arc<dyn DataWriterListener<Foo = Foo>>>> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         match self.listener.read() {
             Ok(guard) => Ok(guard.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1376,7 +1382,6 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     }
 
     pub(crate) fn is_enabled(&self) -> DdsResult<()> {
-        self.is_deleted()?;
         if self.enabled.load(Ordering::SeqCst) {
             {
                 let _ = self.get_rtps_writer()?;
@@ -1387,32 +1392,45 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         }
     }
 
-    // True while the owning publisher has an open coherent set.
-    fn publisher_in_coherent_changes(&self) -> bool {
-        self.publisher
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|publisher| publisher.in_coherent_changes())
-    }
-
-    // Stamp PID_COHERENT_SET on the change while the publisher's coherent set is open,
-    // recording this writer's first member seq as the set id. No-op outside a set.
-    fn configure_coherent_set(
+    // Set the change's inline presentation QoS: the group sequence number under GROUP access
+    // scope, and the coherent set ids while the publisher's coherent set is open.
+    fn set_presentation_info(
         &self,
         change: &mut CacheChange,
         seq_num: SequenceNumber,
+        coherent_start: &mut Option<SequenceNumber>,
     ) -> DdsResult<()> {
-        if !self.publisher_in_coherent_changes() {
+        let Some(publisher) = self.publisher.as_ref().and_then(Weak::upgrade) else {
             return Ok(());
+        };
+        let mut presentation_info = PresentationInfo::default();
+
+        if publisher.is_group_access_scope()? {
+            presentation_info.group_seq_num = Some(publisher.increment_group_seq_num()?);
+            presentation_info.group_coherent_set = publisher.get_group_coherent_set_start()?;
         }
-        let mut start =
-            self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let set_start = *start.get_or_insert(seq_num);
-        change.set_presentation_info(PresentationInfo {
-            coherent_set: Some(set_start),
-            ..Default::default()
-        });
+
+        if publisher.in_coherent_changes() {
+            presentation_info.coherent_set = Some(*coherent_start.get_or_insert(seq_num));
+        }
+
+        change.set_presentation_info(presentation_info);
         Ok(())
+    }
+
+    // Lock the publisher's group sequence number allocation under GROUP access scope; None otherwise.
+    fn lock_gsn_allocation(&self) -> DdsResult<Option<MutexGuard<'_, ()>>> {
+        let Some(publisher) = self.publisher.as_ref().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+
+        if !publisher.is_group_access_scope()? {
+            return Ok(None);
+        }
+
+        let allocation =
+            self.gsn_allocation_lock.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        Ok(Some(allocation))
     }
 
     /// DCPS cache length for the `[history-strict]` diagnostics.
@@ -1448,12 +1466,20 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             cache.acquire_change()
         };
 
-        // 2. Allocate sequence number
-        let seq_num = rtps_writer.allocate_sequence_number();
+        // 2. Allocate the sequence number and the group sequence number together
+        let seq_num = {
+            let _allocation = self.lock_gsn_allocation()?;
+            let mut coherent_start =
+                self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        // 3. Reset metadata + fill the reused buffer
-        change.reset(kind, rtps_writer.guid(), handle, seq_num, source_timestamp);
-        self.configure_coherent_set(&mut change, seq_num)?;
+            let seq_num = rtps_writer.allocate_sequence_number();
+            change.reset(kind, rtps_writer.guid(), handle, seq_num, source_timestamp);
+            self.set_presentation_info(&mut change, seq_num, &mut coherent_start)?;
+
+            seq_num
+        };
+
+        // 3. Fill the reused buffer
         fill(change.data_mut())?;
         let max_message_size = crate::common::env::get_max_message_size();
         change
@@ -1539,11 +1565,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     pub(crate) fn create_status_callback(
         &self,
     ) -> DdsResult<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>> {
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
-            .as_ref()
-            .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?;
-        let weak_self = Arc::downgrade(self_ref);
+        let weak_self =
+            self.self_ref
+                .lock()
+                .map_err(|e| DdsError::Error(e.to_string()))?
+                .clone()
+                .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?;
         Ok(Arc::new(move |status, info| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.update_status(status, info);
@@ -1621,6 +1648,51 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         Ok(())
     }
 
+    /// The listeners to call for `status_kind`: this writer's, then the Publisher's and the
+    /// DomainParticipant's, each only when its own mask enables the status.
+    #[allow(clippy::type_complexity)]
+    fn enabled_listeners(
+        &self,
+        status_kind: StatusKind,
+    ) -> DdsResult<(
+        Option<Arc<dyn DataWriterListener<Foo = Foo>>>,
+        Option<Arc<dyn PublisherListener>>,
+        Option<Arc<dyn DomainParticipantListener>>,
+    )> {
+        if !self.get_listener_mask()?.contains(status_kind) {
+            return Ok((None, None, None));
+        }
+        let publisher = self.publisher_arc()?;
+        let publisher_listener = if publisher.get_listener_mask()?.contains(status_kind) {
+            publisher.get_listener()?
+        } else {
+            None
+        };
+        let participant = publisher.participant_arc()?;
+        let participant_listener = if participant.get_listener_mask()?.contains(status_kind) {
+            participant.get_listener()?
+        } else {
+            None
+        };
+        Ok((self.get_listener()?, publisher_listener, participant_listener))
+    }
+
+    /// DDS 1.4 2.2.4.2.1: a status passed to a listener is reset before the call, so this
+    /// writer's flag ends FALSE, even if an earlier event had raised it. The parents' flags
+    /// are raised either way.
+    fn raise_communication_status(
+        &self,
+        status_kind: &StatusKind,
+        consumed: bool,
+    ) -> DdsResult<()> {
+        self.get_statuscondition()?.set_communication_status(status_kind, !consumed)?;
+        let publisher = self.publisher_arc()?;
+        publisher.set_communication_status(status_kind, true)?;
+        publisher.participant_arc()?.set_communication_status(status_kind, true)?;
+
+        Ok(())
+    }
+
     fn handle_offered_deadline_missed_status(
         &self,
         info: Arc<OfferedDeadlineMissedStatus>,
@@ -1637,32 +1709,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::OFFERED_DEADLINE_MISSED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_offered_deadline_missed_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::OFFERED_DEADLINE_MISSED)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_offered_deadline_missed_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::OFFERED_DEADLINE_MISSED, true)?;
+        self.raise_communication_status(&StatusKind::OFFERED_DEADLINE_MISSED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_offered_deadline_missed(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_offered_deadline_missed(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_offered_deadline_missed(self, &status);
+        }
 
         Ok(())
     }
@@ -1684,32 +1747,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             status_guard.clone()
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::OFFERED_INCOMPATIBLE_QOS) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_offered_incompatible_qos_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::OFFERED_INCOMPATIBLE_QOS)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_offered_incompatible_qos_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::OFFERED_INCOMPATIBLE_QOS, true)?;
+        self.raise_communication_status(&StatusKind::OFFERED_INCOMPATIBLE_QOS, consumed)?;
+        if let Some(listener) = own {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
 
         Ok(())
     }
@@ -1744,32 +1798,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::LIVELINESS_LOST) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_liveliness_lost_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::LIVELINESS_LOST)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_liveliness_lost_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::LIVELINESS_LOST, true)?;
+        self.raise_communication_status(&StatusKind::LIVELINESS_LOST, consumed)?;
+        if let Some(listener) = own {
+            listener.on_liveliness_lost(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_liveliness_lost(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_liveliness_lost(self, &status);
+        }
 
         Ok(())
     }
@@ -1795,32 +1840,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::PUBLICATION_MATCHED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_publication_matched_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::PUBLICATION_MATCHED)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_publication_matched_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::PUBLICATION_MATCHED, true)?;
+        self.raise_communication_status(&StatusKind::PUBLICATION_MATCHED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_publication_matched(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_publication_matched(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_publication_matched(self, &status);
+        }
 
         Ok(())
     }
@@ -1868,6 +1904,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         timestamp: Time,
     ) -> DdsResult<InstanceHandle> {
+        let _operation = self.lifecycle.begin_operation()?;
         self.register_instance_to_datawriter_cache(handle)?;
 
         {
@@ -1942,6 +1979,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         timestamp: Time,
         typed: Option<&Foo>,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         let mut instances = self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
         match instances.get(&resolved_handle) {
@@ -1989,6 +2027,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         timestamp: Time,
         typed: Option<&Foo>,
     ) -> DdsResult<()> {
+        let _operation = self.lifecycle.begin_operation()?;
         let mut instances = self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
         match instances.get(&resolved_handle) {
@@ -2125,7 +2164,6 @@ where
     /// # Errors
     ///
     /// Returns an error if:
-    /// * `Timeout` - Same conditions as `write()` when RELIABILITY QoS is RELIABLE
     /// * `OutOfResources` - Resource limits exceeded
     /// * The writer has been deleted
     pub fn register_instance(&self, instance: &Foo) -> DdsResult<InstanceHandle> {
@@ -2180,6 +2218,7 @@ where
             and may also return an OUT_OF_RESOURCES error under the same conditions
         */
         // let start_time = Time::now();
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
 
         if !self.type_support.is_compute_key_provided() {
@@ -2242,6 +2281,7 @@ where
             This operation can result in TIMEOUT under the same conditions described for the write operation (section 2.2.2.4.2.11).
         */
         // let start_time = Time::now();
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         if !self.type_support.is_compute_key_provided() {
             log::warn!("unregister on no-key topic has no effect");
@@ -2267,6 +2307,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             Note: When data is written through the write operation on a DataWriter, liveliness is automatically asserted for both that DataWriter itself and its DomainParticipant.
             Therefore, the assert_liveliness operation only needs to be used when the application does not write data regularly.
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
 
         match self.get_qos_arc()?.liveliness.kind {
@@ -2290,7 +2331,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             This operation provides access to the LIVELINESS_LOST communication status.
             Refer to Section 2.2.4.1 Communication Status for a description of communication status.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let mut status_guard =
             self.liveliness_lost_status.lock().map_err(|e| DdsError::Error(e.to_string()))?;
@@ -2309,7 +2350,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             This operation provides access to the OFFERED_DEADLINE_MISSED communication status.
             Refer to Section 2.2.4.1 Communication Status for a description of communication status.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let mut status_guard = self
             .offered_deadline_missed_status
@@ -2330,7 +2371,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             This operation provides access to the OFFERED_INCOMPATIBLE_QOS communication status.
             Refer to Section 2.2.4.1 Communication Status for a description of communication status.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let mut status_guard = self
             .offered_incompatible_qos_status
@@ -2351,7 +2392,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             This operation provides access to the OFFERED_INCOMPATIBLE_TYPE communication status.
             Refer to Section 2.2.4.1 Communication Status for a description of communication status.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let mut status_guard = self
             .offered_incompatible_type_status
@@ -2373,14 +2414,14 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             This operation provides access to the PUBLICATION_MATCHED communication status.
             Refer to Section 2.2.4.1 Communication Status for a description of communication status.
         */
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
 
         let mut status_guard =
             self.publication_matched_status.lock().map_err(|e| DdsError::Error(e.to_string()))?;
         let result = *status_guard;
 
-        // 1. Reset total_count_change
         status_guard.total_count_change = 0;
+        status_guard.current_count_change = 0;
 
         self.set_communication_status_propagation(&StatusKind::PUBLICATION_MATCHED, false)?;
 
@@ -2388,7 +2429,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
     }
 
     fn get_topic(&self) -> DdsResult<Topic> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         if let Some(weak_ref) = self.topic.as_ref() {
             // Attempt to upgrade Weak<T> to Arc<T>
             if let Some(topic_arc) = weak_ref.upgrade() {
@@ -2401,7 +2442,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
     }
 
     fn get_publisher(&self) -> DdsResult<Publisher> {
-        self.is_deleted()?;
+        let _operation = self.lifecycle.begin_operation()?;
         if let Some(weak_ref) = self.publisher.as_ref() {
             // Attempt to upgrade Weak<T> to Arc<T>
             if let Some(publisher_arc) = weak_ref.upgrade() {
@@ -2423,6 +2464,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             These handles match the values that appear in the instance_handle field of SampleInfo when reading the "DCPSSubscriptions" Builtin Topic.
             If the DDS middleware does not maintain connection information locally, this operation may fail.
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         let matched_readers_guids;
         {
@@ -2450,6 +2492,7 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             The get_matched_subscriptions operation can be used to find subscriptions associated with the current DataWriter.
             Additionally, if the middleware does not internally possess the information needed to populate subscription_data, this operation may fail and return UNSUPPORTED.
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         let reader_guid = subscription_handle.to_guid();
         {
@@ -2473,19 +2516,27 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
         An OK return value means all written samples have been acknowledged by all reliable matched data readers.
         A TIMEOUT return value indicates that max_wait has elapsed but some data has not yet been acknowledged.
         */
+        let _operation = self.lifecycle.begin_operation()?;
         self.is_enabled()?;
         let reliability = self.get_qos_arc()?.reliability;
-        if reliability.kind == ReliabilityQosPolicyKind::Reliable {
-            let rtps_writer = self.get_rtps_writer()?;
-            if rtps_writer.wait_for_all_acked(max_wait) {
-                return Ok(());
-            }
+        if reliability.kind != ReliabilityQosPolicyKind::Reliable {
+            return Ok(());
         }
+
+        let rtps_writer = self.get_rtps_writer()?;
+        if !rtps_writer.wait_for_all_acked(max_wait) {
+            return Err(DdsError::Timeout);
+        }
+
         Ok(())
     }
 }
 
 impl<Foo: 'static + Clone> DataWriterInternal for DataWriter<Foo> {
+    fn has_rtps_writer(&self) -> bool {
+        self.get_rtps_writer().is_ok()
+    }
+
     fn clone_boxed(&self) -> Box<dyn DataWriterInternal<Qos = DataWriterQos> + Send> {
         Box::new(self.clone())
     }
@@ -2514,39 +2565,44 @@ impl<Foo: 'static + Clone> DataWriterInternal for DataWriter<Foo> {
         let value_to_drop = self.self_ref.lock().ok().and_then(|mut guard| guard.take());
         drop(value_to_drop);
 
-        self.deleted.store(true, Ordering::SeqCst);
+        self.lifecycle.mark_deleted_and_await_operation_completion();
     }
 
-    fn is_deleted(&self) -> DdsResult<()> {
-        if self.deleted.load(Ordering::SeqCst) {
-            Err(DdsError::AlreadyDeleted)
-        } else {
-            Ok(())
-        }
+    fn mark_deleted_and_await_operation_completion(&self) {
+        self.lifecycle.mark_deleted_and_await_operation_completion();
     }
 
     fn is_builtin(&self) -> bool {
         self.is_builtin
     }
 
-    // Close this writer's open coherent set by sending a payload-less end marker that
-    // carries no coherent set id. No-op when no set is open.
-    fn end_coherent_set(&self) -> DdsResult<()> {
-        let started =
-            self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?.take();
-        if started.is_none() {
+    // Mark the end of this writer's coherent set with a payload-less marker. Under GROUP scope it
+    // is an End Coherent Set carrying the group inline QoS, sent even by a writer that wrote nothing.
+    fn end_coherent_set(&self, presentation_info: Option<&PresentationInfo>) -> DdsResult<()> {
+        // Held until the marker's sequence number is allocated, so writes order around the marker.
+        let mut coherent_start =
+            self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        let coherent_set_start = coherent_start.take();
+
+        // No open set and no group inline QoS to carry: nothing to mark.
+        if coherent_set_start.is_none() && presentation_info.is_none() {
             return Ok(());
         }
 
-        // A payload-less Data carrying no coherent set id marks the end of the coherent set.
+        // A writer with no rtps writer announced nothing, so it has no end to mark.
+        let Ok(rtps_writer) = self.get_rtps_writer() else {
+            return Ok(());
+        };
+
         let timestamp = self.publisher_arc()?.participant_arc()?.get_current_time()?;
-        let rtps_writer = self.get_rtps_writer()?;
         let mut change = {
             let mut cache =
                 self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
             cache.acquire_change()
         };
         let seq_num = rtps_writer.allocate_sequence_number();
+        drop(coherent_start);
+
         change.reset(
             ChangeKind::Alive,
             rtps_writer.guid(),
@@ -2556,8 +2612,16 @@ impl<Foo: 'static + Clone> DataWriterInternal for DataWriter<Foo> {
         );
 
         let mut cache = self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        cache.add_change_with_cleanup(Arc::new(change), false)?;
-        Ok(())
+        let Some(presentation_info) = presentation_info else {
+            cache.add_change_with_cleanup(Arc::new(change), false)?;
+            return Ok(());
+        };
+
+        change.set_presentation_info(PresentationInfo {
+            coherent_set: coherent_set_start,
+            ..presentation_info.clone()
+        });
+        cache.add_end_coherent_set(Arc::new(change))
     }
 }
 
@@ -2567,6 +2631,7 @@ mod tests {
     use crate::domain::qos::DomainParticipantQos;
     use crate::infrastructure::qos_policy::HistoryQosPolicyKind;
     use crate::publication::qos::PublisherQos;
+    use crate::rtps::messages::submessages::{gap, heartbeat};
     use crate::topic::qos::TopicQos;
     use std::{sync::atomic::AtomicUsize, thread};
 
@@ -2581,22 +2646,10 @@ mod tests {
         id: u32,
     }
 
-    /// The write path reaches the participant through the writer's internal accessors, so
-    /// those accessors own the factory orphan handoff that `Publisher::get_participant`
-    /// performs today.
-    ///
-    /// `get_participant` force-sets `self_ref` on the value it returns, so when that value is
-    /// the last strong reference its `Drop` hands the participant to
-    /// `DomainParticipantFactory::orphaned_participants` instead of destroying it. An accessor
-    /// returning a bare `Arc<DomainParticipant>` drops an interior value whose `self_ref` is
-    /// `None`; `Drop` then early-returns as "never fully initialized", no handoff runs, and the
-    /// participant is torn down along with its RTPS threads.
-    ///
-    /// `test_participant_drop_without_delete` cannot catch that: it holds two clones before
-    /// dropping, so `strong_count` is 3 and `Drop` early-returns on the clone check. This test
-    /// drives the count to exactly 1 through the writer's own accessor chain.
+    // Releases the user handle first and the write path's participant handle last.
+    // The factory must still own the participant afterwards.
     #[test]
-    fn writer_participant_accessor_orphans_the_last_reference() {
+    fn participant_stays_owned_after_writer_accessor_releases_last_handle() {
         let domain_id = crate::test_utils::unique_domain_id();
         let factory = DomainParticipantFactory::get_instance();
         let participant = factory
@@ -2610,7 +2663,7 @@ mod tests {
 
         let topic = participant
             .create_topic::<TestData>(
-                "OrphanHandoffTopic",
+                "ParticipantOwnershipTopic",
                 "TestData",
                 TopicQos::default(),
                 None,
@@ -2639,17 +2692,139 @@ mod tests {
             "participant must stay alive while the write path still holds it"
         );
 
-        // Releasing the last reference must orphan the participant, not destroy it.
         drop(internal);
         assert!(
             factory.lookup_participant(domain_id).unwrap().is_some(),
-            "participant was destroyed instead of orphaned when the write path released the \
-             last reference; the internal accessor dropped the orphan handoff"
+            "participant was destroyed when the write path released the last user-side handle"
         );
 
         drop(writer);
         drop(publisher);
         drop(topic);
+        let participant = factory.lookup_participant(domain_id).unwrap().unwrap();
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writer_without_an_owner_is_freed() {
+        let domain_id = crate::test_utils::unique_domain_id();
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "UnownedWriterTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+
+        let topic_arc = participant.find_internal_topic(&topic).unwrap();
+        let publisher_arc = publisher.self_ref.clone().unwrap();
+        let type_support = participant.find_typesupport("TestData").unwrap();
+        let guid = participant
+            .get_dcps_bridge()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .next_entity_guid(EntityKind::USER_DEFINED_WRITER_WITH_KEY);
+
+        // Built without registering it in the publisher, so no parent owns it.
+        let writer_arc = DataWriter::<TestData>::new(
+            false,
+            guid,
+            type_support,
+            &topic_arc,
+            DataWriterQos::default(),
+            None,
+            StatusMask::default(),
+            &publisher_arc,
+            None,
+        )
+        .unwrap();
+        let writer_weak = Arc::downgrade(&writer_arc);
+        drop(writer_arc);
+
+        assert!(writer_weak.upgrade().is_none(), "Writer that no parent owns was not freed");
+
+        drop(publisher_arc);
+        drop(topic_arc);
+        drop(publisher);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writer_stays_reachable_while_delete_drains_in_flight_calls() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "DrainingWriterTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // Stands in for an API call admitted before the delete starts.
+        let lifecycle = writer.lifecycle.clone();
+        let in_flight_call = lifecycle.begin_operation().unwrap();
+
+        let deleting_writer = writer.clone();
+        let deleting_publisher = publisher.clone();
+        let delete_thread =
+            std::thread::spawn(move || deleting_publisher.delete_datawriter(deleting_writer));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !lifecycle.is_deleted() {
+            assert!(std::time::Instant::now() < deadline, "delete never reached the drain");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let upgraded_writer = writer.self_ref.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        assert!(upgraded_writer.is_some(), "Writer freed before the drain finished");
+        drop(upgraded_writer);
+
+        drop(in_flight_call);
+        delete_thread.join().unwrap().unwrap();
+
+        drop(writer);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
     }
 
     #[test]
@@ -2676,12 +2851,11 @@ mod tests {
             .create_publisher(PublisherQos::default(), None, StatusMask::default())
             .unwrap();
 
-        // Check initial state of orphaned_writers
         let initial_writers_count = {
             let writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Initial orphaned writers count: {}", initial_writers_count);
+        println!("Initial writers count: {}", initial_writers_count);
 
         // Create DataWriter and verify HashMap registration
         {
@@ -2707,18 +2881,17 @@ mod tests {
             println!("Writer going out of scope without delete_writer...");
         }
 
-        // Verify added to orphaned_writers
         let writers;
         let final_writers_count = {
             writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Final orphaned writers count: {}", final_writers_count);
+        println!("Final writers count: {}", final_writers_count);
 
         assert_eq!(
             final_writers_count,
             initial_writers_count + 1,
-            "Writer should be moved to orphaned_writers"
+            "Writer should stay in the publisher after its handle is dropped"
         );
 
         domain_participant.delete_contained_entities().unwrap();
@@ -2784,21 +2957,18 @@ mod tests {
             println!("Writer still registered after delete: {}", registered_after_delete);
             assert!(!registered_after_delete, "Writer should be removed from HashMap after delete");
 
-            // Here, writer goes out of scope and is dropped
-            // However, since it's already removed from HashMap, it should not be added to orphaned_writers
             println!("Writer going out of scope after delete...");
         }
 
-        // Should not be added to orphaned_writers
         let final_writers_count = {
             let writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Final orphaned writers count: {}", final_writers_count);
+        println!("Final writers count: {}", final_writers_count);
 
         assert_eq!(
             final_writers_count, initial_writers_count,
-            "No writers should be added to orphaned_writers when properly deleted"
+            "A deleted writer should not stay in the publisher"
         );
 
         domain_participant.delete_contained_entities().unwrap();
@@ -3250,7 +3420,7 @@ mod tests {
 
         // Wait briefly then call delete (trigger shutdown)
         thread::sleep(std::time::Duration::from_millis(50));
-        writer.delete();
+        publisher.delete_datawriter(writer).unwrap();
         println!("Writer deleted (shutdown called)");
 
         let count_before_delete = deadline_miss_count.load(Ordering::SeqCst);
@@ -3428,6 +3598,180 @@ mod tests {
     }
 
     #[test]
+    fn test_get_publication_matched_status_resets_change_counts() {
+        let (participant, publisher, topic) = setup_mask_test();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let delta = |d: i32| {
+            Arc::new(PublicationMatchedStatus {
+                total_count: 0,
+                total_count_change: 0,
+                current_count: 0,
+                current_count_change: d,
+                last_subscription_handle: InstanceHandle::default(),
+            })
+        };
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(delta(1))).unwrap();
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (1, 1));
+        assert_eq!((s.total_count, s.total_count_change), (1, 1));
+
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (1, 0));
+        assert_eq!((s.total_count, s.total_count_change), (1, 0));
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(delta(-1))).unwrap();
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (0, -1));
+        assert_eq!((s.total_count, s.total_count_change), (1, 0));
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn test_listener_consumed_status_leaves_condition_untriggered() {
+        let (participant, publisher, topic) = setup_mask_test();
+        let listener = Arc::new(MaskTestListener::new());
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                Some(listener.clone() as Arc<dyn DataWriterListener<Foo = TestData>>),
+                StatusKind::PUBLICATION_MATCHED,
+            )
+            .unwrap();
+        let condition = writer.get_statuscondition().unwrap();
+        condition.set_enabled_statuses(StatusKind::PUBLICATION_MATCHED).unwrap();
+        let wait_set = crate::dcps::infrastructure::wait_set::WaitSet::new();
+        wait_set.attach_condition(condition).unwrap();
+
+        let status = Arc::new(PublicationMatchedStatus {
+            total_count: 0,
+            total_count_change: 0,
+            current_count: 0,
+            current_count_change: 1,
+            last_subscription_handle: InstanceHandle::default(),
+        });
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(status)).unwrap();
+
+        assert!(listener.publication_matched_called.load(Ordering::SeqCst));
+        assert_eq!(
+            wait_set.wait(crate::core::time::Duration::from_millis(300)).unwrap_err(),
+            DdsError::Timeout,
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    /// Records what the writer reports from inside the listener, then keeps it busy.
+    struct InspectingListener {
+        seen: std::sync::Mutex<Option<(bool, i32)>>,
+    }
+
+    impl DataWriterListener for InspectingListener {
+        type Foo = TestData;
+
+        fn on_publication_matched(
+            &self,
+            writer: &DataWriter<TestData>,
+            _status: &PublicationMatchedStatus,
+        ) {
+            let flag =
+                writer.get_status_changes().unwrap().contains(StatusKind::PUBLICATION_MATCHED);
+            let change = writer.get_publication_matched_status().unwrap().current_count_change();
+            *self.seen.lock().unwrap() = Some((flag, change));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// (flag after, current_count_change after, flag/change seen inside the listener,
+    /// waiter blocked before the event woke, waiter started after the event woke)
+    type StatusRow = (bool, i32, Option<(bool, i32)>, Option<bool>, bool);
+
+    /// Delivers one PUBLICATION_MATCHED event, optionally after an earlier event that no
+    /// listener consumed, and with or without a listener installed for the second one.
+    fn publication_matched_row(flag_before: bool, with_listener: bool) -> StatusRow {
+        use crate::core::time::Duration;
+        let (participant, publisher, topic) = setup_mask_test();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let condition = writer.get_statuscondition().unwrap();
+        condition.set_enabled_statuses(StatusKind::PUBLICATION_MATCHED).unwrap();
+        let wait_set = Arc::new(crate::dcps::infrastructure::wait_set::WaitSet::new());
+        wait_set.attach_condition(condition).unwrap();
+        let event = || {
+            Arc::new(PublicationMatchedStatus {
+                total_count: 0,
+                total_count_change: 0,
+                current_count: 0,
+                current_count_change: 1,
+                last_subscription_handle: InstanceHandle::default(),
+            })
+        };
+
+        if flag_before {
+            writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(event())).unwrap();
+        }
+        let listener = Arc::new(InspectingListener { seen: std::sync::Mutex::new(None) });
+        if with_listener {
+            writer
+                .set_listener(
+                    Some(listener.clone() as Arc<dyn DataWriterListener<Foo = TestData>>),
+                    StatusKind::PUBLICATION_MATCHED,
+                )
+                .unwrap();
+        }
+        // A waiter can only block while the flag is FALSE.
+        let early_waiter = (!flag_before).then(|| {
+            let wait_set = wait_set.clone();
+            std::thread::spawn(move || wait_set.wait(Duration::from_millis(1000)).is_ok())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(event())).unwrap();
+
+        let early_woke = early_waiter.map(|waiter| waiter.join().unwrap());
+        let flag_after =
+            writer.get_status_changes().unwrap().contains(StatusKind::PUBLICATION_MATCHED);
+        let late_woke = wait_set.wait(Duration::from_millis(200)).is_ok();
+        let change_after = writer.get_publication_matched_status().unwrap().current_count_change();
+        let seen = *listener.seen.lock().unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+        (flag_after, change_after, seen, early_woke, late_woke)
+    }
+
+    #[test]
+    fn test_publication_matched_flag_for_each_starting_state() {
+        // No listener: the flag rises and the change accumulates.
+        assert_eq!(publication_matched_row(false, false), (true, 1, None, Some(true), true));
+        assert_eq!(publication_matched_row(true, false), (true, 2, None, None, true));
+        // DDS 1.4 2.2.4.2.1: the listener sees the status already reset, and the flag ends
+        // FALSE even when an earlier unconsumed event had raised it.
+        assert_eq!(
+            publication_matched_row(false, true),
+            (false, 0, Some((false, 0)), Some(false), false)
+        );
+        assert_eq!(publication_matched_row(true, true), (false, 0, Some((false, 0)), None, false));
+    }
+
+    #[test]
     fn test_mask_liveliness_lost() {
         let (participant, publisher, topic) = setup_mask_test();
 
@@ -3546,5 +3890,580 @@ mod tests {
             pool_len < depth as usize,
             "typed path should keep pool at working-set size, got {pool_len} (depth {depth})"
         );
+    }
+
+    // Inline QoS set on the change the writer stored under its own sequence number.
+    fn get_presentation_info_of_change(
+        writer: &DataWriter<TestData>,
+        writer_seq_num: i64,
+    ) -> PresentationInfo {
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let writer_cache = rtps_writer.writer_cache();
+        let change =
+            writer_cache.lock().unwrap().get_change(SequenceNumber::from_i64(writer_seq_num));
+        change.unwrap().presentation_info().clone()
+    }
+
+    #[test]
+    fn writes_under_group_scope_carry_group_seq_num_shared_across_the_publisher() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "GroupSeqNumTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let mut writer_qos = DataWriterQos::default();
+        writer_qos.history.kind = HistoryQosPolicyKind::KeepAll;
+        let first_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos.clone(), None, StatusMask::default())
+            .unwrap();
+        let second_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos, None, StatusMask::default())
+            .unwrap();
+
+        first_writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+        second_writer.write(&TestData { id: 2 }, InstanceHandle::NIL).unwrap();
+        first_writer.write(&TestData { id: 3 }, InstanceHandle::NIL).unwrap();
+
+        let expected = |group_seq_num: i64| PresentationInfo {
+            coherent_set: None,
+            group_seq_num: Some(SequenceNumber::from_i64(group_seq_num)),
+            group_coherent_set: None,
+            writer_group_info: None,
+        };
+        assert_eq!(get_presentation_info_of_change(&first_writer, 1), expected(1));
+        assert_eq!(get_presentation_info_of_change(&second_writer, 1), expected(2));
+        assert_eq!(get_presentation_info_of_change(&first_writer, 2), expected(3));
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writes_inside_a_group_coherent_set_carry_writer_and_group_set_ids() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "GroupCoherentSetTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let mut writer_qos = DataWriterQos::default();
+        writer_qos.history.kind = HistoryQosPolicyKind::KeepAll;
+        let first_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos.clone(), None, StatusMask::default())
+            .unwrap();
+        let second_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos, None, StatusMask::default())
+            .unwrap();
+
+        // GSN 1 is consumed outside the set, so the set opens at GSN 2.
+        first_writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+        publisher.begin_coherent_changes().unwrap();
+        second_writer.write(&TestData { id: 2 }, InstanceHandle::NIL).unwrap();
+        first_writer.write(&TestData { id: 3 }, InstanceHandle::NIL).unwrap();
+        first_writer.write(&TestData { id: 4 }, InstanceHandle::NIL).unwrap();
+        publisher.end_coherent_changes().unwrap();
+
+        assert_eq!(
+            get_presentation_info_of_change(&first_writer, 1),
+            PresentationInfo {
+                coherent_set: None,
+                group_seq_num: Some(SequenceNumber::from_i64(1)),
+                group_coherent_set: None,
+                writer_group_info: None,
+            }
+        );
+        let group_set_start = Some(SequenceNumber::from_i64(2));
+        assert_eq!(
+            get_presentation_info_of_change(&second_writer, 1),
+            PresentationInfo {
+                coherent_set: Some(SequenceNumber::from_i64(1)),
+                group_seq_num: Some(SequenceNumber::from_i64(2)),
+                group_coherent_set: group_set_start,
+                writer_group_info: None,
+            }
+        );
+        assert_eq!(
+            get_presentation_info_of_change(&first_writer, 2),
+            PresentationInfo {
+                coherent_set: Some(SequenceNumber::from_i64(2)),
+                group_seq_num: Some(SequenceNumber::from_i64(3)),
+                group_coherent_set: group_set_start,
+                writer_group_info: None,
+            }
+        );
+        assert_eq!(
+            get_presentation_info_of_change(&first_writer, 3),
+            PresentationInfo {
+                coherent_set: Some(SequenceNumber::from_i64(2)),
+                group_seq_num: Some(SequenceNumber::from_i64(4)),
+                group_coherent_set: group_set_start,
+                writer_group_info: None,
+            }
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn ending_a_group_coherent_set_sends_an_end_coherent_set_from_every_writer() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+        use crate::rtps::common::guid::GroupDigest;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "GroupEcsTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let mut writer_qos = DataWriterQos::default();
+        writer_qos.history.kind = HistoryQosPolicyKind::KeepAll;
+        let first_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos.clone(), None, StatusMask::default())
+            .unwrap();
+        let second_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos, None, StatusMask::default())
+            .unwrap();
+
+        // Members take GSN 1 and 2, so both markers carry GSN 3 and close the set opened at 1.
+        publisher.begin_coherent_changes().unwrap();
+        first_writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+        second_writer.write(&TestData { id: 2 }, InstanceHandle::NIL).unwrap();
+        publisher.end_coherent_changes().unwrap();
+
+        let writer_set = GroupDigest::from_entity_ids(&[
+            first_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+            second_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+        ]);
+        let expected_marker = PresentationInfo {
+            coherent_set: Some(SequenceNumber::from_i64(1)),
+            group_seq_num: Some(SequenceNumber::from_i64(3)),
+            group_coherent_set: Some(SequenceNumber::from_i64(1)),
+            writer_group_info: Some(writer_set),
+        };
+        assert_eq!(get_presentation_info_of_change(&first_writer, 2), expected_marker);
+        assert_eq!(get_presentation_info_of_change(&second_writer, 2), expected_marker);
+
+        // The marker is stored but excluded from the resource-limit sample count.
+        let first_cache = first_writer.get_datawriter_cache().unwrap();
+        let first_cache = first_cache.lock().unwrap();
+        assert_eq!(first_cache.changes_len(), 2);
+        assert_eq!(first_cache.sample_count().unwrap(), 1);
+        drop(first_cache);
+
+        // The next write continues after the marker's group sequence number.
+        first_writer.write(&TestData { id: 3 }, InstanceHandle::NIL).unwrap();
+        assert_eq!(
+            get_presentation_info_of_change(&first_writer, 3).group_seq_num,
+            Some(SequenceNumber::from_i64(4))
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_wrote_nothing_in_a_group_coherent_set_sends_a_marker_without_a_coherent_set() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+        use crate::rtps::common::guid::GroupDigest;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "GroupEcsSilentWriterTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let mut writer_qos = DataWriterQos::default();
+        writer_qos.history.kind = HistoryQosPolicyKind::KeepAll;
+        let writing_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos.clone(), None, StatusMask::default())
+            .unwrap();
+        let silent_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos, None, StatusMask::default())
+            .unwrap();
+
+        // Only one writer writes, so the single member takes GSN 1 and both markers carry GSN 2.
+        publisher.begin_coherent_changes().unwrap();
+        writing_writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+        publisher.end_coherent_changes().unwrap();
+
+        let writer_set = GroupDigest::from_entity_ids(&[
+            writing_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+            silent_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+        ]);
+
+        assert_eq!(
+            get_presentation_info_of_change(&writing_writer, 2),
+            PresentationInfo {
+                coherent_set: Some(SequenceNumber::from_i64(1)),
+                group_seq_num: Some(SequenceNumber::from_i64(2)),
+                group_coherent_set: Some(SequenceNumber::from_i64(1)),
+                writer_group_info: Some(writer_set),
+            }
+        );
+
+        // The silent writer has no first sequence number in the set, so it omits PID_COHERENT_SET.
+        assert_eq!(
+            get_presentation_info_of_change(&silent_writer, 1),
+            PresentationInfo {
+                coherent_set: None,
+                group_seq_num: Some(SequenceNumber::from_i64(2)),
+                group_coherent_set: Some(SequenceNumber::from_i64(1)),
+                writer_group_info: Some(writer_set),
+            }
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    // Heartbeat group info the writer would send for its own sequence numbers first..=last.
+    fn get_heartbeat_group_info_of_writer(
+        writer: &DataWriter<TestData>,
+        first_sn: i64,
+        last_sn: i64,
+    ) -> Option<heartbeat::GroupInfo> {
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let stateful_writer = rtps_writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
+        let writer_cache = stateful_writer.writer_cache();
+        let history_cache = writer_cache.lock().unwrap();
+        stateful_writer.create_heartbeat_group_info(
+            &history_cache,
+            SequenceNumber::from_i64(first_sn),
+            SequenceNumber::from_i64(last_sn),
+        )
+    }
+
+    // Gap group info the writer would send for its own sequence numbers gap_start..=gap_end.
+    fn get_gap_group_info_of_writer(
+        writer: &DataWriter<TestData>,
+        gap_start: i64,
+        gap_end: i64,
+    ) -> Option<gap::GroupInfo> {
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let stateful_writer = rtps_writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
+        let writer_cache = stateful_writer.writer_cache();
+        let history_cache = writer_cache.lock().unwrap();
+        stateful_writer.create_gap_group_info(
+            &history_cache,
+            SequenceNumber::from_i64(gap_start),
+            SequenceNumber::from_i64(gap_end),
+        )
+    }
+
+    // A writer that is not enabled has no publication in discovery, so a receiver comparing the
+    // announced writerSet against what it discovered must not see it.
+    #[test]
+    fn the_writer_set_counts_only_the_writers_announced_in_discovery() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+        use crate::rtps::common::guid::GroupDigest;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "WriterSetTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.entity_factory.autoenable_created_entities = false;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+
+        let first_writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let second_writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let writer_set = || *publisher.get_writer_set_arc().read().unwrap();
+        let entity_id_of = |writer: &DataWriter<TestData>| {
+            writer.get_instance_handle().unwrap().to_guid().entity_id()
+        };
+
+        assert_eq!(writer_set(), GroupDigest::EMPTY, "neither writer is announced yet");
+
+        first_writer.enable().unwrap();
+        assert_eq!(writer_set(), GroupDigest::from_entity_ids(&[entity_id_of(&first_writer)]));
+
+        second_writer.enable().unwrap();
+        assert_eq!(
+            writer_set(),
+            GroupDigest::from_entity_ids(&[
+                entity_id_of(&first_writer),
+                entity_id_of(&second_writer)
+            ])
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    // Enabling a writer announces it into the writer set, which has to stay fixed for as long as
+    // a coherent set is open.
+    #[test]
+    fn enabling_a_writer_while_a_coherent_set_is_open_is_refused() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "WriterSetLockTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        publisher_qos.entity_factory.autoenable_created_entities = false;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        publisher.begin_coherent_changes().unwrap();
+        assert_eq!(writer.enable(), Err(DdsError::PreconditionNotMet));
+
+        publisher.end_coherent_changes().unwrap();
+        writer.enable().unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn group_scope_writers_report_group_info_from_their_publisher() {
+        use crate::infrastructure::qos_policy::PresentationQosAccessScopeKind;
+        use crate::rtps::common::guid::GroupDigest;
+
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "GroupInfoTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope = PresentationQosAccessScopeKind::Group;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let mut writer_qos = DataWriterQos::default();
+        writer_qos.history.kind = HistoryQosPolicyKind::KeepAll;
+        let first_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos.clone(), None, StatusMask::default())
+            .unwrap();
+        let second_writer = publisher
+            .create_datawriter::<TestData>(&topic, writer_qos, None, StatusMask::default())
+            .unwrap();
+
+        // first_writer holds seq 1, 2, 3 at GSN 1, 3, 5; second_writer took GSN 2 and 4.
+        first_writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+        second_writer.write(&TestData { id: 2 }, InstanceHandle::NIL).unwrap();
+        first_writer.write(&TestData { id: 3 }, InstanceHandle::NIL).unwrap();
+        second_writer.write(&TestData { id: 4 }, InstanceHandle::NIL).unwrap();
+        first_writer.write(&TestData { id: 5 }, InstanceHandle::NIL).unwrap();
+
+        let expected_writer_set = GroupDigest::from_entity_ids(&[
+            first_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+            second_writer.get_instance_handle().unwrap().to_guid().entity_id(),
+        ]);
+        let expected_group_info = |first_gsn: i64, last_gsn: i64| heartbeat::GroupInfo {
+            current_gsn: SequenceNumber::from_i64(5),
+            first_gsn: SequenceNumber::from_i64(first_gsn),
+            last_gsn: SequenceNumber::from_i64(last_gsn),
+            writer_set: expected_writer_set,
+            secure_writer_set: GroupDigest::EMPTY,
+        };
+
+        // Both writers report the publisher's current GSN and writerSet, each with its own range.
+        assert_eq!(
+            get_heartbeat_group_info_of_writer(&first_writer, 1, 2),
+            Some(expected_group_info(1, 3))
+        );
+        assert_eq!(
+            get_heartbeat_group_info_of_writer(&second_writer, 1, 2),
+            Some(expected_group_info(2, 4))
+        );
+        // What a writer sends has to survive the rules a receiver checks it against.
+        assert!(expected_group_info(1, 3).validate().is_ok());
+
+        // Gapping seq 1..=2 stops at GSN 4, one before the GSN 5 sample still to be sent.
+        assert_eq!(
+            get_gap_group_info_of_writer(&first_writer, 1, 2),
+            Some(gap::GroupInfo {
+                gap_start_gsn: SequenceNumber::from_i64(1),
+                gap_end_gsn: SequenceNumber::from_i64(4),
+            })
+        );
+
+        // Gapping the last sample it holds leaves nothing beyond, so the range ends on it.
+        assert_eq!(
+            get_gap_group_info_of_writer(&first_writer, 3, 3),
+            Some(gap::GroupInfo {
+                gap_start_gsn: SequenceNumber::from_i64(5),
+                gap_end_gsn: SequenceNumber::from_i64(5),
+            })
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn topic_scope_writer_reports_no_group_info() {
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "NoGroupInfoTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        writer.write(&TestData { id: 1 }, InstanceHandle::NIL).unwrap();
+
+        assert_eq!(get_heartbeat_group_info_of_writer(&writer, 1, 1), None);
+        assert_eq!(get_gap_group_info_of_writer(&writer, 1, 1), None);
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
     }
 }

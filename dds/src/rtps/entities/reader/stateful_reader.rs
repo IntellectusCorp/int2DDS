@@ -6,8 +6,8 @@ use std::{
     any::Any,
     fmt::Debug,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
     },
 };
 
@@ -43,7 +43,7 @@ use crate::{
             entity::Entity,
             history::{
                 cache_change::CacheChange, history_cache::HistoryCache,
-                reader_history::ReaderHistoryCache,
+                reader_history::ReaderHistoryCache, subscriber_history::SubscriberHistoryCache,
             },
         },
     },
@@ -74,6 +74,10 @@ pub(crate) struct StatefulReader {
     // Callback-producing accesses currently in flight against this reader. `remove_reader`
     // drains this to zero before returning.
     in_flight_callbacks: AtomicUsize,
+    // Set when `remove_reader` starts draining this reader.
+    deleted: AtomicBool,
+    // Present only when the owning Subscriber has GROUP access scope.
+    subscriber_history_cache: OnceLock<Arc<Mutex<SubscriberHistoryCache>>>,
 }
 
 impl StatefulReader {
@@ -117,7 +121,22 @@ impl StatefulReader {
                 RequestedIncompatibleTypeStatus::default(),
             )),
             in_flight_callbacks: AtomicUsize::new(0),
+            deleted: AtomicBool::new(false),
+            subscriber_history_cache: OnceLock::new(),
         }
+    }
+
+    // Shares the owning Subscriber's history cache. Later calls are ignored.
+    pub(crate) fn set_subscriber_history_cache(
+        &self,
+        subscriber_history_cache: Arc<Mutex<SubscriberHistoryCache>>,
+    ) {
+        let _ = self.subscriber_history_cache.set(subscriber_history_cache);
+    }
+
+    // None on every reader but a GROUP access scope one.
+    pub(crate) fn subscriber_history_cache(&self) -> Option<&Arc<Mutex<SubscriberHistoryCache>>> {
+        self.subscriber_history_cache.get()
     }
 
     pub(crate) fn preemptive_acknack_delay(&self) -> RtpsDuration {
@@ -342,6 +361,14 @@ impl Reader for StatefulReader {
 
     fn in_flight_callbacks(&self) -> usize {
         self.in_flight_callbacks.load(Ordering::SeqCst)
+    }
+
+    fn mark_deleted(&self) {
+        self.deleted.store(true, Ordering::SeqCst);
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.deleted.load(Ordering::SeqCst)
     }
 
     fn reader_cache(&self) -> Arc<Mutex<ReaderHistoryCache>> {

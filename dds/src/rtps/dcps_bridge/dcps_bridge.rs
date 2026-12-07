@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use log::debug;
 
@@ -18,8 +18,9 @@ use crate::{
         },
         instance_handle::InstanceHandle,
     },
+    domain::qos::DomainParticipantQos,
     infrastructure::{
-        qos_policy::ReliabilityQosPolicyKind,
+        qos_policy::{ReliabilityQosPolicyKind, UserDataQosPolicy},
         status::{StatusInfo, StatusKind},
     },
     rtps::{
@@ -38,7 +39,10 @@ use crate::{
         },
         entities::{
             entity::Entity,
-            history::{cache_change::CacheChange, history_cache::HistoryCache},
+            history::{
+                cache_change::CacheChange, history_cache::HistoryCache,
+                subscriber_history::SubscriberHistoryCache,
+            },
             participant::Participant,
             reader::{Reader, StatefulReader, StatelessReader},
             writer::{StatefulWriter, StatelessWriter, Writer},
@@ -81,10 +85,8 @@ pub(crate) struct DcpsBridge {
 pub(crate) static PARTICIPANTS: RwLock<Vec<Weak<Participant>>> = RwLock::new(Vec::new());
 
 impl DcpsBridge {
-    pub(crate) fn new(
-        domain_id: DomainId,
-        property: &crate::infrastructure::qos_policy::PropertyQosPolicy,
-    ) -> RtpsResult<Self> {
+    pub(crate) fn new(domain_id: DomainId, qos: &DomainParticipantQos) -> RtpsResult<Self> {
+        let property = &qos.property;
         let mut socket = Socket::new(domain_id);
 
         let transport_type = property
@@ -93,11 +95,14 @@ impl DcpsBridge {
             .unwrap_or_else(crate::rtps::transport::get_transport_type);
 
         // Build optional TLS config from the PropertyQosPolicy.
-        let tls_config = match crate::rtps::transport::tcp::tls::TlsConfig::from_property(property)
-        {
-            Ok(cfg) => cfg.map(std::sync::Arc::new),
-            Err(e) => panic!("Invalid TLS configuration in DomainParticipantQos: {e}"),
-        };
+        let tls_config = crate::rtps::transport::tls::TlsConfig::from_property(property)
+            .map_err(|e| {
+                RtpsError::new(
+                    RtpsErrorCode::Io,
+                    format!("Invalid TLS configuration in DomainParticipantQos: {e}"),
+                )
+            })?
+            .map(std::sync::Arc::new);
 
         let participant_id = socket.participant_id();
 
@@ -116,8 +121,9 @@ impl DcpsBridge {
         };
 
         let bind_ip = socket.get_sender_bind_addr();
-        let multicast_if_ip = socket
-            .get_sender_multicast_if_addr(UdpConfig::from_property(property).multicast_interface);
+        let multicast_if_ip = socket.get_sender_multicast_if_addr(
+            UdpConfig::from_property(property, domain_id).multicast_interface,
+        );
         let working_ips: Vec<String> =
             socket.working_ips().iter().map(|ip| ip.to_string()).collect();
 
@@ -152,14 +158,37 @@ impl DcpsBridge {
         let metatraffic_unicast_locators = transport.advertised_metatraffic_unicast_locators();
         let default_unicast_locators = transport.advertised_default_unicast_locators();
 
-        let mut participant = Participant::new(
-            domain_id,
-            participant_id,
-            socket.working_ips(),
-            metatraffic_unicast_locators,
-            default_unicast_locators,
-        );
+        let identity = transport.identity_bytes();
+        let participant = match identity {
+            Some(identity) => Participant::with_guid_prefix(
+                domain_id,
+                participant_id,
+                socket.working_ips(),
+                metatraffic_unicast_locators,
+                default_unicast_locators,
+                Guid::guid_prefix_from_identity(identity),
+            ),
+            None => Participant::new(
+                domain_id,
+                participant_id,
+                socket.working_ips(),
+                metatraffic_unicast_locators,
+                default_unicast_locators,
+            ),
+        };
+        if let Some(identity) = identity {
+            participant.set_identity(identity);
+        }
+        if let Some(policy) = transport.tls_policy() {
+            participant.set_tls_policy(policy);
+        }
         participant.set_local_receive_buffer_size(transport.advertised_receive_buffer_size());
+        participant.set_local_user_data(qos.user_data.clone());
+        if socket.is_working_ips_from_feature() {
+            if let Some(pinned) = socket.working_ips().first().and_then(|ip| ip.parse().ok()) {
+                participant.set_pinned_egress_ipv4(pinned);
+            }
+        }
         let guid_prefix = participant.guid().prefix();
         let participant = Arc::new(participant);
 
@@ -399,6 +428,23 @@ impl DcpsBridge {
         Ok(Arc::try_unwrap(self.participant.clone()).unwrap_or_else(|a| (*a).clone()))
     }
 
+    pub(crate) fn reload_tls_policy(&self) -> std::io::Result<()> {
+        self.socket.transport().reload_tls_policy()
+    }
+
+    pub(crate) fn update_participant(&self, user_data: UserDataQosPolicy) -> RtpsResult<()> {
+        self.participant.set_local_user_data(user_data);
+
+        log::debug!(
+            "Participant {} updated, sending SPDP once through multicast",
+            self.participant.guid()
+        );
+        match self.spdp_logic.as_ref() {
+            Some(spdp_logic) => spdp_logic.trigger_send_spdp_multicast(),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn delete_rtps_writer(
         &mut self,
         topic_name: String,
@@ -434,6 +480,8 @@ impl DcpsBridge {
         content_filter_property: Option<ContentFilterProperty>,
         change_callback: Option<Arc<dyn Fn(Arc<CacheChange>) + Send + Sync>>,
         status_callback: Option<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>>,
+        subscriber_guid: Guid,
+        subscriber_history_cache: Option<Arc<Mutex<SubscriberHistoryCache>>>,
     ) -> Result<Arc<dyn Reader + Send + Sync>, RtpsError> {
         let datareader_guid = subscription_builtin_topic_data.endpoint_guid();
         let entity_kind = datareader_guid.entity_kind();
@@ -466,7 +514,7 @@ impl DcpsBridge {
 
         let reader: Arc<dyn Reader + Send + Sync> = if subscription_builtin_topic_data.is_reliable()
         {
-            Arc::new(StatefulReader::new(
+            let stateful_reader = StatefulReader::new(
                 datareader_guid,
                 topic_kind,
                 ReliabilityQosPolicyKind::Reliable,
@@ -478,8 +526,30 @@ impl DcpsBridge {
                 status_callback,
                 subscription_builtin_topic_data.clone(),
                 self.participant.guid(),
-            ))
+            );
+
+            // Planted before the reader is registered and matched, so no writer or sample gets
+            // past the gate.
+            if let Some(subscriber_history_cache) = subscriber_history_cache {
+                stateful_reader.set_subscriber_history_cache(Arc::clone(&subscriber_history_cache));
+                self.participant.register_subscriber_history_cache(
+                    subscriber_guid,
+                    Arc::downgrade(&subscriber_history_cache),
+                )?;
+            }
+
+            Arc::new(stateful_reader)
         } else {
+            // A best effort reader tracks no Heartbeat or Gap, so it cannot meet the group order
+            // conditions and is left out of it.
+            if subscriber_history_cache.is_some() {
+                debug!(
+                    "Reader {} is best effort, so the group order of Subscriber {} skips it",
+                    datareader_guid,
+                    subscriber_guid.to_hex_string()
+                );
+            }
+
             Arc::new(StatelessReader::new(
                 datareader_guid,
                 topic_kind,
@@ -643,9 +713,14 @@ impl DcpsBridge {
         self.participant.terminate();
 
         // Stop thread monitoring
-        if let Some(thread_monitor) = &self.thread_monitor {
-            thread_monitor.stop_monitoring();
-            debug!("Thread monitoring stopped");
+        match &self.thread_monitor {
+            Some(thread_monitor) => {
+                thread_monitor.stop_monitoring();
+                debug!("Thread monitoring stopped");
+            }
+            None => {
+                ThreadMonitor::remove_threads_by_guid_prefix(&self.participant.guid().prefix());
+            }
         }
 
         let timer_handler = TimerHandler::get_instance(self.participant.guid().prefix());
@@ -758,6 +833,12 @@ impl DcpsBridge {
             })?
             .add_change_builtin(cache_change.clone(), sedp_writer.as_ref());
 
+        self.participant
+            .remote_subscriptions()
+            .entry(subscription_builtin_topic_data.topic_name().to_string())
+            .or_default()
+            .insert(datareader_guid, subscription_builtin_topic_data.clone());
+
         self.send_sedp_message_and_match(
             cache_change,
             subscription_builtin_topic_data.topic_name().as_str(),
@@ -829,6 +910,12 @@ impl DcpsBridge {
             })?
             .add_change_builtin(cache_change.clone(), sedp_writer.as_ref());
 
+        self.participant
+            .remote_publications()
+            .entry(publication_builtin_topic_data.topic_name().to_string())
+            .or_default()
+            .insert(datawriter_guid, publication_builtin_topic_data.clone());
+
         self.send_sedp_message_and_match(
             cache_change,
             publication_builtin_topic_data.topic_name().as_str(),
@@ -874,6 +961,7 @@ mod tests {
             },
             logic::common::MulticastThreadHandler as _,
             transport::port_manager::PortManager,
+            transport::tls::test_pki::{LeafSpec, TestCa},
         },
         subscription::qos::{DataReaderQos, SubscriberQos},
         test_utils::unique_domain_id,
@@ -980,21 +1068,22 @@ mod tests {
 
     /// Two participants, one host: each must learn the other's advertised
     /// receive-buffer size over SPDP, and that value must match what a fresh
-    /// socket on this host is actually granted - not what int2dds requested.
+    /// socket on this host is actually granted - not what int2DDS requested.
     #[test]
     fn spdp_advertises_receive_buffer_size_between_peers() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe {
             std::env::set_var("INT2DDS_DATA_FRAG_SIZE", "1344");
             std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", "13440");
-            // Both peers must take the "double the OS default" branch below,
+            // Both peers must take the default-policy branch below,
             // not an explicit override left set by another test/session.
             std::env::remove_var("INT2DDS_UDP_SOCKET_BUFFER");
+            std::env::remove_var("INT2DDS_UDP_RECV_BUFFER");
         }
 
         // Independent oracle, computed with socket2 directly (not via
         // UdpListener::new): what any fresh socket on this host is actually
-        // granted after asking to double its default SO_RCVBUF.
+        // granted under the default policy (raise SO_RCVBUF to 1 MiB if smaller).
         let probe = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::DGRAM,
@@ -1002,7 +1091,9 @@ mod tests {
         )
         .expect("probe socket");
         let current = probe.recv_buffer_size().expect("read default SO_RCVBUF");
-        probe.set_recv_buffer_size(current.saturating_mul(2)).expect("set SO_RCVBUF");
+        if current < 1024 * 1024 {
+            probe.set_recv_buffer_size(1024 * 1024).expect("set SO_RCVBUF");
+        }
         let expected = probe.recv_buffer_size().expect("read granted SO_RCVBUF");
 
         let domain_id = unique_domain_id() as u32;
@@ -1053,6 +1144,147 @@ mod tests {
             std::env::remove_var("INT2DDS_DATA_FRAG_SIZE");
             std::env::remove_var("INT2DDS_MAX_MESSAGE_SIZE");
         }
+    }
+
+    /// Pins egress to a non-loopback IPv4 of this host, or `None` on a host without one.
+    fn pin_a_host_address() -> Option<std::net::IpAddr> {
+        let pinned = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.ip())
+            .find(|ip| ip.is_ipv4() && !ip.is_loopback())?;
+        unsafe {
+            std::env::set_var("INT2DDS_NETWORK_IP", pinned.to_string());
+            std::env::remove_var("INT2DDS_DISABLE_SAME_HOST_LOOPBACK");
+        }
+        Some(pinned)
+    }
+
+    fn assert_all_at(pinned: std::net::IpAddr, unicast: &[Locator]) {
+        assert!(!unicast.is_empty());
+        for locator in unicast {
+            assert_eq!(
+                std::net::IpAddr::V4(locator.to_ip_v4_addr()),
+                pinned,
+                "same-host locator {locator} is not the pinned address: {unicast:?}"
+            );
+        }
+    }
+
+    /// A sender bound to a pinned address may be refused a 127.0.0.1 destination
+    /// by the host, so a co-located peer has to be reached at the pinned address.
+    #[test]
+    fn same_host_peer_is_reached_at_the_pinned_address() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(pinned) = pin_a_host_address() else {
+            return;
+        };
+
+        let domain_id = unique_domain_id() as u32;
+        let mut bridge_a = DcpsBridge::new(domain_id, &Default::default()).unwrap();
+        bridge_a.init().unwrap();
+        let mut bridge_b = DcpsBridge::new(domain_id, &Default::default()).unwrap();
+        bridge_b.init().unwrap();
+        let guid_b = bridge_b.participant.guid();
+
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(15);
+        let a_view_of_b = loop {
+            if let Some(found) =
+                bridge_a.participant.find_remote_participant_proxy_data(guid_b.prefix())
+            {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "participants did not discover each other"
+            );
+            thread::sleep(StdDuration::from_millis(50));
+        };
+
+        let unicast: Vec<Locator> = a_view_of_b
+            .metatraffic_unicast_locator_list()
+            .iter()
+            .chain(a_view_of_b.default_unicast_locator_list())
+            .cloned()
+            .collect();
+
+        let _ = bridge_a.disable();
+        let _ = bridge_b.disable();
+        unsafe { std::env::remove_var("INT2DDS_NETWORK_IP") };
+
+        assert_all_at(pinned, &unicast);
+    }
+
+    #[test]
+    fn same_host_endpoints_are_reached_at_the_pinned_address() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(pinned) = pin_a_host_address() else {
+            return;
+        };
+        let topic_name = "pinned_same_host_topic";
+        let reliability = ReliabilityQosPolicy {
+            kind: ReliabilityQosPolicyKind::Reliable,
+            max_blocking_time: Duration::new(0, 100_000_000),
+        };
+
+        let domain_id = unique_domain_id() as u32;
+        let mut bridge_a = DcpsBridge::new(domain_id, &Default::default()).unwrap();
+        bridge_a.init().unwrap();
+        let mut bridge_b = DcpsBridge::new(domain_id, &Default::default()).unwrap();
+        bridge_b.init().unwrap();
+
+        let mut publication = PublicationBuiltinTopicData::new(
+            &DataWriterQos { reliability: reliability.clone(), ..Default::default() },
+            &PublisherQos::default(),
+            &TopicQos::default(),
+        );
+        publication.set_topic_name(topic_name.to_string());
+        publication.set_type_name("HelloWorld".to_string());
+        publication
+            .set_endpoint_guid(bridge_a.next_entity_guid(EntityKind::USER_DEFINED_WRITER_NO_KEY));
+        let writer = bridge_a.create_rtps_writer(publication, None).unwrap();
+
+        let mut subscription = SubscriptionBuiltinTopicData::new(
+            &DataReaderQos { reliability, ..Default::default() },
+            &SubscriberQos::default(),
+            &TopicQos::default(),
+        );
+        subscription.set_topic_name(topic_name.to_string());
+        subscription.set_type_name("HelloWorld".to_string());
+        subscription
+            .set_endpoint_guid(bridge_b.next_entity_guid(EntityKind::USER_DEFINED_READER_NO_KEY));
+        let reader = bridge_b
+            .create_rtps_reader(subscription, None, None, None, Guid::UNKNOWN, None)
+            .unwrap();
+
+        let stateful_writer = writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
+        let stateful_reader = reader.as_any().downcast_ref::<StatefulReader>().unwrap();
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(15);
+        let unicast: Vec<Locator> = loop {
+            let reader_proxies = stateful_writer.reader_proxies();
+            let writer_proxies = stateful_reader.writer_proxies();
+            let reader_proxies = reader_proxies.lock().unwrap();
+            let writer_proxies = writer_proxies.lock().unwrap();
+            if let (Some(reader_proxy), Some(writer_proxy)) =
+                (reader_proxies.first(), writer_proxies.first())
+            {
+                break reader_proxy
+                    .unicast_locator_list()
+                    .iter()
+                    .chain(writer_proxy.unicast_locator_list())
+                    .cloned()
+                    .collect();
+            }
+            drop((reader_proxies, writer_proxies));
+            assert!(std::time::Instant::now() < deadline, "endpoints did not match");
+            thread::sleep(StdDuration::from_millis(50));
+        };
+
+        let _ = bridge_a.disable();
+        let _ = bridge_b.disable();
+        unsafe { std::env::remove_var("INT2DDS_NETWORK_IP") };
+
+        assert_all_at(pinned, &unicast);
     }
 
     fn change_callback(change: Arc<CacheChange>) {
@@ -1116,6 +1348,8 @@ mod tests {
                         None,
                         Some(Arc::new(tests::change_callback)),
                         Some(Arc::new(tests::status_callback)),
+                        Guid::UNKNOWN,
+                        None,
                     )
                     .unwrap();
 
@@ -1241,6 +1475,8 @@ mod tests {
                     None,
                     Some(Arc::new(tests::change_callback)),
                     Some(Arc::new(tests::status_callback)),
+                    Guid::UNKNOWN,
+                    None,
                 )
                 .unwrap();
 
@@ -1253,6 +1489,8 @@ mod tests {
                     None,
                     Some(Arc::new(tests::change_callback)),
                     Some(Arc::new(tests::status_callback)),
+                    Guid::UNKNOWN,
+                    None,
                 )
                 .unwrap();
 
@@ -1555,6 +1793,8 @@ mod tests {
                         None,
                         Some(Arc::new(tests::change_callback)),
                         Some(Arc::new(tests::status_callback)),
+                        Guid::UNKNOWN,
+                        None,
                     )
                     .unwrap();
 
@@ -1615,6 +1855,8 @@ mod tests {
                 None,
                 Some(Arc::new(tests::change_callback)),
                 Some(Arc::new(tests::status_callback)),
+                Guid::UNKNOWN,
+                None,
             )
             .unwrap();
 
@@ -1681,6 +1923,8 @@ mod tests {
                 None,
                 Some(Arc::new(tests::change_callback)),
                 Some(Arc::new(tests::status_callback)),
+                Guid::UNKNOWN,
+                None,
             )
             .unwrap();
 
@@ -1705,7 +1949,8 @@ mod tests {
 
         let expected_group = Locator::from_ip_v4_addr_and_port(
             &Ipv4Addr::new(239, 255, 12, 7),
-            PortManager::get_user_traffic_multicast_port(domain_id as u32) as u32,
+            PortManager::default().calculate_user_traffic_multicast_port(domain_id as u32).unwrap()
+                as u32,
         );
 
         let opted_in = create_reader_and_take_subscription_data(
@@ -2270,5 +2515,348 @@ mod tests {
                     .is_none());
             }
         }
+    }
+
+    /// One CA and the files of the leaf certificates it signs, each usable as
+    /// both client and server.
+    struct TestPki {
+        dir: tempfile::TempDir,
+        ca: TestCa,
+    }
+
+    impl TestPki {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap(), ca: TestCa::root("ca") }
+        }
+
+        /// Issues a leaf certificate and returns its TLS config and DER encoding.
+        fn issue(&self, name: &'static str) -> (crate::rtps::transport::tls::TlsConfig, Vec<u8>) {
+            let leaf = self.ca.issue(LeafSpec::named(name));
+            (leaf.config(self.dir.path(), &[&self.ca]), leaf.der)
+        }
+    }
+
+    /// A prefix whose bytes 2..8 carry the leading SHA-256 bytes of `cert_der`.
+    fn prefix_owned_by(cert_der: &[u8]) -> GuidPrefix {
+        let hash = ring::digest::digest(&ring::digest::SHA256, cert_der);
+        let mut prefix = [0x01, 0x19, 0, 0, 0, 0, 0, 0, 0xA5, 0xA5, 0xA5, 0xA5];
+        prefix[2..8].copy_from_slice(&hash.as_ref()[..6]);
+        prefix
+    }
+
+    fn replace_prefix(message: &[u8], from: GuidPrefix, to: GuidPrefix) -> Vec<u8> {
+        let mut replaced = message.to_vec();
+        let mut at = 0;
+        while at + from.len() <= replaced.len() {
+            if replaced[at..at + from.len()] == from {
+                replaced[at..at + from.len()].copy_from_slice(&to);
+                at += from.len();
+            } else {
+                at += 1;
+            }
+        }
+        replaced
+    }
+
+    /// Whether a remote participant is recorded under `prefix`, by its header or by
+    /// the GUID its payload announced.
+    fn has_remote_participant(bridge: &DcpsBridge, prefix: GuidPrefix) -> bool {
+        bridge
+            .participant
+            .remote_participant_proxy_datas()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|data| data.guid_prefix() == prefix || data.participant_guid().prefix() == prefix)
+    }
+
+    fn discovered_within(bridge: &DcpsBridge, prefix: GuidPrefix, limit: StdDuration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            if has_remote_participant(bridge, prefix) {
+                return true;
+            }
+            thread::sleep(StdDuration::from_millis(20));
+        }
+        false
+    }
+
+    /// A TCP participant that requires client certificates, and a copy of its
+    /// own SPDP announcement to forge others from.
+    struct TlsReceiver {
+        bridge: DcpsBridge,
+        port: u16,
+        prefix: GuidPrefix,
+        spdp: Vec<u8>,
+    }
+
+    impl TlsReceiver {
+        fn new(pki: &TestPki) -> Self {
+            let (tls, _) = pki.issue("receiver");
+            let mut qos = DomainParticipantQos::default();
+            let property = &mut qos.property;
+            property.add_property("int2dds.transport", "tcp", false);
+            property.add_property("int2dds.tls.ca_file", tls.ca_file.to_str().unwrap(), false);
+            property.add_property("int2dds.tls.cert_file", tls.cert_file.to_str().unwrap(), false);
+            property.add_property("int2dds.tls.key_file", tls.key_file.to_str().unwrap(), false);
+            property.add_property("int2dds.tls.verify_peer", "true", false);
+            // A port nobody listens on: the receiver only has to accept, never reach anyone.
+            property.add_property("int2dds.initial_peers", "127.0.0.1:1", false);
+            let mut bridge = DcpsBridge::new(unique_domain_id() as u32, &qos).unwrap();
+            bridge.init().unwrap();
+
+            let prefix = bridge.participant.guid().prefix();
+            let port = bridge
+                .participant
+                .local_participant_proxy_data()
+                .metatraffic_unicast_locator_list()[0]
+                .port() as u16;
+            let spdp = bridge
+                .spdp_logic
+                .as_ref()
+                .as_ref()
+                .unwrap()
+                .create_spdp_message()
+                .unwrap()
+                .unwrap();
+            Self { bridge, port, prefix, spdp: spdp.to_vec() }
+        }
+
+        /// The receiver's announcement rewritten to come from `prefix`.
+        fn spdp_from(&self, prefix: GuidPrefix) -> Vec<u8> {
+            replace_prefix(&self.spdp, self.prefix, prefix)
+        }
+
+        /// A SEDP publication announcement sent under `sender`, naming `endpoint`
+        /// as the announced writer.
+        fn publication_from(&self, sender: GuidPrefix, writer_sn: u32, endpoint: Guid) -> Vec<u8> {
+            let mut publication =
+                crate::common::builtin::topic::publication_builtin_topic_data::PublicationBuiltinTopicData::new(
+                    &DataWriterQos::default(),
+                    &PublisherQos::default(),
+                    &TopicQos::default(),
+                );
+            publication.set_endpoint_guid(endpoint);
+            publication.set_topic_name("sedp_forgery".to_string());
+            publication.set_type_name("Forged".to_string());
+            let payload = publication.to_serialized_data().to_vec();
+
+            let mut message = self.spdp[..8].to_vec();
+            message.extend_from_slice(&sender);
+            message.extend_from_slice(&[0x15, 0x05]);
+            message.extend_from_slice(&((20 + payload.len()) as u16).to_le_bytes());
+            message.extend_from_slice(&[0, 0, 16, 0]);
+            message.extend_from_slice(&EntityId::SEDP_BUILTIN_PUBLICATIONS_READER.to_bytes());
+            message.extend_from_slice(&EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER.to_bytes());
+            message.extend_from_slice(&0u32.to_le_bytes());
+            message.extend_from_slice(&writer_sn.to_le_bytes());
+            message.extend_from_slice(&payload);
+            message
+        }
+
+        fn connect_as(
+            &self,
+            tls: &crate::rtps::transport::tls::TlsConfig,
+        ) -> crate::rtps::transport::tcp::sync_connection::OutboundConnection {
+            crate::rtps::transport::tcp::sync_connection::OutboundConnection::connect(
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.port)),
+                &crate::rtps::transport::tcp::connection_registry::TcpSocketTuning::default(),
+                Some(tls),
+                StdDuration::from_secs(5),
+                StdDuration::from_secs(5),
+            )
+            .unwrap()
+        }
+    }
+
+    fn send_over(
+        connection: &crate::rtps::transport::tcp::sync_connection::OutboundConnection,
+        message: &[u8],
+    ) {
+        let mut frame = Vec::new();
+        crate::rtps::transport::tcp::framing::encode_frame(message, &mut frame).unwrap();
+        connection.send(&frame).unwrap();
+    }
+
+    /// The first DATA of `message` turned into a payload-less dispose carrying
+    /// `parameters` as its inline QoS, in the little-endian layout this crate writes.
+    fn as_termination(message: &[u8], parameters: &[u8]) -> Vec<u8> {
+        const DATA_ID: u8 = 0x15;
+        const LITTLE_ENDIAN_AND_INLINE_QOS: u8 = 0x03;
+        const DATA_FIXED_PART: usize = 20;
+        let mut at = 20;
+        while at + 4 <= message.len() {
+            let octets = u16::from_le_bytes([message[at + 2], message[at + 3]]) as usize;
+            if message[at] == DATA_ID {
+                let mut termination = message[..at + 4 + DATA_FIXED_PART].to_vec();
+                termination[at + 1] = LITTLE_ENDIAN_AND_INLINE_QOS;
+                let octets = (DATA_FIXED_PART + parameters.len()) as u16;
+                termination[at + 2..at + 4].copy_from_slice(&octets.to_le_bytes());
+                termination.extend_from_slice(parameters);
+                return termination;
+            }
+            at += 4 + octets;
+        }
+        panic!("no DATA submessage to turn into a termination");
+    }
+
+    /// KEY_HASH naming the participant under `prefix`, marked disposed and unregistered.
+    fn termination_of(prefix: GuidPrefix) -> Vec<u8> {
+        let mut parameters = vec![0x70, 0x00, 16, 0];
+        parameters.extend_from_slice(&prefix);
+        parameters.extend_from_slice(&[0x00, 0x00, 0x01, 0xC1]);
+        parameters.extend_from_slice(&[0x71, 0x00, 4, 0, 0, 0, 0, 3]);
+        parameters.extend_from_slice(&[0x01, 0x00, 0, 0]);
+        parameters
+    }
+
+    fn stays_discovered(bridge: &DcpsBridge, prefix: GuidPrefix, period: StdDuration) -> bool {
+        let deadline = std::time::Instant::now() + period;
+        while std::time::Instant::now() < deadline {
+            if !has_remote_participant(bridge, prefix) {
+                return false;
+            }
+            thread::sleep(StdDuration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn a_tcp_peer_cannot_announce_a_prefix_its_certificate_does_not_own() {
+        let pki = TestPki::new();
+        let receiver = TlsReceiver::new(&pki);
+        let (impostor_tls, impostor_der) = pki.issue("impostor");
+        let (_, victim_der) = pki.issue("victim");
+        let connection = receiver.connect_as(&impostor_tls);
+
+        let own_prefix = prefix_owned_by(&impostor_der);
+        send_over(&connection, &receiver.spdp_from(own_prefix));
+        let own_discovered =
+            discovered_within(&receiver.bridge, own_prefix, StdDuration::from_secs(5));
+
+        let victim_prefix = prefix_owned_by(&victim_der);
+        send_over(&connection, &receiver.spdp_from(victim_prefix));
+        let victim_discovered =
+            discovered_within(&receiver.bridge, victim_prefix, StdDuration::from_secs(3));
+
+        drop(connection);
+        let mut bridge = receiver.bridge;
+        let _ = bridge.disable();
+
+        assert!(own_discovered, "the announcement under the sender's own prefix was not accepted");
+        assert!(
+            !victim_discovered,
+            "an announcement under another certificate's prefix was accepted as that participant"
+        );
+    }
+
+    #[test]
+    fn a_tcp_peer_cannot_announce_another_participant_in_its_spdp_payload() {
+        let pki = TestPki::new();
+        let receiver = TlsReceiver::new(&pki);
+        let (impostor_tls, impostor_der) = pki.issue("impostor");
+        let (_, victim_der) = pki.issue("victim");
+        let connection = receiver.connect_as(&impostor_tls);
+
+        let own_prefix = prefix_owned_by(&impostor_der);
+        send_over(&connection, &receiver.spdp_from(own_prefix));
+        let own_discovered =
+            discovered_within(&receiver.bridge, own_prefix, StdDuration::from_secs(5));
+
+        let victim_prefix = prefix_owned_by(&victim_der);
+        let mut forged = receiver.spdp_from(victim_prefix);
+        forged[8..20].copy_from_slice(&own_prefix);
+        send_over(&connection, &forged);
+        let victim_discovered =
+            discovered_within(&receiver.bridge, victim_prefix, StdDuration::from_secs(3));
+
+        drop(connection);
+        let mut bridge = receiver.bridge;
+        let _ = bridge.disable();
+
+        assert!(own_discovered, "the announcement under the sender's own prefix was not accepted");
+        assert!(
+            !victim_discovered,
+            "a payload naming another participant was accepted under the sender's own header"
+        );
+    }
+
+    #[test]
+    fn a_tcp_peer_cannot_terminate_another_participant() {
+        let pki = TestPki::new();
+        let receiver = TlsReceiver::new(&pki);
+        let (impostor_tls, impostor_der) = pki.issue("impostor");
+        let (victim_tls, victim_der) = pki.issue("victim");
+
+        let victim_prefix = prefix_owned_by(&victim_der);
+        let victim = receiver.connect_as(&victim_tls);
+        send_over(&victim, &receiver.spdp_from(victim_prefix));
+        let victim_discovered =
+            discovered_within(&receiver.bridge, victim_prefix, StdDuration::from_secs(5));
+
+        let impostor = receiver.connect_as(&impostor_tls);
+        let own_prefix = prefix_owned_by(&impostor_der);
+        let termination =
+            as_termination(&receiver.spdp_from(own_prefix), &termination_of(victim_prefix));
+        send_over(&impostor, &termination);
+        let victim_kept =
+            stays_discovered(&receiver.bridge, victim_prefix, StdDuration::from_secs(3));
+
+        drop(impostor);
+        drop(victim);
+        let mut bridge = receiver.bridge;
+        let _ = bridge.disable();
+
+        assert!(victim_discovered, "the victim's own announcement was not accepted");
+        assert!(victim_kept, "a termination naming another participant removed that participant");
+    }
+
+    fn publication_seen_within(bridge: &DcpsBridge, writer: Guid, limit: StdDuration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            let publications = bridge.participant.remote_publications();
+            if publications.iter().any(|topic| topic.value().contains_key(&writer)) {
+                return true;
+            }
+            thread::sleep(StdDuration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn a_tcp_peer_cannot_announce_another_participants_endpoint() {
+        let pki = TestPki::new();
+        let receiver = TlsReceiver::new(&pki);
+        let (impostor_tls, impostor_der) = pki.issue("impostor");
+        let (_, victim_der) = pki.issue("victim");
+        let connection = receiver.connect_as(&impostor_tls);
+
+        let own_prefix = prefix_owned_by(&impostor_der);
+        send_over(&connection, &receiver.spdp_from(own_prefix));
+        let own_discovered =
+            discovered_within(&receiver.bridge, own_prefix, StdDuration::from_secs(5));
+
+        let writer_kind = EntityKind::USER_DEFINED_WRITER_WITH_KEY;
+        let own_writer = Guid::new(own_prefix, EntityId::new([0, 0, 1], writer_kind));
+        send_over(&connection, &receiver.publication_from(own_prefix, 1, own_writer));
+        let own_writer_seen =
+            publication_seen_within(&receiver.bridge, own_writer, StdDuration::from_secs(5));
+
+        let victim_writer =
+            Guid::new(prefix_owned_by(&victim_der), EntityId::new([0, 0, 2], writer_kind));
+        send_over(&connection, &receiver.publication_from(own_prefix, 2, victim_writer));
+        let victim_writer_seen =
+            publication_seen_within(&receiver.bridge, victim_writer, StdDuration::from_secs(3));
+
+        drop(connection);
+        let mut bridge = receiver.bridge;
+        let _ = bridge.disable();
+
+        assert!(own_discovered, "the announcement under the sender's own prefix was not accepted");
+        assert!(own_writer_seen, "the sender's announcement of its own writer was not accepted");
+        assert!(
+            !victim_writer_seen,
+            "an endpoint under another participant's prefix was accepted from the sender"
+        );
     }
 }

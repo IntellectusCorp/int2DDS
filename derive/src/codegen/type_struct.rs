@@ -407,9 +407,10 @@ fn generate_key_holder_impl(
 }
 
 /// One field's contribution to the enclosing key holder's maximum serialized size
-/// (max alignment 4). Bounded strings use their attribute bound; unbounded strings,
-/// sequences, arrays and maps have no finite maximum (`return None` => always MD5);
-/// primitives, enums and nested aggregated types delegate to their `KeyHolder` impl.
+/// (max alignment 4). Bounded strings use their attribute bound and a `#[dds(bound = N)]`
+/// sequence sums `N` element key holders; unbounded strings, unbounded sequences and maps
+/// have no finite maximum (`return None` => always MD5); primitives, enums, arrays and
+/// nested aggregated types delegate to their `KeyHolder` impl.
 fn generate_key_holder_field_max_size(
     field: &syn::Field,
     crate_path: &proc_macro2::TokenStream,
@@ -450,7 +451,8 @@ fn generate_key_holder_field_max_size(
                     let __elem = __kh.kh_max_size()?;
                     let __stride = #crate_path::serialize::key_holder_align_up(__elem, __kh.kh_align());
                     pos = #crate_path::serialize::key_holder_align_up(pos, 4);
-                    pos = pos.checked_add(4usize)?;
+                    // DHEADER + length for non-primitive elements, length only otherwise.
+                    pos = pos.checked_add(if __kh.kh_is_primitive() { 4usize } else { 8usize })?;
                     if #bound > 0usize {
                         pos = pos.checked_add(__stride.checked_mul(#bound - 1)?)?.checked_add(__elem)?;
                     }
@@ -475,7 +477,7 @@ fn generate_key_holder_field_max_size(
             if let Some(bound) = cfg.bound {
                 quote! {
                     pos = #crate_path::serialize::key_holder_align_up(pos, 4);
-                    pos = pos.checked_add(4usize + 2usize * (#bound + 1))?;
+                    pos = pos.checked_add(4usize + 2usize * #bound)?;
                 }
             } else {
                 quote! { return None; }
@@ -506,7 +508,7 @@ fn generate_key_holder_field_max_size(
                 }
             }
         }
-        // Sequences and arrays have no finite maximum key-holder size.
+        // Sequence and array methods are handled above.
         _ => quote! { return None; },
     }
 }

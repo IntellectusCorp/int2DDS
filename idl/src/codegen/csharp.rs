@@ -1,7 +1,8 @@
-/// C# code generation backend.
-///
-/// Generates C# classes with CDR serialization methods
-/// that use the Int2Dds C# CDR library.
+//! C# code generation backend.
+//!
+//! Generates C# classes with CDR serialization methods
+//! that use the Int2Dds C# CDR library.
+
 use crate::naming;
 use crate::types::*;
 
@@ -150,6 +151,7 @@ impl<'a> CsGen<'a> {
     fn emit_bitmask(&mut self, b: &ResolvedBitmask) {
         let name = naming::to_pascal_case(&b.name);
         let (cs_type, _, _, suffix) = Self::bitmask_backing_info(b.bit_bound);
+        self.line(&format!("[DdsBitmask(\"{}\", {})]", b.qualified_name, b.bit_bound));
         self.line("[Flags]");
         self.line(&format!("public enum {} : {}", name, cs_type));
         self.line("{");
@@ -178,9 +180,13 @@ impl<'a> CsGen<'a> {
             ("ulong", "ReadU64", "WriteU64")
         };
 
+        self.line(&format!("[DdsType(\"{}\", 0, false)]", b.qualified_name));
+        self.line("[DdsBitset]");
         self.line(&format!("public class {}", class_name));
         self.line("{");
         self.indent += 1;
+
+        self.emit_bitset_type_info_metadata(b);
 
         // Properties for each bitfield
         for f in &b.fields {
@@ -202,7 +208,9 @@ impl<'a> CsGen<'a> {
         // SerializeCdr
         self.line("public byte[] SerializeCdr() => SerializeCdr(false);");
         self.line("");
-        self.line("public byte[] SerializeCdr(bool xcdr2)");
+        self.line("public byte[] SerializeCdr(bool xcdr2) => SerializeCdrWriter(xcdr2).ToBytes();");
+        self.line("");
+        self.line("public CdrWriter SerializeCdrWriter(bool xcdr2)");
         self.line("{");
         self.indent += 1;
         self.line("var w = new CdrWriter(Extensibility.Final, xcdr2: xcdr2);");
@@ -218,7 +226,7 @@ impl<'a> CsGen<'a> {
             bit_offset += f.bit_width;
         }
         self.line(&format!("w.{}(packed);", write_method));
-        self.line("return w.ToBytes();");
+        self.line("return w;");
         self.indent -= 1;
         self.line("}");
         self.line("");
@@ -373,9 +381,20 @@ impl<'a> CsGen<'a> {
         let disc_read = self.discriminant_read_method(&u.discriminant_type).to_string();
         let disc_write = self.discriminant_write_method(&u.discriminant_type).to_string();
 
+        self.line(&format!(
+            "[DdsType(\"{}\", {}, false)]",
+            u.qualified_name,
+            super::extensibility_code(u.extensibility)
+        ));
+        self.line(&format!(
+            "[DdsUnion({})]",
+            super::field_type_code(&super::discriminator_kind(&u.discriminant_type)).unwrap_or(5)
+        ));
         self.line(&format!("public class {}", class_name));
         self.line("{");
         self.indent += 1;
+
+        self.emit_union_type_info_metadata(u);
 
         // Discriminator property
         self.line(&format!("public {} Discriminator {{ get; set; }}", disc_cs_type));
@@ -415,7 +434,9 @@ impl<'a> CsGen<'a> {
         // SerializeCdr
         self.line("public byte[] SerializeCdr() => SerializeCdr(false);");
         self.line("");
-        self.line("public byte[] SerializeCdr(bool xcdr2)");
+        self.line("public byte[] SerializeCdr(bool xcdr2) => SerializeCdrWriter(xcdr2).ToBytes();");
+        self.line("");
+        self.line("public CdrWriter SerializeCdrWriter(bool xcdr2)");
         self.line("{");
         self.indent += 1;
         let union_ext = match u.extensibility {
@@ -456,7 +477,7 @@ impl<'a> CsGen<'a> {
         if needs_union_dh {
             self.line("w.DheaderFinalize(_udt);");
         }
-        self.line("return w.ToBytes();");
+        self.line("return w;");
         self.indent -= 1;
         self.line("}");
         self.line("");
@@ -579,41 +600,17 @@ impl<'a> CsGen<'a> {
         self.line("");
     }
 
-    /// FFI INT2DDS_FIELD_* constant for a scalar/string/char type; None for composite types.
-    fn field_constant(ty: &ResolvedType) -> Option<i32> {
-        Some(match ty {
-            ResolvedType::Bool => 0,
-            ResolvedType::U8 => 1,   // BYTE (octet)
-            ResolvedType::Char => 2, // CHAR8
-            ResolvedType::I8 => 3,
-            ResolvedType::I16 => 4,
-            ResolvedType::I32 => 5,
-            ResolvedType::I64 => 6,
-            ResolvedType::UInt8 => 7, // UINT8
-            ResolvedType::U16 => 8,
-            ResolvedType::U32 => 9,
-            ResolvedType::U64 => 10,
-            ResolvedType::F32 => 11,
-            ResolvedType::F64 => 12,
-            ResolvedType::String { .. } => 13,
-            ResolvedType::WChar => 14, // CHAR16
-            ResolvedType::WString { .. } => 15,
-            _ => return None,
-        })
-    }
-
     /// A member is advertisable byte-correctly when its type is a primitive/string, an enum, a
-    /// (non-@external) nested struct that is itself recursively advertisable, or a sequence/array
-    /// whose element is one of those (single-level). Bitmask, map, union, and nested collections
-    /// are excluded (they fall back to the name-based keyed path).
+    /// bitmask, a bitset, a nested struct or union that is itself recursively advertisable, a
+    /// sequence/array of one of those (single-level), or a map with a scalar key and such a
+    /// value. An `@external` nested struct is advertised like any other nested struct,
+    /// carrying the EXTERNAL member flag exactly as the Rust derive does for `Box<T>`. Nested
+    /// collections, enum-keyed maps and cyclic nested-type references are excluded.
     fn member_advertisable(
         &self,
         m: &ResolvedMember,
         visited: &mut std::collections::HashSet<String>,
     ) -> bool {
-        if m.is_external && matches!(m.resolved_type, ResolvedType::Struct(_)) {
-            return false;
-        }
         self.type_advertisable(&m.resolved_type, visited)
     }
 
@@ -624,47 +621,69 @@ impl<'a> CsGen<'a> {
         visited: &mut std::collections::HashSet<String>,
     ) -> bool {
         match ty {
-            ResolvedType::Struct(name) => self.struct_advertisable(name, visited),
+            ResolvedType::Struct(name) => self.named_advertisable(name, visited),
             ResolvedType::Enum(_) => true,
+            ResolvedType::Bitmask(name) => self.find_bitmask(name).is_some(),
             ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
-                match element.as_ref() {
-                    ResolvedType::Struct(name) => self.struct_advertisable(name, visited),
-                    ResolvedType::Enum(_) => true,
-                    other => Self::field_constant(other).is_some(),
-                }
+                self.element_advertisable(element, visited)
             }
-            other => Self::field_constant(other).is_some(),
+            ResolvedType::Map { key, value, .. } => {
+                super::field_type_code(key).is_some() && self.element_advertisable(value, visited)
+            }
+            other => super::field_type_code(other).is_some(),
         }
     }
 
-    /// The generated CLR class name (PascalCase) for an advertisable named element
-    /// (Struct/Enum), else None. Used to gate collection elements and emit nested refs.
+    /// A collection element or map value is advertisable when it is a leaf type (not
+    /// another collection) that is itself advertisable.
+    fn element_advertisable(
+        &self,
+        ty: &ResolvedType,
+        visited: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        !matches!(
+            ty,
+            ResolvedType::Sequence { .. } | ResolvedType::Array { .. } | ResolvedType::Map { .. }
+        ) && self.type_advertisable(ty, visited)
+    }
+
+    /// The generated CLR type name (PascalCase) for an advertisable named element
+    /// (struct/union/bitset/enum/bitmask), else None. Used to gate collection elements and
+    /// emit nested refs.
     fn element_class_name(ty: &ResolvedType) -> Option<String> {
         match ty {
-            ResolvedType::Struct(name) | ResolvedType::Enum(name) => {
-                let simple = name.rsplit("::").next().unwrap_or(name);
-                Some(naming::to_pascal_case(simple))
+            ResolvedType::Struct(name) | ResolvedType::Enum(name) | ResolvedType::Bitmask(name) => {
+                Some(cs_type_ref(name))
             }
             _ => None,
         }
     }
 
-    /// A named struct is advertisable when it exists in the model and all of its members are
-    /// recursively advertisable. `visited` guards against @external-induced type cycles.
-    fn struct_advertisable(
+    /// A named struct, union or bitset is advertisable when it exists in the model and all
+    /// of its members are recursively advertisable. `visited` guards against
+    /// @external-induced type cycles.
+    fn named_advertisable(
         &self,
         name: &str,
         visited: &mut std::collections::HashSet<String>,
     ) -> bool {
         let simple = name.rsplit("::").next().unwrap_or(name);
+        if self.find_bitset(simple).is_some() {
+            return true;
+        }
         if !visited.insert(simple.to_string()) {
             return false;
         }
-        let ok = match self.find_struct(simple).cloned() {
-            Some(s) => {
-                self.collect_all_members(&s).iter().all(|m| self.member_advertisable(m, visited))
-            }
-            None => false,
+        let ok = if let Some(s) = self.find_struct(simple).cloned() {
+            self.collect_all_members(&s).iter().all(|m| self.member_advertisable(m, visited))
+        } else if let Some(u) = self.find_union(simple).cloned() {
+            u.cases
+                .iter()
+                .map(|c| &c.member.resolved_type)
+                .chain(u.default_case.iter().map(|d| &d.resolved_type))
+                .all(|ty| self.type_advertisable(ty, visited))
+        } else {
+            false
         };
         visited.remove(simple);
         ok
@@ -691,7 +710,13 @@ impl<'a> CsGen<'a> {
 
     /// One `new DdsTypeInfoField(op, name, type_const, size, flags)` initializer for a member.
     fn type_info_field_spec(m: &ResolvedMember) -> String {
-        let flags = Self::member_flags(m);
+        Self::type_info_field_spec_with_flags(m, Self::member_flags(m))
+    }
+
+    /// The `DdsTypeInfoField` initializer for a member with an explicit `INT2DDS_MEMBER_*`
+    /// flag bitmask: nested named types by `typeof`, maps by their key/value kinds, then the
+    /// scalar forms.
+    fn type_info_field_spec_with_flags(m: &ResolvedMember, flags: i32) -> String {
         match &m.resolved_type {
             ResolvedType::String { bound } => format!(
                 "new DdsTypeInfoField(\"string\", \"{}\", 0, {}u, {}),",
@@ -715,7 +740,7 @@ impl<'a> CsGen<'a> {
                         flags
                     )
                 } else {
-                    let ec = Self::field_constant(element).unwrap_or(0);
+                    let ec = super::field_type_code(element).unwrap_or(0);
                     format!(
                         "new DdsTypeInfoField(\"seq\", \"{}\", {}, {}u, {}),",
                         m.name,
@@ -732,27 +757,111 @@ impl<'a> CsGen<'a> {
                         m.name, cls, size, flags
                     )
                 } else {
-                    let ec = Self::field_constant(element).unwrap_or(0);
+                    let ec = super::field_type_code(element).unwrap_or(0);
                     format!(
                         "new DdsTypeInfoField(\"arr\", \"{}\", {}, {}u, {}),",
                         m.name, ec, size, flags
                     )
                 }
             }
-            ResolvedType::Struct(name) | ResolvedType::Enum(name) => {
-                // Mirror the field-type rendering (type_to_csharp) so typeof(...) names the
-                // exact generated class (struct or enum) that declares this member.
-                let cls = cs_type_ref(name);
+            ResolvedType::Map { key, value, bound } => {
+                let kc = super::field_type_code(key).unwrap_or(0);
+                let kb = super::scalar_string_bound(key);
+                if let Some(cls) = Self::element_class_name(value) {
+                    format!(
+                        "new DdsTypeInfoField(\"map_nested\", \"{}\", {}, {}u, typeof({}), {}u, {}),",
+                        m.name,
+                        kc,
+                        kb,
+                        cls,
+                        bound.unwrap_or(0),
+                        flags
+                    )
+                } else {
+                    format!(
+                        "new DdsTypeInfoField(\"map\", \"{}\", {}, {}u, {}, {}u, {}u, {}),",
+                        m.name,
+                        kc,
+                        kb,
+                        super::field_type_code(value).unwrap_or(0),
+                        super::scalar_string_bound(value),
+                        bound.unwrap_or(0),
+                        flags
+                    )
+                }
+            }
+            ResolvedType::Struct(name) | ResolvedType::Enum(name) | ResolvedType::Bitmask(name) => {
                 format!(
                     "new DdsTypeInfoField(\"nested\", \"{}\", typeof({}), {}),",
-                    m.name, cls, flags
+                    m.name,
+                    cs_type_ref(name),
+                    flags
                 )
             }
             other => {
-                let c = Self::field_constant(other).unwrap_or(0);
+                let c = super::field_type_code(other).unwrap_or(0);
                 format!("new DdsTypeInfoField(\"field\", \"{}\", {}, 0u, {}),", m.name, c, flags)
             }
         }
+    }
+
+    /// Emit the union's `DdsTypeInfoFields`: every case member (PascalCase like the Rust
+    /// variant) followed by a `label` entry per case label, and the `default:` member
+    /// flagged `INT2DDS_MEMBER_DEFAULT` under the implicit default discriminator. Omitted
+    /// when a case member cannot be advertised.
+    fn emit_union_type_info_metadata(&mut self, u: &ResolvedUnion) {
+        let mut visited = std::collections::HashSet::new();
+        if !self.named_advertisable(&u.name, &mut visited) {
+            return;
+        }
+        self.line(
+            "public static readonly DdsTypeInfoField[] DdsTypeInfoFields = new DdsTypeInfoField[]",
+        );
+        self.line("{");
+        self.indent += 1;
+        for case in &u.cases {
+            let m = super::union_case_member(&case.member);
+            self.line(&Self::type_info_field_spec_with_flags(&m, 0));
+            for label in &case.labels {
+                if let Some(value) = super::union_label_value(self.model, label) {
+                    self.line(&Self::union_label_spec(&m.name, value));
+                }
+            }
+        }
+        if let Some(dc) = &u.default_case {
+            let m = super::union_case_member(dc);
+            self.line(&Self::type_info_field_spec_with_flags(&m, super::MEMBER_DEFAULT));
+            self.line(&Self::union_label_spec(&m.name, super::union_default_label(u)));
+        }
+        self.indent -= 1;
+        self.line("};");
+        self.line("");
+    }
+
+    /// One `label` entry attaching `value` to the union member `member`.
+    fn union_label_spec(member: &str, value: i64) -> String {
+        format!("new DdsTypeInfoField(\"label\", \"{}\", {}, 0u, 0),", member, value)
+    }
+
+    /// Emit the bitset's `DdsTypeInfoFields`: one `bitfield` entry per field carrying its
+    /// holder kind and width, matching the derive's `#[dds_type(bitset)]`.
+    fn emit_bitset_type_info_metadata(&mut self, b: &ResolvedBitset) {
+        self.line(
+            "public static readonly DdsTypeInfoField[] DdsTypeInfoFields = new DdsTypeInfoField[]",
+        );
+        self.line("{");
+        self.indent += 1;
+        for f in &b.fields {
+            let holder =
+                super::field_type_code(&super::bitfield_holder_kind(f.bit_width)).unwrap_or(0);
+            self.line(&format!(
+                "new DdsTypeInfoField(\"bitfield\", \"{}\", {}, {}u, 0),",
+                f.name, holder, f.bit_width
+            ));
+        }
+        self.indent -= 1;
+        self.line("};");
+        self.line("");
     }
 
     fn emit_struct(&mut self, s: &ResolvedStruct) {
@@ -766,17 +875,15 @@ impl<'a> CsGen<'a> {
         let all_members = self.collect_all_members(s);
         let has_key = all_members.iter().any(|m| m.is_key);
 
-        let ext_int = match s.extensibility {
-            ExtensibilityKind::Final => 0,
-            ExtensibilityKind::Appendable => 1,
-            ExtensibilityKind::Mutable => 2,
-        };
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::CSharp) {
+            self.line(&l);
+        }
 
         // DdsType attribute for runtime reflection (Topic creation uses this)
         self.line(&format!(
             "[DdsType(\"{}\", {}, {})]",
             s.qualified_name,
-            ext_int,
+            super::extensibility_code(s.extensibility),
             if has_key { "true" } else { "false" }
         ));
 
@@ -797,13 +904,13 @@ impl<'a> CsGen<'a> {
         ));
         self.line("");
 
-        // XTypes TypeObject advertisement metadata (flat types only). The runtime reflects
-        // this and advertises a conformant TypeObject during discovery (matching the Rust
-        // derive). Nested/named types are omitted and fall back to name-based matching.
         self.emit_type_info_metadata(&all_members);
 
         // Properties (all members including inherited)
         for m in &all_members {
+            for l in super::render_comments(&m.comments, "", super::CommentTarget::CSharp) {
+                self.line(&l);
+            }
             let prop_name = cs_ident(&m.name);
             let cs_type = Self::type_to_csharp(&m.resolved_type);
             let default = self.default_value(&m.resolved_type);
@@ -830,6 +937,7 @@ impl<'a> CsGen<'a> {
             autoid: s.autoid,
             base_type: None,
             members: all_members.clone(),
+            comments: Vec::new(),
         };
 
         // SerializeCdr method
@@ -884,6 +992,7 @@ impl<'a> CsGen<'a> {
             ResolvedType::U64 => "ulong".to_string(),
             ResolvedType::F32 => "float".to_string(),
             ResolvedType::F64 => "double".to_string(),
+            ResolvedType::F128 => "Float128".to_string(),
             ResolvedType::Char => "char".to_string(),
             ResolvedType::WChar => "char".to_string(),
             ResolvedType::String { .. } => "string".to_string(),
@@ -919,19 +1028,28 @@ impl<'a> CsGen<'a> {
         )
     }
 
-    /// Per DDS-XTypes 7.4.3.5.4, sequences/arrays of non-primitive elements are
-    /// preceded by a DHEADER carrying the byte size of the payload. Matches
-    /// Rust `XcdrSerialize for Vec<T>` where T::IS_PRIMITIVE == false.
+    /// DDS-XTypes 7.4.3.5.3 (9)/(12): XCDR2 collections of non-primitive elements are
+    /// framed by a DHEADER. Matches Rust `XcdrSerialize` where `T::IS_PRIMITIVE == false`
+    /// (enums and bitmasks included).
     fn is_non_primitive_element(element: &ResolvedType) -> bool {
         matches!(
             element,
             ResolvedType::String { .. }
                 | ResolvedType::WString { .. }
                 | ResolvedType::Struct(_)
+                | ResolvedType::Enum(_)
+                | ResolvedType::Bitmask(_)
                 | ResolvedType::Sequence { .. }
                 | ResolvedType::Array { .. }
                 | ResolvedType::Map { .. }
         )
+    }
+
+    /// Octet elements are written byte-by-byte with no alignment, so a whole
+    /// octet collection can go through the bulk `WriteBytes`/`ReadBytes` path
+    /// with an identical wire format.
+    fn is_octet_element(element: &ResolvedType) -> bool {
+        matches!(element, ResolvedType::U8 | ResolvedType::UInt8)
     }
 
     fn default_value(&self, ty: &ResolvedType) -> String {
@@ -943,6 +1061,7 @@ impl<'a> CsGen<'a> {
             ResolvedType::I64 | ResolvedType::U64 => "0".to_string(),
             ResolvedType::F32 => "0.0f".to_string(),
             ResolvedType::F64 => "0.0".to_string(),
+            ResolvedType::F128 => "default(Float128)".to_string(),
             ResolvedType::Char => "'\\0'".to_string(),
             ResolvedType::WChar => "'\\0'".to_string(),
             ResolvedType::String { .. } => "\"\"".to_string(),
@@ -986,8 +1105,11 @@ impl<'a> CsGen<'a> {
         self.line("public byte[] SerializeCdr() => SerializeCdr(false);");
         self.line("");
 
-        // SerializeCdr(bool xcdr2) - actual implementation
-        self.line("public byte[] SerializeCdr(bool xcdr2)");
+        self.line("public byte[] SerializeCdr(bool xcdr2) => SerializeCdrWriter(xcdr2).ToBytes();");
+        self.line("");
+
+        // SerializeCdrWriter - actual implementation; DataWriter reads its buffer without ToBytes
+        self.line("public CdrWriter SerializeCdrWriter(bool xcdr2)");
         self.line("{");
         self.indent += 1;
         self.line("var w = new CdrWriter(TypeExtensibility, xcdr2: xcdr2);");
@@ -1024,7 +1146,7 @@ impl<'a> CsGen<'a> {
             }
         }
 
-        self.line("return w.ToBytes();");
+        self.line("return w;");
         self.indent -= 1;
         self.line("}");
     }
@@ -1044,6 +1166,7 @@ impl<'a> CsGen<'a> {
             ResolvedType::U64 => self.line(&format!("w.WriteU64({});", accessor)),
             ResolvedType::F32 => self.line(&format!("w.WriteF32({});", accessor)),
             ResolvedType::F64 => self.line(&format!("w.WriteF64({});", accessor)),
+            ResolvedType::F128 => self.line(&format!("w.WriteF128({});", accessor)),
             ResolvedType::Char => {
                 self.line(&format!("w.WriteU8((byte){});", accessor));
             }
@@ -1067,7 +1190,17 @@ impl<'a> CsGen<'a> {
             ResolvedType::Struct(_) => {
                 self.line(&format!("{}.SerializeCdrInline(w);", accessor));
             }
+            ResolvedType::Sequence { element, .. } if Self::is_octet_element(element) => {
+                self.line(&format!("w.WriteSeqHeader((uint){}.Count);", accessor));
+                self.line(&format!("w.WriteBytes({}.ToArray());", accessor));
+            }
             ResolvedType::Sequence { element, .. } => {
+                let non_prim = Self::is_non_primitive_element(element);
+                if non_prim {
+                    self.line("{");
+                    self.indent += 1;
+                    self.line("var _seqDt = w.DheaderBegin();");
+                }
                 self.line(&format!("w.WriteSeqHeader((uint){}.Count);", accessor));
                 self.line(&format!("foreach (var _item in {})", accessor));
                 self.line("{");
@@ -1075,14 +1208,30 @@ impl<'a> CsGen<'a> {
                 self.emit_write_field(element, "_item");
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line("w.DheaderFinalize(_seqDt);");
+                    self.indent -= 1;
+                    self.line("}");
+                }
             }
             ResolvedType::Array { element, .. } => {
+                let non_prim = Self::is_non_primitive_element(element);
+                if non_prim {
+                    self.line("{");
+                    self.indent += 1;
+                    self.line("var _arrDt = w.DheaderBegin();");
+                }
                 self.line(&format!("foreach (var _item in {})", accessor));
                 self.line("{");
                 self.indent += 1;
                 self.emit_write_field(element, "_item");
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line("w.DheaderFinalize(_arrDt);");
+                    self.indent -= 1;
+                    self.line("}");
+                }
             }
             ResolvedType::Map { key, value, .. } => {
                 let non_prim =
@@ -1374,6 +1523,9 @@ impl<'a> CsGen<'a> {
             ResolvedType::F64 => {
                 self.line(&format!("{}.{} = r.ReadF64();", obj, name));
             }
+            ResolvedType::F128 => {
+                self.line(&format!("{}.{} = r.ReadF128();", obj, name));
+            }
             ResolvedType::Char => {
                 self.line(&format!("{}.{} = (char)r.ReadU8();", obj, name));
             }
@@ -1400,9 +1552,23 @@ impl<'a> CsGen<'a> {
                 let cs_name = cs_type_ref(struct_name);
                 self.line(&format!("{}.{} = {}.DeserializeCdrInline(r);", obj, name, cs_name));
             }
+            ResolvedType::Sequence { element, .. } if Self::is_octet_element(element) => {
+                let count_var = format!("_{name}Count");
+                self.line(&format!("var {} = r.ReadSeqHeader();", count_var));
+                self.line(&format!(
+                    "{}.{} = new List<byte>(r.ReadBytes((int){}));",
+                    obj, name, count_var
+                ));
+            }
             ResolvedType::Sequence { element, .. } => {
                 let count_var = format!("_{name}Count");
                 let cs_elem = Self::type_to_csharp(element);
+                let non_prim = Self::is_non_primitive_element(element);
+                let size_var = format!("_{name}SeqSize");
+                let start_var = format!("_{name}SeqStart");
+                if non_prim {
+                    self.line(&format!("var ({}, {}) = r.ReadDheader();", size_var, start_var));
+                }
                 self.line(&format!("var {} = r.ReadSeqHeader();", count_var));
                 self.line(&format!(
                     "{}.{} = new List<{}>((int){});",
@@ -1415,9 +1581,18 @@ impl<'a> CsGen<'a> {
                 self.line(&format!("{}.{}.Add(_item);", obj, name));
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line(&format!("r.ReadDheaderEnd({}, {});", size_var, start_var));
+                }
             }
             ResolvedType::Array { element, size } => {
                 let cs_elem = Self::type_to_csharp(element);
+                let non_prim = Self::is_non_primitive_element(element);
+                let size_var = format!("_{name}ArrSize");
+                let start_var = format!("_{name}ArrStart");
+                if non_prim {
+                    self.line(&format!("var ({}, {}) = r.ReadDheader();", size_var, start_var));
+                }
                 self.line(&format!("{}.{} = new {}[{}];", obj, name, cs_elem, size));
                 self.line(&format!("for (var _i = 0; _i < {}; _i++)", size));
                 self.line("{");
@@ -1426,6 +1601,9 @@ impl<'a> CsGen<'a> {
                 self.line(&format!("{}.{}[_i] = _item;", obj, name));
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line(&format!("r.ReadDheaderEnd({}, {});", size_var, start_var));
+                }
             }
             ResolvedType::Map { key, value, .. } => {
                 let count_var = format!("_{name}Count");
@@ -1494,6 +1672,9 @@ impl<'a> CsGen<'a> {
             ResolvedType::F64 => {
                 self.line(&format!("var {} = r.ReadF64();", var_name));
             }
+            ResolvedType::F128 => {
+                self.line(&format!("var {} = r.ReadF128();", var_name));
+            }
             ResolvedType::Char => {
                 self.line(&format!("var {} = (char)r.ReadU8();", var_name));
             }
@@ -1520,9 +1701,23 @@ impl<'a> CsGen<'a> {
                 let cs_name = cs_type_ref(struct_name);
                 self.line(&format!("var {} = {}.DeserializeCdrInline(r);", var_name, cs_name));
             }
+            ResolvedType::Sequence { element, .. } if Self::is_octet_element(element) => {
+                let count_var = format!("{var_name}Count");
+                self.line(&format!("var {} = r.ReadSeqHeader();", count_var));
+                self.line(&format!(
+                    "var {} = new List<byte>(r.ReadBytes((int){}));",
+                    var_name, count_var
+                ));
+            }
             ResolvedType::Sequence { element, .. } => {
                 let count_var = format!("{var_name}Count");
                 let cs_elem = Self::type_to_csharp(element);
+                let non_prim = Self::is_non_primitive_element(element);
+                let size_var = format!("{var_name}SeqSize");
+                let start_var = format!("{var_name}SeqStart");
+                if non_prim {
+                    self.line(&format!("var ({}, {}) = r.ReadDheader();", size_var, start_var));
+                }
                 self.line(&format!("var {} = r.ReadSeqHeader();", count_var));
                 self.line(&format!(
                     "var {} = new List<{}>((int){});",
@@ -1535,9 +1730,18 @@ impl<'a> CsGen<'a> {
                 self.line(&format!("{}.Add(_inner);", var_name));
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line(&format!("r.ReadDheaderEnd({}, {});", size_var, start_var));
+                }
             }
             ResolvedType::Array { element, size } => {
                 let cs_elem = Self::type_to_csharp(element);
+                let non_prim = Self::is_non_primitive_element(element);
+                let size_var = format!("{var_name}ArrSize");
+                let start_var = format!("{var_name}ArrStart");
+                if non_prim {
+                    self.line(&format!("var ({}, {}) = r.ReadDheader();", size_var, start_var));
+                }
                 self.line(&format!("var {} = new {}[{}];", var_name, cs_elem, size));
                 self.line(&format!("for (var _j = 0; _j < {}; _j++)", size));
                 self.line("{");
@@ -1546,6 +1750,9 @@ impl<'a> CsGen<'a> {
                 self.line(&format!("{}[_j] = _inner;", var_name));
                 self.indent -= 1;
                 self.line("}");
+                if non_prim {
+                    self.line(&format!("r.ReadDheaderEnd({}, {});", size_var, start_var));
+                }
             }
             ResolvedType::Map { key, value, .. } => {
                 let count_var = format!("{var_name}Count");
@@ -1601,6 +1808,18 @@ impl<'a> CsGen<'a> {
     fn find_enum(&self, name: &str) -> Option<&ResolvedEnum> {
         let simple = name.rsplit("::").next().unwrap_or(name);
         self.model.enums.iter().chain(self.model.imported.enums.iter()).find(|e| e.name == simple)
+    }
+
+    /// Locate a union declared in this file by leaf name.
+    fn find_union(&self, name: &str) -> Option<&ResolvedUnion> {
+        let simple = name.rsplit("::").next().unwrap_or(name);
+        self.model.unions.iter().find(|u| u.name == simple)
+    }
+
+    /// Locate a bitset declared in this file by leaf name.
+    fn find_bitset(&self, name: &str) -> Option<&ResolvedBitset> {
+        let simple = name.rsplit("::").next().unwrap_or(name);
+        self.model.bitsets.iter().find(|b| b.name == simple)
     }
 
     // ---- Helpers ----
@@ -1666,6 +1885,31 @@ mod tests {
     }
 
     #[test]
+    fn test_type_info_metadata_for_external_nested_struct() {
+        let defs = parse_idl(
+            r#"
+            @final
+            struct Inner {
+                long v;
+            };
+            @final
+            struct Outer {
+                @key long id;
+                @external Inner ext;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Outer.idl", &CSharpOptions::default());
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("nested", "ext", typeof(Inner), 8),"#),
+            "{}",
+            code
+        );
+    }
+
+    #[test]
     fn test_type_info_metadata_for_nested_struct_key() {
         let defs = parse_idl(
             r#"
@@ -1727,18 +1971,197 @@ mod tests {
         );
     }
 
+    /// `sequence<octet>` keeps its `List<byte>` API but (de)serializes through the
+    /// bulk byte path instead of a per-element loop; other sequences keep the loop.
+    #[test]
+    fn test_octet_sequence_uses_bulk_bytes() {
+        let defs = parse_idl(
+            r#"
+            struct Blob {
+                sequence<octet> data;
+                sequence<sequence<octet> > chunks;
+                sequence<long> values;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Blob.idl", &CSharpOptions::default());
+        assert!(code.contains("public List<byte> Data"), "{}", code);
+        assert!(code.contains("w.WriteBytes(Data.ToArray());"), "{}", code);
+        assert!(code.contains("new List<byte>(r.ReadBytes((int)_DataCount));"), "{}", code);
+        assert!(code.contains("w.WriteBytes(_item.ToArray());"), "{}", code);
+        assert!(
+            code.contains("var _item = new List<byte>(r.ReadBytes((int)_itemCount));"),
+            "{}",
+            code
+        );
+        assert!(code.contains("w.WriteI32(_item);"), "{}", code);
+        assert!(!code.contains("w.WriteU8(_item);"), "{}", code);
+    }
+
     #[test]
     fn test_type_info_metadata_omitted_for_unsupported_members() {
         let defs = parse_idl(
             r#"
-            struct Widget { map<long, long> m; long x; };
+            enum Kind { A, B };
+            struct Widget { map<Kind, long> m; long x; };
             "#,
         )
         .unwrap();
         let model = resolve(defs).unwrap();
         let code = generate(&model, "Widget.idl", &CSharpOptions::default());
-        // Widget has a map member -> not advertisable -> advertisement metadata omitted.
+        // An enum-keyed map has no scalar key kind -> not advertisable -> metadata omitted.
         assert!(!code.contains("DdsTypeInfoFields"), "{}", code);
+    }
+
+    #[test]
+    fn test_type_info_metadata_for_map_members() {
+        let defs = parse_idl(
+            r#"
+            @final
+            struct Value { long code; };
+            @final
+            struct Table {
+                @key long id;
+                map<string, long> counts;
+                map<long, Value> values;
+                map<string<8>, double, 10> bounded;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Table.idl", &CSharpOptions::default());
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("map", "counts", 13, 0u, 5, 0u, 0u, 0),"#),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(
+                r#"new DdsTypeInfoField("map_nested", "values", 5, 0u, typeof(Value), 0u, 0),"#
+            ),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("map", "bounded", 13, 8u, 12, 0u, 10u, 0),"#),
+            "{}",
+            code
+        );
+    }
+
+    #[test]
+    fn test_type_info_metadata_for_bitmask_members() {
+        let defs = parse_idl(
+            r#"
+            @bit_bound(8)
+            bitmask Perm { READ, WRITE, @position(5) EXEC };
+            struct Holder { @key long id; Perm p; sequence<Perm> ps; };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Holder.idl", &CSharpOptions::default());
+        assert!(code.contains(r#"[DdsBitmask("Perm", 8)]"#), "{}", code);
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("nested", "p", typeof(Perm), 0),"#),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("seq_nested", "ps", typeof(Perm), 0u, 0),"#),
+            "{}",
+            code
+        );
+    }
+
+    #[test]
+    fn test_type_info_metadata_for_bitset() {
+        let defs = parse_idl(
+            r#"
+            bitset Small { bitfield<1> flag; bitfield<3> mode; };
+            bitset Wide { bitfield<12> a; bitfield<20> b; };
+            struct Holder { @key long id; Small s; Wide w; };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Holder.idl", &CSharpOptions::default());
+        assert!(code.contains("[DdsType(\"Small\", 0, false)]\n    [DdsBitset]"), "{}", code);
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("bitfield", "flag", 1, 1u, 0),"#),
+            "{}",
+            code
+        );
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("bitfield", "mode", 1, 3u, 0),"#),
+            "{}",
+            code
+        );
+        assert!(code.contains(r#"new DdsTypeInfoField("bitfield", "a", 8, 12u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("bitfield", "b", 9, 20u, 0),"#), "{}", code);
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("nested", "s", typeof(Small), 0),"#),
+            "{}",
+            code
+        );
+    }
+
+    #[test]
+    fn test_type_info_metadata_for_union() {
+        let defs = parse_idl(
+            r#"
+            @final
+            struct Inner { long x; };
+            union Choice switch (long) {
+                case 0:
+                case 1:
+                    long num;
+                case 2:
+                    string<16> text;
+                case 3:
+                    Inner inner;
+                default:
+                    octet other;
+            };
+            union Flag switch (boolean) {
+                case TRUE: long yes;
+                case FALSE: string no;
+            };
+            @final
+            struct Holder {
+                @key long id;
+                Choice choice;
+                Flag flag;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "Holder.idl", &CSharpOptions::default());
+        assert!(code.contains("[DdsType(\"Choice\", 1, false)]\n    [DdsUnion(5)]"), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("field", "Num", 5, 0u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "Num", 0, 0u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "Num", 1, 0u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("string", "Text", 0, 16u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "Text", 2, 0u, 0),"#), "{}", code);
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("nested", "Inner", typeof(Inner), 0),"#),
+            "{}",
+            code
+        );
+        assert!(code.contains(r#"new DdsTypeInfoField("field", "Other", 1, 0u, 16),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "Other", -1, 0u, 0),"#), "{}", code);
+        assert!(code.contains("[DdsType(\"Flag\", 1, false)]\n    [DdsUnion(1)]"), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "Yes", 1, 0u, 0),"#), "{}", code);
+        assert!(code.contains(r#"new DdsTypeInfoField("label", "No", 0, 0u, 0),"#), "{}", code);
+        assert!(
+            code.contains(r#"new DdsTypeInfoField("nested", "choice", typeof(Choice), 0),"#),
+            "{}",
+            code
+        );
     }
 
     #[test]

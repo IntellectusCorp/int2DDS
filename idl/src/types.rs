@@ -1,4 +1,5 @@
-/// Internal representation (IR) for resolved IDL types.
+//! Internal representation (IR) for resolved IDL types.
+
 use std::collections::{HashMap, HashSet};
 
 /// Fully resolved type information.
@@ -20,6 +21,8 @@ pub enum ResolvedType {
     U64,
     F32,
     F64,
+    /// IDL `long double`, carried as binary128 bits in every target language.
+    F128,
     Char,
     WChar,
     String {
@@ -79,6 +82,8 @@ pub struct ResolvedStruct {
     pub autoid: Option<AutoIdKind>,
     pub base_type: Option<String>,
     pub members: Vec<ResolvedMember>,
+    /// Leading `@name(...)` marker lines, emitted verbatim by the generators; empty by default.
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +97,8 @@ pub struct ResolvedMember {
     pub is_external: bool,
     pub default_value: Option<ConstValue>,
     pub hashid: Option<Option<String>>,
+    /// Leading `@name(...)` marker lines, emitted verbatim by the generators; empty by default.
+    pub comments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

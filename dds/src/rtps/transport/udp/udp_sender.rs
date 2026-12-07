@@ -3,11 +3,10 @@
 
 use crate::rtps::{
     common::locator::MULTICAST_IP,
-    transport::{port_manager::PortManager, UdpConfig},
+    transport::{port_manager::PortManager, udp::socket_buffer::configure_send_buffer, UdpConfig},
 };
 use log::debug;
 use socket2::{Domain, Protocol, SockAddr, Socket as Socket2, Type};
-use std::env;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
@@ -15,14 +14,10 @@ use std::sync::Mutex;
 #[derive(Debug)]
 pub(crate) struct UdpSender {
     socket: Mutex<Option<Socket2>>,
+    port_manager: PortManager,
 }
 
 impl UdpSender {
-    // INT2DDS_UDP_SOCKET_BUFFER check
-    fn get_socket_buffer_size() -> Option<usize> {
-        env::var("INT2DDS_UDP_SOCKET_BUFFER").ok().and_then(|val| val.parse().ok())
-    }
-
     pub(crate) fn port(&self) -> u16 {
         self.socket
             .lock()
@@ -55,13 +50,13 @@ impl UdpSender {
         let bind_addr: Ipv4Addr = bind_ip.parse().unwrap();
         let sock_addr = SockAddr::from(SocketAddr::new(IpAddr::V4(bind_addr), 0));
         socket.bind(&sock_addr)?;
-        if let Some(size) = Self::get_socket_buffer_size() {
-            socket.set_send_buffer_size(size)?;
+        configure_send_buffer(&socket);
+
+        if let Err(e) = crate::common::enterprise_loader::extended_discovery_init(&socket) {
+            log::warn!("[udp_sender] Extended discovery init failed: {}", e);
         }
 
-        crate::common::enterprise_hooks::call_extended_discovery_init(&socket)?;
-
-        Ok(Self { socket: Mutex::new(Some(socket)) })
+        Ok(Self { socket: Mutex::new(Some(socket)), port_manager: udp_config.port_manager })
     }
 
     /// Force close the socket even when there are other Arc references.
@@ -91,16 +86,16 @@ impl UdpSender {
         let socket = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Socket is closed"))?;
-        let port = PortManager::get_discovery_traffic_multicast_port(domain_id);
+        let port = self.port_manager.calculate_discovery_traffic_multicast_port(domain_id)?;
         let multicast_target: SocketAddr = SocketAddr::new(IpAddr::V4(MULTICAST_IP), port);
         let sock_addr = SockAddr::from(multicast_target);
 
         let result = socket.send_to(data, &sock_addr);
         debug!("UDP multicast send (domain {}): {:?}", domain_id, result);
 
-        if let Err(e) = crate::common::enterprise_hooks::call_extended_discovery_send(
-            socket, port, data, domain_id,
-        ) {
+        if let Err(e) =
+            crate::common::enterprise_loader::extended_discovery_send(socket, port, data, domain_id)
+        {
             log::warn!("[udp_sender] Extended discovery send failed: {}", e);
         }
 

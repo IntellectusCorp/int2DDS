@@ -21,9 +21,21 @@ impl std::fmt::Display for IdlParseError {
     }
 }
 
-/// Parse IDL source text into AST definitions.
+/// Parser switches that do not change the IDL grammar.
+#[derive(Debug, Clone, Default)]
+pub struct ParseOptions {
+    /// Keep the `@name(...)` marker lines leading each struct and struct member in the AST.
+    pub preserve_comments: bool,
+}
+
+/// Parse IDL source text into AST definitions, dropping comments.
 pub fn parse_idl(source: &str) -> Result<Vec<Definition>, IdlParseError> {
+    parse_idl_with(source, &ParseOptions::default())
+}
+
+/// Parse IDL source text into AST definitions with [`ParseOptions`].
+pub fn parse_idl_with(source: &str, opts: &ParseOptions) -> Result<Vec<Definition>, IdlParseError> {
     let tokens = lexer::tokenize(source).map_err(IdlParseError::Lex)?;
-    let mut parser = grammar::Parser::new(tokens);
+    let mut parser = grammar::Parser::with_options(tokens, opts);
     parser.parse().map_err(IdlParseError::Parse)
 }

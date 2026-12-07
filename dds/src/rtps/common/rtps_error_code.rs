@@ -48,6 +48,7 @@ pub enum RtpsErrorCode {
     SerializationError = 107,
     DeserializationError = 108,
     InvalidDestinationGuid = 109,
+    UnauthenticatedSource = 110,
 
     // Validation/Type
     InvalidEntityKind = 200,
@@ -73,6 +74,7 @@ pub enum RtpsErrorCode {
     PartitionIncompatible = 501,
     InternalLogicError = 502,
     TopicKindIncompatible = 503,
+    GroupSequenceNumberNotSet = 504,
 
     // Error propagated from DDS layer
     DdsError = 600,
@@ -104,6 +106,7 @@ impl RtpsErrorCode {
             107 => Some(RtpsErrorCode::SerializationError),
             108 => Some(RtpsErrorCode::DeserializationError),
             109 => Some(RtpsErrorCode::InvalidDestinationGuid),
+            110 => Some(RtpsErrorCode::UnauthenticatedSource),
 
             // Validation/Type/State
             200 => Some(RtpsErrorCode::InvalidEntityKind),
@@ -129,6 +132,7 @@ impl RtpsErrorCode {
             501 => Some(RtpsErrorCode::PartitionIncompatible),
             502 => Some(RtpsErrorCode::InternalLogicError),
             503 => Some(RtpsErrorCode::TopicKindIncompatible),
+            504 => Some(RtpsErrorCode::GroupSequenceNumberNotSet),
 
             // Resource shortage
             600 => Some(RtpsErrorCode::DdsError),
@@ -155,6 +159,7 @@ impl RtpsErrorCode {
             RtpsErrorCode::SerializationError => "Serialization Error",
             RtpsErrorCode::DeserializationError => "Deserialization Error",
             RtpsErrorCode::InvalidDestinationGuid => "Invalid Destination Guid",
+            RtpsErrorCode::UnauthenticatedSource => "Unauthenticated Source",
             RtpsErrorCode::InvalidEntityKind => "Invalid entity kind",
             RtpsErrorCode::LockError => "Failed to acquire lock",
             RtpsErrorCode::ThreadJoinError => "Failed to join thread",
@@ -168,6 +173,7 @@ impl RtpsErrorCode {
             RtpsErrorCode::PartitionIncompatible => "Partition policies are incompatible",
             RtpsErrorCode::InternalLogicError => "Internal Logic Error",
             RtpsErrorCode::TopicKindIncompatible => "TopicKind mismatch between writer and reader",
+            RtpsErrorCode::GroupSequenceNumberNotSet => "Group sequence number not set",
             RtpsErrorCode::DataReaderCacheNotSet => "DataReader cache not set",
             RtpsErrorCode::WriterCacheNotSet => "Writer Cache not set",
             RtpsErrorCode::NotInitialized => "Not Initialized",
@@ -180,7 +186,7 @@ impl RtpsErrorCode {
     }
 }
 
-/// Helper trait - handles &str, String, Option<String>
+/// Helper trait - handles `&str`, `String`, `Option<String>`
 pub trait IntoMessage {
     fn into_message(self) -> Option<String>;
 }
