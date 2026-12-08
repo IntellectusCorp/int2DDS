@@ -438,8 +438,8 @@ fn fragmented_samples_reach_every_group_member() {
     }
     wait_for_writer_match_count(&data_writer, 2);
 
-    // A fragmented sample cannot travel as one group datagram, so it falls back to a unicast
-    // send per member. Delivery has to stay complete across that switch.
+    // Each sample goes out as a DATA_FRAG burst on the group, with the heartbeat on its last
+    // fragment, so every member reassembles it from the same datagrams.
     for index in 0..3 {
         data_writer
             .write(&LargeData { index, data: vec![7; 256 * 1024] }, InstanceHandle::NIL)

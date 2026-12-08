@@ -485,13 +485,20 @@ impl MessageCreator {
     /// One DATA datagram addressed to a multicast group rather than to a participant.
     ///
     /// No INFO_DST: a group datagram has no single destination Participant, and every
-    /// receiver in the group would drop a message addressed to someone else. No
-    /// HEARTBEAT either: one shared heartbeat would draw an ACKNACK from every reader
-    /// in the group at once, so reliability is served over unicast instead. And no
-    /// ContentFilterInfo, since the readers sharing this datagram do not share a filter.
+    /// receiver in the group would drop a message addressed to someone else. A piggybacked
+    /// HEARTBEAT likewise names no reader, so it reaches every group reader matched to the
+    /// writer. No ContentFilterInfo, since the readers sharing this datagram do not share a filter.
     pub(crate) fn create_data_msg_multicast(
         cache_change: &CacheChange,
         writer_entity_id: EntityId,
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
         use_inline_qos: bool,
         send_buffer: &mut Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -506,6 +513,21 @@ impl MessageCreator {
             use_inline_qos,
             None,
         ));
+
+        if let Some((heartbeat_count, first_sn, last_sn, final_flag, liveliness_flag, group_info)) =
+            heartbeat_info
+        {
+            rtps_message.add_submessage(SubmessageCreator::create_heartbeat_submessage(
+                heartbeat_count,
+                EntityId::UNKNOWN,
+                writer_entity_id,
+                first_sn,
+                last_sn,
+                final_flag,
+                liveliness_flag,
+                group_info,
+            )?);
+        }
 
         send_buffer.clear();
         rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;
@@ -785,8 +807,8 @@ impl MessageCreator {
     }
 
     /// A DATA_FRAG for a multicast group: no INFO_DST and an unknown readerId, since the
-    /// datagram is addressed to every member at once, and no piggybacked HEARTBEAT, which each
-    /// member receives over unicast instead.
+    /// datagram is addressed to every member at once. A piggybacked HEARTBEAT is addressed the
+    /// same way.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_data_frag_msg_multicast(
         cache_change: &CacheChange,
@@ -796,6 +818,14 @@ impl MessageCreator {
         fragment_size: u16,
         sample_size: u32,
         fragment_data: &[u8],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
         timestamp: DateTime<Utc>,
         send_buffer: &mut Vec<u8>,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -825,6 +855,21 @@ impl MessageCreator {
             ),
             body: SubmessageBody::DataFrag(data_frag),
         });
+
+        if let Some((heartbeat_count, first_sn, last_sn, final_flag, liveliness_flag, group_info)) =
+            heartbeat_info
+        {
+            rtps_message.add_submessage(SubmessageCreator::create_heartbeat_submessage(
+                heartbeat_count,
+                EntityId::UNKNOWN,
+                writer_entity_id,
+                first_sn,
+                last_sn,
+                final_flag,
+                liveliness_flag,
+                group_info,
+            )?);
+        }
 
         send_buffer.clear();
         rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;

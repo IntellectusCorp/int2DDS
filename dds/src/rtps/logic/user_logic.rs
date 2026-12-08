@@ -1536,6 +1536,23 @@ impl UserLogic {
             max_message_size,
         )?);
 
+        let reliable_members: Vec<Guid> = {
+            let reader_proxies_lock = writer.reader_proxies();
+            let reader_proxies = reader_proxies_lock.lock().map_err(|_| {
+                RtpsError::new(
+                    RtpsErrorCode::LockError,
+                    "[Data] Failed to acquire reader proxies lock",
+                )
+            })?;
+            reader_proxies
+                .iter()
+                .filter(|rp| rp.is_reliable() && member_guids.contains(&rp.remote_reader_guid()))
+                .map(|rp| rp.remote_reader_guid())
+                .collect()
+        };
+        let is_piggyback_wanted = piggyback && !reliable_members.is_empty();
+        let mut is_any_heartbeat_sent = false;
+
         let mut group_sent_sn = group_start;
         while let Some(change) = history_cache.next_change_after(group_sent_sn) {
             let change_sn = change.sequence_number();
@@ -1562,7 +1579,19 @@ impl UserLogic {
                 continue;
             }
 
-            if change.is_fragmented() {
+            let heartbeat_info = match (is_piggyback_wanted, first_sn, last_sn) {
+                (true, Some(first), Some(last)) => Some((
+                    writer.heartbeat_count(),
+                    first,
+                    last,
+                    false,
+                    false,
+                    writer.create_heartbeat_group_info(history_cache, first, last),
+                )),
+                _ => None,
+            };
+
+            let is_heartbeat_sent = if change.is_fragmented() {
                 let frags_per_msg: NonZeroU32 =
                     change.fragments_per_submessage(max_message_size).into();
                 let plan = fragment_send_plan(&[(1, change.total_fragments())], frags_per_msg);
@@ -1572,26 +1601,39 @@ impl UserLogic {
                     writer.endpoint_id(),
                     group_locator,
                     &plan,
+                    heartbeat_info,
                     Utc::now(),
                     send_buffer,
-                );
+                )
             } else {
+                let carries_heartbeat = heartbeat_info.is_some();
                 match MessageCreator::create_data_msg_multicast(
                     &change,
                     writer.endpoint_id(),
+                    heartbeat_info,
                     true, // Use inline QoS (default)
                     send_buffer,
                 ) {
-                    Ok(()) => {
-                        if let Err(e) = self.send_rtps_message_to_locators(
-                            std::slice::from_ref(group_locator),
-                            send_buffer,
-                        ) {
+                    Ok(()) => match self.send_rtps_message_to_locators(
+                        std::slice::from_ref(group_locator),
+                        send_buffer,
+                    ) {
+                        Ok(_) => carries_heartbeat,
+                        Err(e) => {
                             warn!("[Data] Failed to send multicast DATA message: {:?}", e);
+                            false
                         }
+                    },
+                    Err(e) => {
+                        warn!("[Data] Failed to create multicast DATA message: {}", e);
+                        false
                     }
-                    Err(e) => warn!("[Data] Failed to create multicast DATA message: {}", e),
                 }
+            };
+
+            if is_heartbeat_sent {
+                writer.increase_heartbeat_count();
+                is_any_heartbeat_sent = true;
             }
 
             group_sent_sn = change_sn;
@@ -1599,8 +1641,8 @@ impl UserLogic {
 
         self.advance_group_highest_sent_change_sn(writer, member_guids, group_sent_sn)?;
 
-        if group_sent_sn > group_start {
-            self.send_group_heartbeats(writer, history_cache, member_guids, windows)?;
+        if is_any_heartbeat_sent {
+            readers_with_sent_data.extend(reliable_members);
         }
 
         Ok(readers_with_sent_data)
@@ -1679,85 +1721,6 @@ impl UserLogic {
         {
             if reader_proxy.highest_sent_change_sn() < sent_sn {
                 reader_proxy.set_highest_sent_change_sn(sent_sn);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// A multicast DATA carries no HEARTBEAT, so each reliable member is told over
-    /// unicast what the writer now holds.
-    /// One unicast HEARTBEAT per reliable member after a group burst.
-    ///
-    /// The multicast datagrams reserved no heartbeat room, so each member is charged its own
-    /// heartbeat datagram here, once per locator it is written to.
-    fn send_group_heartbeats(
-        &self,
-        writer: &StatefulWriter,
-        history_cache: &WriterHistoryCache,
-        member_guids: &[Guid],
-        windows: &mut SendWindows,
-    ) -> RtpsResult<()> {
-        // Built under the lock but sent outside it, so no send runs while reader_proxies is held.
-        let heartbeats: Vec<(GuidPrefix, Vec<Locator>, Arc<Vec<u8>>)> = {
-            let reader_proxies_lock = writer.reader_proxies();
-            let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
-                RtpsError::new(
-                    RtpsErrorCode::LockError,
-                    "[Data] Failed to acquire reader proxies lock",
-                )
-            })?;
-
-            let highest_sn = history_cache.highest_sn();
-            let first_sn = history_cache.get_seq_num_min().unwrap_or(highest_sn + 1);
-            let last_sn = history_cache.get_seq_num_max().unwrap_or(highest_sn);
-
-            let mut heartbeats = Vec::new();
-            for reader_proxy in reader_proxies
-                .iter_mut()
-                .filter(|rp| rp.is_reliable() && member_guids.contains(&rp.remote_reader_guid()))
-            {
-                let Ok(buffer) = MessageCreator::create_heartbeat_message(
-                    writer.guid().prefix(),
-                    reader_proxy.remote_reader_guid().prefix(),
-                    writer.heartbeat_count(),
-                    reader_proxy.remote_group_entity_id(),
-                    writer.endpoint_id(),
-                    first_sn,
-                    last_sn,
-                    false,
-                    false,
-                    writer.create_heartbeat_group_info(history_cache, first_sn, last_sn),
-                ) else {
-                    warn!("[Data] Failed to build HEARTBEAT for a multicast group member");
-                    continue;
-                };
-
-                writer.increase_heartbeat_count();
-                if !reader_proxy.is_first_hb_sent() {
-                    reader_proxy.set_first_hb_sent();
-                }
-
-                heartbeats.push((
-                    reader_proxy.remote_reader_guid().prefix(),
-                    reader_proxy.unicast_locator_list().to_vec(),
-                    buffer,
-                ));
-            }
-
-            heartbeats
-        };
-
-        for (dst_prefix, locators, buffer) in heartbeats {
-            if windows.is_enabled {
-                windows.charge(
-                    dst_prefix,
-                    (buffer.len() + UDP_IP_HEADER_BYTES).saturating_mul(locators.len()),
-                    true,
-                );
-            }
-            if let Err(e) = self.send_rtps_message_to_locators(locators.iter(), &buffer) {
-                warn!("[Data] Failed to send HEARTBEAT to a multicast group member: {:?}", e);
             }
         }
 
@@ -2262,6 +2225,7 @@ impl UserLogic {
                 writer_entity_id,
                 group_locator,
                 &plan,
+                None,
                 Utc::now(),
                 &mut send_buffer,
             );
@@ -2269,6 +2233,7 @@ impl UserLogic {
             match MessageCreator::create_data_msg_multicast(
                 change,
                 writer_entity_id,
+                None,
                 true, // Use inline QoS (default)
                 &mut send_buffer,
             ) {
@@ -2468,25 +2433,36 @@ impl UserLogic {
         false
     }
 
-    /// Send the planned fragment runs of one change to a multicast group, one datagram per run.
-    /// Returns whether every planned datagram went out; a run that cannot be built or sent is
-    /// skipped, and the members ask for it off the heartbeat that follows the burst.
+    /// Send the planned fragment runs of one change to a multicast group, one datagram per run,
+    /// with `heartbeat_info` riding the run marked last. Returns whether that heartbeat went
+    /// out; a run that cannot be built or sent is skipped and repaired off a later heartbeat.
+    #[allow(clippy::too_many_arguments)]
     fn send_data_frag_to_group(
         &self,
         change: &CacheChange,
         writer_id: EntityId,
         group_locator: &Locator,
         plan: &[(u32, u32, bool)],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
         timestamp: DateTime<Utc>,
         send_buffer: &mut Vec<u8>,
     ) -> bool {
-        let mut all_sent = true;
-        for &(fragment_num, count, _) in plan {
+        let mut is_heartbeat_sent = false;
+        for &(fragment_num, count, is_last) in plan {
             let Some(fragment_data) = change.get_fragment_range_data(fragment_num, count as u16)
             else {
-                all_sent = false;
                 continue;
             };
+
+            let run_heartbeat = if is_last { heartbeat_info.clone() } else { None };
+            let carries_heartbeat = run_heartbeat.is_some();
 
             if let Err(e) = MessageCreator::create_data_frag_msg_multicast(
                 change,
@@ -2496,22 +2472,22 @@ impl UserLogic {
                 change.fragment_size() as u16,
                 change.data_value().len() as u32,
                 fragment_data,
+                run_heartbeat,
                 timestamp,
                 send_buffer,
             ) {
                 warn!("[Data] Failed to create multicast DATA_FRAG message: {}", e);
-                all_sent = false;
                 continue;
             }
 
-            if let Err(e) =
-                self.send_rtps_message_to_locators(std::slice::from_ref(group_locator), send_buffer)
+            match self
+                .send_rtps_message_to_locators(std::slice::from_ref(group_locator), send_buffer)
             {
-                warn!("[Data] Failed to send multicast DATA_FRAG message: {:?}", e);
-                all_sent = false;
+                Ok(_) => is_heartbeat_sent |= carries_heartbeat,
+                Err(e) => warn!("[Data] Failed to send multicast DATA_FRAG message: {:?}", e),
             }
         }
-        all_sent
+        is_heartbeat_sent
     }
 
     // Sending heartbeat message to all matched reader proxies of the given writer
@@ -7771,6 +7747,200 @@ mod tests {
             fixture.with_proxy(&fixture.unicast_only, |proxy| proxy.expected_sn()),
             SequenceNumber::UNKNOWN,
             "a reader that does not listen on the group must not act on its heartbeat"
+        );
+    }
+
+    /// A writer whose matched readers all listen on one group, one remote participant per
+    /// reader so each also has a unicast locator of its own. `reliabilities[i]` is reader i's
+    /// reliability.
+    #[allow(clippy::type_complexity)]
+    fn group_writer(
+        reliabilities: &[bool],
+        disable_piggyback_heartbeat: bool,
+    ) -> (Arc<Participant>, UserLogic, Arc<DatagramRecorder>, Arc<StatefulWriter>, Locator, Vec<Guid>)
+    {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let recorder = Arc::new(DatagramRecorder::default());
+        let transport: Arc<dyn TransportPlugin> = recorder.clone();
+        let user_logic = UserLogic::new(participant.clone(), transport);
+        participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+        let writer_entity_id =
+            EntityId::new([0x30, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        let writer_qos = crate::publication::qos::DataWriterQos {
+            writer_reliability_extension:
+                crate::infrastructure::qos_policy::WriterReliabilityExtensionQosPolicy {
+                    disable_piggyback_heartbeat,
+                    ..crate::infrastructure::qos_policy::WriterReliabilityExtensionQosPolicy::DEFAULT
+                },
+            ..Default::default()
+        };
+        let topic_data = PublicationBuiltinTopicData::new(
+            &writer_qos,
+            &crate::publication::qos::PublisherQos::default(),
+            &crate::topic::qos::TopicQos::default(),
+        );
+        let writer = Arc::new(StatefulWriter::new(
+            Guid::new(participant.guid().prefix(), writer_entity_id),
+            Vec::new(),
+            Vec::new(),
+            ReliabilityQosPolicyKind::Reliable,
+            TopicKind::NoKey,
+            writer_entity_id,
+            -1,
+            None,
+            topic_data,
+            Weak::new(),
+        ));
+
+        let group = Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(239, 255, 0, 31), 29151);
+        let mut reader_guids = Vec::new();
+        for (index, &is_reliable) in reliabilities.iter().enumerate() {
+            let mut reader_qos = DataReaderQos::default();
+            reader_qos.reliability.kind = if is_reliable {
+                ReliabilityQosPolicyKind::Reliable
+            } else {
+                ReliabilityQosPolicyKind::BestEffort
+            };
+            let mut subscription = SubscriptionBuiltinTopicData::new(
+                &reader_qos,
+                &SubscriberQos::default(),
+                &TopicQos::default(),
+            );
+            subscription.add_multicast_locator(group.clone());
+
+            let reader_guid = Guid::new(
+                [0xE0 + index as u8; 12],
+                EntityId::new([0x40, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY),
+            );
+            writer.matched_reader_add(ReaderProxy::new(
+                reader_guid,
+                EntityId::UNKNOWN,
+                vec![Locator::from_ip(Ipv4Addr::new(127, 0, 0, index as u8 + 1), 7411)],
+                Vec::new(),
+                SequenceNumber::new(0, 0),
+                SequenceNumber::new(0, 0),
+                false,
+                true,
+                subscription,
+                SequenceNumber::new(0, 0),
+            ));
+            reader_guids.push(reader_guid);
+        }
+
+        participant.add_writer("group_writer_topic", writer.clone()).unwrap();
+        (participant, user_logic, recorder, writer, group, reader_guids)
+    }
+
+    fn stage_small_sample(writer: &Arc<StatefulWriter>, n: u32) {
+        let change = CacheChange::new(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            SequenceNumber::new(0, n),
+            vec![0x5A; 64],
+            None,
+        );
+        writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .add_change(Arc::new(change), writer.as_ref())
+            .unwrap();
+    }
+
+    fn is_first_heartbeat_sent(writer: &StatefulWriter, reader_guid: Guid) -> bool {
+        let proxies = writer.reader_proxies();
+        let guard = proxies.lock().unwrap();
+        guard
+            .iter()
+            .find(|proxy| proxy.remote_reader_guid() == reader_guid)
+            .expect("the reader is matched")
+            .is_first_hb_sent()
+    }
+
+    /// The group datagram itself carries the heartbeat, so the members need no unicast one.
+    #[test]
+    fn a_group_send_with_a_reliable_member_piggybacks_its_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, readers) =
+            group_writer(&[true, false], false);
+        stage_small_sample(&writer, 1);
+        let count_before = writer.heartbeat_count();
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(sent.len(), 1, "one sample to one group is one datagram: {sent:?}");
+        assert_eq!(sent[0].locator, group, "the sample went somewhere other than the group");
+        assert!(sent[0].carries_heartbeat, "the group DATA did not carry the heartbeat");
+        assert_eq!(sent[0].heartbeat_first_sn, Some(1));
+        assert_eq!(sent[0].heartbeat_last_sn, Some(1));
+        assert_eq!(
+            writer.heartbeat_count(),
+            count_before + 1,
+            "one heartbeat sent, one count used"
+        );
+        assert!(
+            is_first_heartbeat_sent(&writer, readers[0]),
+            "the reliable member was told nothing about the heartbeat it was sent"
+        );
+        assert!(
+            !is_first_heartbeat_sent(&writer, readers[1]),
+            "a best-effort member does not take part in the heartbeat exchange"
+        );
+    }
+
+    #[test]
+    fn a_group_send_with_only_best_effort_members_carries_no_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, _) =
+            group_writer(&[false, false], false);
+        stage_small_sample(&writer, 1);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(sent.len(), 1, "one sample to one group is one datagram: {sent:?}");
+        assert_eq!(sent[0].locator, group);
+        assert!(!sent[0].carries_heartbeat, "no member would answer this heartbeat");
+    }
+
+    /// With piggybacking disabled the group, like a unicast reader, waits for the periodic
+    /// heartbeat.
+    #[test]
+    fn a_group_send_with_piggyback_disabled_carries_no_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, readers) =
+            group_writer(&[true, true], true);
+        stage_small_sample(&writer, 1);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(
+            sent.len(),
+            1,
+            "a unicast heartbeat went out alongside the group DATA: {sent:?}"
+        );
+        assert_eq!(sent[0].locator, group);
+        assert!(!sent[0].carries_heartbeat, "the writer disabled piggybacked heartbeats");
+        assert!(!is_first_heartbeat_sent(&writer, readers[0]));
+    }
+
+    #[test]
+    fn a_fragmented_group_send_carries_the_heartbeat_on_its_last_fragment_only() {
+        let (_participant, user_logic, recorder, writer, group, _) =
+            group_writer(&[true, true], false);
+        stage_fragmented_sample(&writer, 200 * 1024);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert!(sent.len() > 1, "the sample did not span several datagrams: {sent:?}");
+        assert!(
+            sent.iter().all(|datagram| datagram.locator == group),
+            "a datagram left the group, so a member was served over unicast: {sent:?}"
+        );
+        assert_datagrams_tile(&sent, "group burst");
+        let heartbeats = sent.iter().filter(|datagram| datagram.carries_heartbeat).count();
+        assert_eq!(heartbeats, 1, "{heartbeats} heartbeats in one burst, expected one");
+        assert!(
+            sent.last().unwrap().carries_heartbeat,
+            "the heartbeat did not ride the last fragment"
         );
     }
 
