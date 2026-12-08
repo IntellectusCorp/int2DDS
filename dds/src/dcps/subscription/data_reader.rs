@@ -663,22 +663,16 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let instance_info = self.get_instance_infos()?;
-
-        if let Some(info) = instance_info.get(&handle) {
-            let key = info.key.clone();
-            if key.is_empty() {
-                return Err(DdsError::Error("Unknow Key".to_string()));
-            }
-            let key = self.type_support.deserialize_key(&key)?;
-            let result = key
-                .downcast::<Foo>()
-                .map(|boxed| *boxed)
-                .map_err(|_| DdsError::Error("Type downcast failed".to_string()))?;
-            Ok(result)
-        } else {
-            Err(DdsError::BadParameter)
+        let key = self.instance_key(handle)?.ok_or(DdsError::BadParameter)?;
+        if key.is_empty() {
+            return Err(DdsError::Error("Unknow Key".to_string()));
         }
+        let key = self.type_support.deserialize_key(&key)?;
+        let result = key
+            .downcast::<Foo>()
+            .map(|boxed| *boxed)
+            .map_err(|_| DdsError::Error("Type downcast failed".to_string()))?;
+        Ok(result)
     }
 
     /// Get the raw serialized key bytes for a given instance handle.
@@ -696,15 +690,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let instance_info = self.get_instance_infos()?;
-        if let Some(info) = instance_info.get(&handle) {
-            if info.key.is_empty() {
-                return Err(DdsError::Error("Unknown Key".to_string()));
-            }
-            Ok(info.key.clone())
-        } else {
-            Err(DdsError::BadParameter)
+        let key = self.instance_key(handle)?.ok_or(DdsError::BadParameter)?;
+        if key.is_empty() {
+            return Err(DdsError::Error("Unknown Key".to_string()));
         }
+        Ok(key)
     }
 
     /// Looks up the instance handle corresponding to a data instance.
@@ -970,6 +960,12 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
+    }
+
+    fn instance_key(&self, handle: InstanceHandle) -> DdsResult<Option<Arc<[u8]>>> {
+        let instance_infos =
+            self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        Ok(instance_infos.get(&handle).map(|info| info.key.clone()))
     }
 
     fn is_sample_read(&self, writer_guid: &Guid, seq_num: &SequenceNumber) -> DdsResult<bool> {
@@ -3460,12 +3456,11 @@ impl<Foo: DdsType> DataReader<Foo> {
                         readcondition.as_any().downcast_ref::<QueryCondition>()
                     {
                         log::debug!("Condition[{}] is QueryCondition, evaluating expression", idx);
-                        let data = self.change_to_data_sample(
-                            &change,
-                            change.instance_handle(),
-                            sample_state,
-                        )?;
-                        match query_condition.evaluate_expression(&data.data()?) {
+                        if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
+                            continue;
+                        }
+                        let data: &Foo = decode_once(&change, self.type_support.as_ref())?;
+                        match query_condition.evaluate_expression(data) {
                             Ok(true) => {
                                 log::info!(
                                     "QueryCondition[{}] triggered (expression matched)",
@@ -3494,37 +3489,6 @@ impl<Foo: DdsType> DataReader<Foo> {
         }
         // TODO: In the future, also store DeserializedKey in a map to reduce time
         Ok(())
-    }
-
-    fn change_to_data_sample(
-        &self,
-        change: &Arc<CacheChange>,
-        instance_handle: InstanceHandle,
-        sample_state: SampleStateKind,
-    ) -> DdsResult<DataSample<Foo>> {
-        // Delegate to optimized version, fetching instance_infos internally
-        self.change_to_data_sample_with_infos(change, instance_handle, sample_state, None)
-    }
-
-    /// Optimized version that accepts pre-fetched instance_infos to avoid repeated lock acquisition
-    fn change_to_data_sample_with_infos(
-        &self,
-        change: &Arc<CacheChange>,
-        instance_handle: InstanceHandle,
-        sample_state: SampleStateKind,
-        cached_instance_infos: Option<&HashMap<InstanceHandle, InstanceInfo>>,
-    ) -> DdsResult<DataSample<Foo>> {
-        let owned_instance_infos;
-        let instance_infos = match cached_instance_infos {
-            Some(infos) => infos,
-            None => {
-                owned_instance_infos = self.get_instance_infos()?;
-                &owned_instance_infos
-            }
-        };
-        let sample_info =
-            self.sample_info_with_infos(change, instance_handle, sample_state, instance_infos)?;
-        Ok(self.to_data_sample(Some(change), sample_info))
     }
 
     fn sample_info_with_infos(
@@ -3582,33 +3546,21 @@ impl<Foo: DdsType> DataReader<Foo> {
         changes: &mut [Arc<CacheChange>],
         order_by_fields: &[String],
     ) -> DdsResult<()> {
+        let field_value = |change: &CacheChange, field: &str| {
+            if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
+                return Err(DdsError::NoData);
+            }
+            decode_once::<Foo>(change, self.type_support.as_ref())?.get_field_value(field)
+        };
         changes.sort_by(|a, b| {
             // Compare sequentially for each ORDER BY field
             for field in order_by_fields {
-                // Create data samples from both changes to extract field values
-                let sample_a = match self.change_to_data_sample(
-                    a,
-                    a.instance_handle(),
-                    SampleStateKind::NOT_READ_SAMPLE_STATE,
-                ) {
-                    Ok(sample) => sample,
-                    Err(_) => continue, // Move to next field on conversion failure
-                };
-                let sample_b = match self.change_to_data_sample(
-                    b,
-                    b.instance_handle(),
-                    SampleStateKind::NOT_READ_SAMPLE_STATE,
-                ) {
-                    Ok(sample) => sample,
-                    Err(_) => continue, // Move to next field on conversion failure
-                };
-
                 // Extract field values
-                let value_a = match sample_a.data().and_then(|data| data.get_field_value(field)) {
+                let value_a = match field_value(a, field) {
                     Ok(value) => value,
                     Err(_) => continue, // Move to next field if field missing
                 };
-                let value_b = match sample_b.data().and_then(|data| data.get_field_value(field)) {
+                let value_b = match field_value(b, field) {
                     Ok(value) => value,
                     Err(_) => continue, // Move to next field if field missing
                 };
@@ -3644,9 +3596,13 @@ impl<Foo: DdsType> DataReader<Foo> {
         // pending synthetic NOT_ALIVE_NO_WRITERS notification whose cache is already empty.
         let mut handles: std::collections::HashSet<InstanceHandle> =
             self.get_available_instance_handles()?.into_iter().collect();
-        for (instance_handle, info) in self.get_instance_infos()? {
-            if info.pending_notification {
-                handles.insert(instance_handle);
+        {
+            let instance_infos =
+                self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            for (instance_handle, info) in instance_infos.iter() {
+                if info.pending_notification {
+                    handles.insert(*instance_handle);
+                }
             }
         }
 
@@ -3697,8 +3653,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         }
         let expr = cft.get_parsed_expression()?;
         let parameters = cft.get_expression_parameters()?;
-        let serialized_data = change.data_bytes();
-        let typed = match self.type_support.deserialize(&serialized_data, None) {
+        let typed = match self.type_support.deserialize(change.data_value(), None) {
             Ok(deserialized) => match deserialized.downcast::<Foo>() {
                 Ok(typed) => typed,
                 Err(_) => return Ok(true),
@@ -3772,15 +3727,11 @@ impl<Foo: DdsType> DataReader<Foo> {
             {
                 // Also check expression if QueryCondition
                 if let Some(query_condition) = condition.as_any().downcast_ref::<QueryCondition>() {
-                    let data = self.change_to_data_sample(
-                        &change,
-                        change.instance_handle(),
-                        sample_state,
-                    )?;
-                    if !data.sample_info().valid_data {
+                    if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
                         continue;
                     }
-                    if query_condition.evaluate_expression(&data.data()?).unwrap_or(false) {
+                    let data: &Foo = decode_once(&change, self.type_support.as_ref())?;
+                    if query_condition.evaluate_expression(data).unwrap_or(false) {
                         return Ok(true);
                     }
                 } else {
