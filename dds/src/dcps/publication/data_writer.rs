@@ -1993,6 +1993,16 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             }
         }
 
+        // Carry the key on the wire as a serializedKey payload (K-flag): peers without a
+        // reversible KeyHash (e.g. >16-byte string keys) need it to identify the instance.
+        let wire_key = self.key_to_wire_payload(&serialized_key, typed)?;
+        self.add_change_serialized(
+            ChangeKind::NotAliveDisposed,
+            &wire_key,
+            resolved_handle,
+            Some(timestamp.into()),
+        )?;
+
         instances
             .insert(resolved_handle, (serialized_key.clone(), timestamp, InstanceState::Disposed));
 
@@ -2003,16 +2013,6 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 monitor.cancel_instance(&resolved_handle);
             }
         }
-
-        // Carry the key on the wire as a serializedKey payload (K-flag): peers without a
-        // reversible KeyHash (e.g. >16-byte string keys) need it to identify the instance.
-        let wire_key = self.key_to_wire_payload(&serialized_key, typed)?;
-        self.add_change_serialized(
-            ChangeKind::NotAliveDisposed,
-            &wire_key,
-            resolved_handle,
-            Some(timestamp.into()),
-        )?;
 
         self.update_liveliness()?;
 
@@ -2097,6 +2097,11 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             };
 
             instance_handle = if let Some(h) = existing_handle {
+                let mut instances =
+                    self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+                if let Some((_, _, state)) = instances.get_mut(&h) {
+                    *state = InstanceState::Registered;
+                }
                 h
             } else {
                 {
