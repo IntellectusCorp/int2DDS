@@ -38,7 +38,7 @@ jobs:
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.dry_run_tag || github.ref_name }}"
           version="$(./.github/scripts/ci/check-version.sh "$tag")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          # Package filenames (nupkg/snupkg/wheel/jar) come from the static
+          # Package filenames (nupkg/snupkg/wheel/sdist) come from the static
           # version fields in Cargo.toml and pyproject.toml, and check-version.sh
           # keeps those equal to the base version with the prerelease suffix
           # stripped. Native archives, on the other hand, are named with the full
@@ -87,7 +87,7 @@ jobs:
           # manylinux_2_28 is AlmaLinux 8 (glibc 2.28) — the RHEL 8 ABI itself.
           # One artifact per arch then covers RHEL 8/9/10 and Ubuntu 20.04+.
           # java: also builds int2dds_java for the JAR. The Java loader has no slot
-          # for armhf, musl or i686.
+          # for armhf, musl, i686 or windows-gnu.
           - { triple: x86_64-unknown-linux-gnu,      dist: linux-x86_64,  runner: ubuntu-latest,    image: "quay.io/pypa/manylinux_2_28_x86_64",  pkg: dnf, max_glibc: "2.28", java: true }
           - { triple: aarch64-unknown-linux-gnu,     dist: linux-aarch64, runner: ubuntu-24.04-arm, image: "quay.io/pypa/manylinux_2_28_aarch64", pkg: dnf, max_glibc: "2.28", java: true }
           # armhf builds on debian 10 so its glibc floor is 2.28 like the other
@@ -352,6 +352,7 @@ jobs:
           - { triple: x86_64-pc-windows-msvc,  dist: windows-x86_64, java: true }
           - { triple: i686-pc-windows-msvc,    dist: windows-i686 }
           - { triple: aarch64-pc-windows-msvc, dist: windows-aarch64, java: true }
+          - { triple: x86_64-pc-windows-gnu,   dist: windows-x86_64-gnu }
     runs-on: windows-2022
     steps:
       - name: Disable Windows Defender realtime monitoring
@@ -370,8 +371,8 @@ jobs:
       - name: Build
         shell: bash
         env:
-          # Every target here is MSVC; lld-link cuts link time.
-          RUSTFLAGS: "-C linker=lld-link"
+          # MSVC targets use lld-link to cut link time. Not applied to MinGW.
+          RUSTFLAGS: ${{ endsWith(matrix.triple, '-msvc') && '-C linker=lld-link' || '' }}
         run: cargo build --release --locked --target "${{ matrix.triple }}" -p int2dds-ffi -p int2dds-idl
 
       - name: Fail if the committed cbindgen header is stale
@@ -436,8 +437,21 @@ jobs:
       - name: Fail if the committed cbindgen header is stale
         run: git diff --exit-code ffi/include/int2dds-ffi.h
 
-      # No universal2 archive: it would only be the lipo of the two archives
-      # below. Users who need a fat binary can run lipo on those.
+      - name: Create universal2 slices
+        run: |
+          set -euo pipefail
+          mkdir -p target/universal2-apple-darwin/release
+          lipo -create \
+            target/x86_64-apple-darwin/release/libint2dds_ffi.dylib \
+            target/aarch64-apple-darwin/release/libint2dds_ffi.dylib \
+            -output target/universal2-apple-darwin/release/libint2dds_ffi.dylib
+          lipo -create \
+            target/x86_64-apple-darwin/release/int2dds-idl \
+            target/aarch64-apple-darwin/release/int2dds-idl \
+            -output target/universal2-apple-darwin/release/int2dds-idl
+          echo "== universal2 slices =="
+          lipo -info target/universal2-apple-darwin/release/libint2dds_ffi.dylib
+
       - uses: actions/download-artifact@v4
         with:
           name: third-party-notices
@@ -447,6 +461,7 @@ jobs:
         run: |
           ./.github/scripts/ci/stage-native.sh x86_64-apple-darwin     macos-x86_64     "${{ needs.prepare.outputs.version }}"
           MACOSX_DEPLOYMENT_TARGET=11.0 ./.github/scripts/ci/stage-native.sh aarch64-apple-darwin macos-arm64 "${{ needs.prepare.outputs.version }}"
+          ./.github/scripts/ci/stage-native.sh universal2-apple-darwin macos-universal2 "${{ needs.prepare.outputs.version }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -458,6 +473,12 @@ jobs:
         with:
           name: native-macos-arm64
           path: dist/int2dds-*-macos-arm64.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-macos-universal2
+          path: dist/int2dds-*-macos-universal2.tar.gz
           if-no-files-found: error
 
       - name: Build the JNI library
@@ -687,6 +708,11 @@ jobs:
             ls -1 dist/wheels
             exit 1
           fi
+          # The sdist filename uses base_version for the same reason as the nupkg:
+          # python -m build names it from the static version in pyproject.toml,
+          # which is always the base version without a suffix.
+          sdist="dist/wheels/int2dds-${{ needs.prepare.outputs.base_version }}.tar.gz"
+          test -f "$sdist"
           for whl in "${whls[@]}"; do
             listing="$(unzip -l "$whl")"
             for f in LICENSE NOTICE LICENSE-THIRD-PARTY.md; do
@@ -696,6 +722,14 @@ jobs:
                 exit 1
               fi
             done
+          done
+          sdist_listing="$(tar -tzf "$sdist")"
+          for f in LICENSE NOTICE LICENSE-THIRD-PARTY.md; do
+            if ! grep -qE "^int2dds-[^/]+/$f\$" <<< "$sdist_listing"; then
+              echo "ERROR: $sdist missing $f" >&2
+              echo "$sdist_listing" >&2
+              exit 1
+            fi
           done
 
       - name: Smoke test the linux x86_64 wheel
@@ -710,7 +744,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: packages-python
-          path: dist/wheels/*.whl
+          path: |
+            dist/wheels/*.whl
+            dist/wheels/*.tar.gz
           if-no-files-found: error
 
   # One multi-release JAR for every platform. NativeLoader extracts
@@ -993,7 +1029,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ github.ref_name }}"
-          # Rerun handling: if any of the 25 asset uploads fails the job fails, but
+          # Rerun handling: if any of the 28 asset uploads fails the job fails, but
           # the draft release itself already exists. On a rerun in that state
           # `gh release create` dies with "release already exists", so upload
           # (clobbering) instead of creating when the release is already there.
@@ -1007,10 +1043,10 @@ jobs:
                 echo "## ⚠️ Prerelease package filename warning"
                 echo ""
                 echo "This release was built from the prerelease tag \`${{ needs.prepare.outputs.version }}\`."
-                echo "The 11 native archives and the dotnet-libs zip carry the full tag version in their"
-                echo "filenames, but the 10 NuGet/wheel/JAR packages use the base version from the source metadata"
+                echo "The 13 native archives, the dotnet-libs zip and the python-sdist archive carry the full tag"
+                echo "version in their filenames, but the 10 NuGet/wheel/JAR packages use the base version from the source metadata"
                 echo "(\`${{ needs.prepare.outputs.base_version }}\`) — those filenames will collide with the same packages in"
-                echo "the eventual stable release \`v${{ needs.prepare.outputs.base_version }}\`, so never use the NuGet/wheel/JAR"
+                echo "the eventual stable release \`v${{ needs.prepare.outputs.base_version }}\`, so never use the NuGet/wheel/sdist/JAR"
                 echo "packages from this prerelease in production."
               } >> "$notes"
             fi

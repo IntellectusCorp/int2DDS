@@ -54,8 +54,8 @@ needed on them:
 | Linux (glibc) | x86_64, aarch64 |
 | macOS | x86_64, aarch64 |
 
-The other platforms the release archives cover (Linux armhf, musl and Windows i686)
-are not bundled. On JDK 22+, extract `int2dds-<version>-<dist>` and point
+The other platforms the release archives cover (Linux armhf, musl, Windows i686 and
+`-gnu`) are not bundled. On JDK 22+, extract `int2dds-<version>-<dist>` and point
 `INT2DDS_FFI_PATH` at its `lib/` (or `bin/` on Windows) directory. Those archives do not
 contain `int2dds_java`, so on JDK 8 – 21 build it with `cargo` for the target.
 
