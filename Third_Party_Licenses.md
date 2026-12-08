@@ -7,8 +7,8 @@ components it depends on. int2DDS itself is licensed under the Apache License 2.
 ## 1. Source distributions
 
 The source repository and the source packages built from it (the `int2dds`,
-`int2dds-derive`, `int2dds-idl` and `int2dds-rpc` crates on crates.io, and the
-Python sdist) bundle no third-party code. Rust dependencies are declared in the
+`int2dds-derive`, `int2dds-idl` and `int2dds-rpc` crates on crates.io) bundle no
+third-party code. Rust dependencies are declared in the
 `Cargo.toml` files and fetched from crates.io by the consumer's own build.
 
 ## 2. Binary distributions
