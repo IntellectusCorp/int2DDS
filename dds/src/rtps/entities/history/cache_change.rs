@@ -266,6 +266,13 @@ impl CacheChange {
         self.directed_to = None;
     }
 
+    pub(crate) fn trim_for_pool(&mut self, max_capacity: usize) {
+        if !matches!(&self.data_payload, DataPayload::Owned(v) if v.capacity() <= max_capacity) {
+            self.data_payload = DataPayload::Owned(Vec::new());
+        }
+        self.decoded.clear();
+    }
+
     pub(crate) fn kind(&self) -> ChangeKind {
         self.kind
     }
