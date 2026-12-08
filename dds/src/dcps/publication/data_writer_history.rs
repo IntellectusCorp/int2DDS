@@ -57,6 +57,7 @@ pub(crate) struct DataWriterHistoryCache<Foo> {
     max_samples_per_instance: i32,
     changes: Vec<Arc<CacheChange>>,
     instance_map: Arc<Mutex<HashMap<InstanceHandle, Vec<Weak<CacheChange>>>>>, // NoKey Writer shall not use this
+    unregistered_instances: HashMap<InstanceHandle, SequenceNumber>,
     is_keep_all: bool,
     is_reliable: bool,
     // Sent samples are not retained: changes go straight to the RTPS transmit queue
@@ -238,7 +239,7 @@ impl<Foo: 'static + Clone> HistoryCache for DataWriterHistoryCache<Foo> {
     ) -> DdsResult<Option<Arc<CacheChange>>> {
         // The order of condition checks below must not be changed.
 
-        if self.has_key && self.is_max_instances_exceeded(instance_handle)? {
+        if self.has_key && !self.has_instance_slot(instance_handle)? {
             // User needs to unregister instance.
             return Err(DdsError::OutOfResources);
         }
@@ -370,6 +371,7 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
             max_samples_per_instance,
             changes: Vec::new(),
             instance_map: Arc::new(Mutex::new(HashMap::new())),
+            unregistered_instances: HashMap::new(),
             is_keep_all: history_qos.kind == HistoryQosPolicyKind::KeepAll,
             is_reliable: reliability_qos.kind == ReliabilityQosPolicyKind::Reliable,
             purge_sent_changes: reliability_qos.kind == ReliabilityQosPolicyKind::BestEffort
@@ -436,7 +438,8 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
     }
 
     pub(crate) fn register_instance(&mut self, instance_handle: InstanceHandle) -> DdsResult<()> {
-        if self.is_max_instances_exceeded(instance_handle)? {
+        self.unregistered_instances.remove(&instance_handle);
+        if !self.has_instance_slot(instance_handle)? {
             return Err(DdsError::OutOfResources);
         }
 
@@ -445,6 +448,70 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
         instance_map.entry(instance_handle).or_insert_with(Vec::new);
 
         Ok(())
+    }
+
+    pub(crate) fn unregister_instance(
+        &mut self,
+        instance_handle: InstanceHandle,
+        sequence_number: SequenceNumber,
+    ) -> DdsResult<()> {
+        if !self.has_key {
+            return Ok(());
+        }
+        self.unregistered_instances.insert(instance_handle, sequence_number);
+        self.remove_acked_unregistered_instances()
+    }
+
+    pub(crate) fn remove_acked_unregistered_instances(&mut self) -> DdsResult<()> {
+        let acked: Vec<(InstanceHandle, SequenceNumber)> = self
+            .unregistered_instances
+            .iter()
+            .filter(|(_, sequence_number)| self.is_change_acked_by_all(**sequence_number))
+            .map(|(instance_handle, sequence_number)| (*instance_handle, *sequence_number))
+            .collect();
+        for (instance_handle, sequence_number) in acked {
+            self.remove_unregistered_instance(instance_handle, sequence_number)?;
+        }
+        Ok(())
+    }
+
+    fn remove_unregistered_instance(
+        &mut self,
+        instance_handle: InstanceHandle,
+        unregister_sequence_number: SequenceNumber,
+    ) -> DdsResult<()> {
+        self.unregistered_instances.remove(&instance_handle);
+
+        let changes: Vec<Arc<CacheChange>> = {
+            let instance_map =
+                self.instance_map.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            instance_map.get(&instance_handle).map_or_else(Vec::new, |changes| {
+                changes
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .filter(|change| change.sequence_number() <= unregister_sequence_number)
+                    .collect()
+            })
+        };
+        for change in changes {
+            self.remove_change(change.clone())?;
+            self.pool.try_release(change);
+        }
+
+        let mut instance_map =
+            self.instance_map.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        if instance_map.get(&instance_handle).is_some_and(Vec::is_empty) {
+            instance_map.remove(&instance_handle);
+        }
+        Ok(())
+    }
+
+    fn has_instance_slot(&mut self, instance_handle: InstanceHandle) -> DdsResult<bool> {
+        if !self.is_max_instances_exceeded(instance_handle)? {
+            return Ok(true);
+        }
+        self.remove_acked_unregistered_instances()?;
+        Ok(!self.is_max_instances_exceeded(instance_handle)?)
     }
 
     // Removes the oldest change from all instances in reliable mode.
@@ -597,7 +664,9 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
                     |group_coherent_set| !stored_group_coherent_sets.contains(&group_coherent_set),
                 )
             })
-            .filter(|end_coherent_set| self.is_change_acked_by_all(end_coherent_set))
+            .filter(|end_coherent_set| {
+                self.is_change_acked_by_all(end_coherent_set.sequence_number())
+            })
             .cloned()
             .collect();
 
@@ -619,7 +688,7 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
 
     // True when every matched reader acknowledged the change. A best effort writer keeps no
     // reader state, so there is nothing left to acknowledge it.
-    fn is_change_acked_by_all(&self, change: &Arc<CacheChange>) -> bool {
+    fn is_change_acked_by_all(&self, sequence_number: SequenceNumber) -> bool {
         let Ok(rtps_writer) = self.get_upgraded_rtps_writer() else {
             return true;
         };
@@ -628,7 +697,7 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
             return true;
         };
 
-        stateful_writer.is_change_acked_by_all(change.sequence_number())
+        stateful_writer.is_change_acked_by_all(sequence_number)
     }
 
     // Returns the oldest acknowledged change from the given change vector.
@@ -1774,6 +1843,7 @@ mod tests {
             max_samples_per_instance: 10,
             changes: vec![],
             instance_map: Arc::new(Mutex::new(instance_map)),
+            unregistered_instances: HashMap::new(),
             is_keep_all: false,
             is_reliable: false,
             purge_sent_changes: false,
@@ -1818,6 +1888,7 @@ mod tests {
             max_samples_per_instance: 10,
             changes: vec![],
             instance_map: Arc::new(Mutex::new(instance_map)),
+            unregistered_instances: HashMap::new(),
             is_keep_all: false,
             is_reliable: false,
             purge_sent_changes: false,
