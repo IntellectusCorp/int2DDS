@@ -7,7 +7,11 @@ use crate::rtps::{
     messages::{
         header::Header,
         message_receiver::{MessageReceiver, TypedSubmessage},
-        submessages::{data::Data, data_frag::DataFrag},
+        submessage_header::SubmessageHeader,
+        submessages::{
+            data::Data, data_frag::DataFrag, gap::Gap, heartbeat::Heartbeat,
+            heartbeat_frag::HeartbeatFrag,
+        },
     },
 };
 
@@ -49,10 +53,30 @@ pub(crate) trait MulticastMessageProcessor: ParticipantAccessor {
                         &message_receiver,
                     )?;
                 }
-                // Samples are the only thing ever multicast. Everything else
-                // belongs to a conversation with one endpoint, and honouring it
-                // here would let an unaddressed datagram drive that state.
-                _ => trace!("[UserMulticast] Ignoring a non-sample submessage on a group socket"),
+                TypedSubmessage::Heartbeat(header, heartbeat) => {
+                    self.handle_multicast_heartbeat_message(
+                        &rtps_header,
+                        header,
+                        heartbeat,
+                        &message_receiver,
+                    )?;
+                }
+                TypedSubmessage::Gap(_header, gap) => {
+                    self.handle_multicast_gap_message(&rtps_header, gap, &message_receiver)?;
+                }
+                TypedSubmessage::HeartbeatFrag(_header, heartbeat_frag) => {
+                    self.handle_multicast_heartbeat_frag_message(
+                        &rtps_header,
+                        heartbeat_frag,
+                        &message_receiver,
+                    )?;
+                }
+                // A group carries what a writer sends its readers. ACKNACK and NACK_FRAG
+                // go from one reader to one writer, so on a group socket they are
+                // misaddressed and would let a datagram meant for nobody drive that state.
+                _ => trace!(
+                    "[UserMulticast] Ignoring a reader-to-writer submessage on a group socket"
+                ),
             }
         }
 
@@ -70,6 +94,28 @@ pub(crate) trait MulticastMessageProcessor: ParticipantAccessor {
         &mut self,
         rtps_header: &Header,
         data_frag: &DataFrag,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()>;
+
+    fn handle_multicast_heartbeat_message(
+        &mut self,
+        rtps_header: &Header,
+        submessage_header: &SubmessageHeader,
+        heartbeat: &Heartbeat,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()>;
+
+    fn handle_multicast_gap_message(
+        &mut self,
+        rtps_header: &Header,
+        gap: &Gap,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()>;
+
+    fn handle_multicast_heartbeat_frag_message(
+        &mut self,
+        rtps_header: &Header,
+        heartbeat_frag: &HeartbeatFrag,
         message_receiver: &MessageReceiver,
     ) -> RtpsResult<()>;
 }
