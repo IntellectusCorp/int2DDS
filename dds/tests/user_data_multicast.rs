@@ -17,7 +17,7 @@ use int2dds::{
                 DurabilityQosPolicy, DurabilityQosPolicyKind, HistoryQosPolicy,
                 HistoryQosPolicyKind, PresentationQosAccessScopeKind, PresentationQosPolicy,
                 PropertyQosPolicy, ReaderMulticastExtensionQosPolicy, ReliabilityQosPolicy,
-                ReliabilityQosPolicyKind,
+                ReliabilityQosPolicyKind, PROP_MULTICAST_ENABLED,
             },
             status::StatusMask,
         },
@@ -975,4 +975,66 @@ fn a_group_reader_on_a_transport_without_multicast_falls_back_to_unicast() {
     );
 
     cleanup(factory, vec![writer_participant, reader_participant]);
+}
+
+fn participant_qos_with_multicast_off() -> DomainParticipantQos {
+    let mut property = PropertyQosPolicy::default();
+    property.add_property(PROP_MULTICAST_ENABLED, "false", false);
+    DomainParticipantQos { property, ..Default::default() }
+}
+
+fn assert_best_effort_group_reader_gets_every_sample(
+    writer_participant_qos: DomainParticipantQos,
+    reader_participant_qos: DomainParticipantQos,
+    failure_message: &str,
+) {
+    let domain_id = next_domain_id();
+    let factory = DomainParticipantFactory::get_instance();
+    let writer_participant = factory
+        .create_participant(domain_id, writer_participant_qos, None, StatusMask::default())
+        .unwrap();
+    let reader_participant = factory
+        .create_participant(domain_id, reader_participant_qos, None, StatusMask::default())
+        .unwrap();
+
+    let data_writer =
+        create_datawriter(&writer_participant, PublisherQos::default(), best_effort_writer_qos());
+    let data_reader = create_datareader(
+        &reader_participant,
+        SubscriberQos::default(),
+        best_effort_reader_qos_on_group(GROUP_ADDRESS),
+    );
+
+    wait_until_matched(&data_reader);
+    wait_for_writer_match_count(&data_writer, 1);
+
+    for value in 1..=SAMPLE_COUNT {
+        data_writer.write(&KeyedDataType::new(1, value), InstanceHandle::NIL).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let expected: Vec<i16> = (1..=SAMPLE_COUNT).collect();
+    assert_eq!(take_values(&data_reader, expected.len()), expected, "{failure_message}");
+
+    cleanup(factory, vec![writer_participant, reader_participant]);
+}
+
+/// BestEffort has no repair, so a group the reader advertises but never joined would lose every
+/// sample. The reader must neither join nor advertise, and the writer must fall back to unicast.
+#[test]
+fn a_group_reader_whose_participant_has_multicast_off_receives_over_unicast() {
+    assert_best_effort_group_reader_gets_every_sample(
+        DomainParticipantQos::default(),
+        participant_qos_with_multicast_off(),
+        "a reader whose participant has multicast off must be served over unicast",
+    );
+}
+
+#[test]
+fn a_writer_whose_participant_has_multicast_off_serves_a_group_reader_over_unicast() {
+    assert_best_effort_group_reader_gets_every_sample(
+        participant_qos_with_multicast_off(),
+        DomainParticipantQos::default(),
+        "a writer whose participant has multicast off must serve a group reader over unicast",
+    );
 }

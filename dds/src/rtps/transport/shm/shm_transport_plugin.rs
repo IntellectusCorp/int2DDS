@@ -32,7 +32,7 @@ pub(crate) struct ShmTransportPlugin {
     domain_id: u32,
     participant_id: u32,
     working_ips: Vec<String>,
-    multicast_enabled: bool,
+    spdp_multicast_enabled: bool,
 
     // UDP listeners — discovery is always UDP
     discovery_multicast_listener: Mutex<Option<UdpListener>>,
@@ -60,8 +60,8 @@ impl ShmTransportPlugin {
         let port_manager = udp_config.port_manager;
 
         // Discovery multicast uses a shared port, so there is no per-pid collision.
-        let multicast_enabled = udp_config.multicast_enabled;
-        let discovery_mc = if multicast_enabled {
+        let spdp_multicast_enabled = udp_config.spdp_multicast_enabled;
+        let discovery_mc = if spdp_multicast_enabled {
             let discovery_mc_port =
                 port_manager.calculate_discovery_traffic_multicast_port(domain_id)?;
             Some(UdpListener::new_discovery_multicast(discovery_mc_port, &working_ips, egress_if)?)
@@ -105,7 +105,7 @@ impl ShmTransportPlugin {
             domain_id,
             participant_id,
             working_ips,
-            multicast_enabled,
+            spdp_multicast_enabled,
             discovery_multicast_listener: Mutex::new(discovery_mc),
             discovery_unicast_listener: Mutex::new(Some(discovery_uc)),
             user_unicast_listener: Mutex::new(Some(user_uc)),
@@ -149,7 +149,7 @@ impl TransportPlugin for ShmTransportPlugin {
         match target {
             SendTarget::SPDPDiscovery { initial_peers } => {
                 // UDP multicast unless turned off, plus fan-out to initial_peers.
-                if self.multicast_enabled {
+                if self.spdp_multicast_enabled {
                     let _ = self.udp_sender.send_multicast(self.domain_id, data);
                 }
                 for peer_addr in *initial_peers {

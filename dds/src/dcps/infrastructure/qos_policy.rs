@@ -893,6 +893,10 @@ pub const PROP_MULTICAST_TTL: &str = "int2dds.transport.UDPv4.multicast_ttl";
 /// Property key for the IPv4 address of the interface multicast is sent out of.
 pub const PROP_MULTICAST_INTERFACE: &str = "int2dds.transport.UDPv4.multicast_interface";
 
+/// Property key that lets the UDP transport use multicast at all (`true` | `false`). Default
+/// `true`.
+pub const PROP_MULTICAST_ENABLED: &str = "int2dds.transport.UDPv4.multicast_enabled";
+
 /// Transport selection (`udp` | `tcp` | `hybrid` | `shm`). Falls back to the
 /// `INT2DDS_TRANSPORT` env var when absent.
 pub const PROP_TRANSPORT: &str = "int2dds.transport";
@@ -928,7 +932,8 @@ pub const PROP_INITIAL_PEERS: &str = "int2dds.initial_peers";
 /// `false` stops sending SPDP to the multicast group and joining it, so only
 /// the initial peers are announced to. Default `true`. Ignored when no unicast
 /// IPv4 initial peer is configured, and on the hybrid transport. UDP and SHM only. Falls
-/// back to the `INT2DDS_INITIAL_PEERS_MULTICAST` env var when absent.
+/// back to the `INT2DDS_INITIAL_PEERS_MULTICAST` env var when absent. It governs SPDP only;
+/// [`PROP_MULTICAST_ENABLED`] turns user data multicast off as well.
 pub const PROP_INITIAL_PEERS_MULTICAST: &str = "int2dds.initial_peers.multicast";
 
 /// Whether to dial peers discovered at runtime that are NOT in `initial_peers`.
@@ -2702,9 +2707,11 @@ impl ReaderReliabilityExtensionQosPolicy {
 /// derived from the domain. Each group gets one listening socket, shared by every reader of the
 /// participant that selected it.
 ///
-/// The policy is a preference, never a hard requirement: a list with no valid address, or a
-/// transport that cannot carry multicast, leaves the reader on unicast instead of failing its
-/// creation.
+/// The policy is a preference, never a hard requirement: a list with no valid address, a transport
+/// that cannot carry multicast, or a participant with [`PROP_MULTICAST_ENABLED`] set to `false`
+/// leaves the reader on unicast instead of failing its creation. A writer likewise serves the
+/// reader over unicast when its group datagram cannot reach it: with a multicast TTL of 1, the
+/// reader needs an address on the subnet of the writer's multicast interface, or on its host.
 ///
 /// # Default
 /// - `group_address: None` - multicast reception disabled; user data is received on unicast only.

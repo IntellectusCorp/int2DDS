@@ -15,14 +15,14 @@ use std::time::Duration;
 use crate::dcps::infrastructure::qos_policy::{
     PropertyQosPolicy, PROP_ACCEPT_UNDEFINED_PEERS, PROP_DISCOVERY_MULTICAST_OFFSET,
     PROP_DISCOVERY_UNICAST_OFFSET, PROP_DOMAIN_ID_GAIN, PROP_INITIAL_PEERS,
-    PROP_INITIAL_PEERS_MULTICAST, PROP_MULTICAST_INTERFACE, PROP_MULTICAST_TTL,
-    PROP_PARTICIPANT_ID, PROP_PARTICIPANT_ID_GAIN, PROP_PORT_BASE, PROP_TCP_BIND_PORT,
-    PROP_TCP_CONNECT_TIMEOUT_MS, PROP_TCP_KEEPALIVE_INTERVAL_MS, PROP_TCP_KEEPALIVE_MAX_MISSES,
-    PROP_TCP_KEEPALIVE_TIMEOUT_MS, PROP_TCP_NODELAY, PROP_TCP_PEER_HANDSHAKE_TIMEOUT_MS,
-    PROP_TCP_PEER_SEARCH_SLOTS, PROP_TCP_PUBLIC_ADDRESS, PROP_TCP_SEND_QUEUE_BYTES,
-    PROP_TCP_SO_RCVBUF, PROP_TCP_SO_SNDBUF, PROP_TCP_TLS_HANDSHAKE_TIMEOUT_MS,
-    PROP_TCP_UNACKED_TIMEOUT_MS, PROP_TRANSPORT, PROP_USER_MULTICAST_OFFSET,
-    PROP_USER_UNICAST_OFFSET,
+    PROP_INITIAL_PEERS_MULTICAST, PROP_MULTICAST_ENABLED, PROP_MULTICAST_INTERFACE,
+    PROP_MULTICAST_TTL, PROP_PARTICIPANT_ID, PROP_PARTICIPANT_ID_GAIN, PROP_PORT_BASE,
+    PROP_TCP_BIND_PORT, PROP_TCP_CONNECT_TIMEOUT_MS, PROP_TCP_KEEPALIVE_INTERVAL_MS,
+    PROP_TCP_KEEPALIVE_MAX_MISSES, PROP_TCP_KEEPALIVE_TIMEOUT_MS, PROP_TCP_NODELAY,
+    PROP_TCP_PEER_HANDSHAKE_TIMEOUT_MS, PROP_TCP_PEER_SEARCH_SLOTS, PROP_TCP_PUBLIC_ADDRESS,
+    PROP_TCP_SEND_QUEUE_BYTES, PROP_TCP_SO_RCVBUF, PROP_TCP_SO_SNDBUF,
+    PROP_TCP_TLS_HANDSHAKE_TIMEOUT_MS, PROP_TCP_UNACKED_TIMEOUT_MS, PROP_TRANSPORT,
+    PROP_USER_MULTICAST_OFFSET, PROP_USER_UNICAST_OFFSET,
 };
 use crate::rtps::transport::peer_spec::{PeerSpec, DEFAULT_PARTICIPANTS_PER_HOST};
 use crate::rtps::transport::port_manager::PortManager;
@@ -49,6 +49,7 @@ pub(crate) struct UdpConfig {
     pub port_manager: PortManager,
     pub participant_id: Option<u32>,
     pub multicast_enabled: bool,
+    pub spdp_multicast_enabled: bool,
 }
 
 impl TransportConfig for UdpConfig {
@@ -93,13 +94,41 @@ impl TransportConfig for UdpConfig {
             }
         });
 
-        let multicast_enabled = resolve_multicast_enabled(
-            property,
-            crate::common::env::get_initial_peers_multicast(),
-            crate::common::env::get_initial_peers(),
-        );
-        Self { multicast_ttl, multicast_interface, port_manager, participant_id, multicast_enabled }
+        let multicast_enabled =
+            resolve_transport_multicast_enabled(property, crate::common::env::get_initial_peers());
+        let spdp_multicast_enabled = multicast_enabled
+            && resolve_multicast_enabled(
+                property,
+                crate::common::env::get_initial_peers_multicast(),
+                crate::common::env::get_initial_peers(),
+            );
+        Self {
+            multicast_ttl,
+            multicast_interface,
+            port_manager,
+            participant_id,
+            multicast_enabled,
+            spdp_multicast_enabled,
+        }
     }
+}
+
+/// Multicast on/off for the whole UDP transport from the property, default `true`. Turning
+/// it off is honoured even with no unicast initial peer, with a warning that discovery has no
+/// path left.
+fn resolve_transport_multicast_enabled(
+    property: &PropertyQosPolicy,
+    env_peers: Vec<SocketAddr>,
+) -> bool {
+    let enabled = prop_parse::<bool>(property, PROP_MULTICAST_ENABLED).unwrap_or(true);
+    if !enabled && !has_unicast_ipv4_initial_peer(property, env_peers) {
+        log::warn!(
+            "{} is false and no unicast IPv4 initial peer is configured, so this participant \
+             cannot discover any other participant.",
+            PROP_MULTICAST_ENABLED
+        );
+    }
+    enabled
 }
 
 /// SPDP multicast on/off: property → env → `true`. Turning it off needs at
@@ -114,13 +143,7 @@ fn resolve_multicast_enabled(
     if property_flag.or(env_flag).unwrap_or(true) {
         return true;
     }
-    let peers = match property.find_property(PROP_INITIAL_PEERS) {
-        Some(list) => crate::common::env::parse_initial_peers(list),
-        None => env_peers,
-    };
-    // The UDP sender is IPv4-only, and a group address is no peer once the group is left.
-    let has_peers =
-        peers.iter().any(|peer| matches!(peer, SocketAddr::V4(v4) if !v4.ip().is_multicast()));
+    let has_peers = has_unicast_ipv4_initial_peer(property, env_peers);
     if !has_peers {
         log::warn!(
             "{} is false but no unicast IPv4 initial peer is configured. Keeping SPDP multicast on.",
@@ -128,6 +151,16 @@ fn resolve_multicast_enabled(
         );
     }
     !has_peers
+}
+
+/// The initial peers come from the property list, else the env list.
+fn has_unicast_ipv4_initial_peer(property: &PropertyQosPolicy, env_peers: Vec<SocketAddr>) -> bool {
+    let peers = match property.find_property(PROP_INITIAL_PEERS) {
+        Some(list) => crate::common::env::parse_initial_peers(list),
+        None => env_peers,
+    };
+    // The UDP sender is IPv4-only, and a group address is no peer once the group is left.
+    peers.iter().any(|peer| matches!(peer, SocketAddr::V4(v4) if !v4.ip().is_multicast()))
 }
 
 /// TCP transport parameters — all resolved per participant.
@@ -231,6 +264,11 @@ impl TransportConfig for HybridConfig {
     fn from_property(property: &PropertyQosPolicy, domain_id: u32) -> Self {
         let udp = UdpConfig::from_property(property, domain_id);
         if !udp.multicast_enabled {
+            log::warn!(
+                "{} is ignored on the hybrid transport: it discovers peers only over UDP multicast.",
+                PROP_MULTICAST_ENABLED
+            );
+        } else if !udp.spdp_multicast_enabled {
             log::warn!(
                 "{} is ignored on the hybrid transport: it discovers peers only over UDP multicast.",
                 PROP_INITIAL_PEERS_MULTICAST
@@ -464,7 +502,48 @@ mod tests {
     fn udp_config_resolves_multicast_from_property() {
         let _env = clear_env();
         let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, "false")]);
-        assert!(!UdpConfig::from_property(&p, 0).multicast_enabled);
+        assert!(!UdpConfig::from_property(&p, 0).spdp_multicast_enabled);
+    }
+
+    #[test]
+    fn transport_multicast_is_on_by_default() {
+        assert!(resolve_transport_multicast_enabled(&PropertyQosPolicy::default(), peer()));
+    }
+
+    #[test]
+    fn transport_multicast_follows_the_property() {
+        let off = props(&[(PROP_MULTICAST_ENABLED, "false")]);
+        assert!(!resolve_transport_multicast_enabled(&off, peer()));
+
+        let on = props(&[(PROP_MULTICAST_ENABLED, "true")]);
+        assert!(resolve_transport_multicast_enabled(&on, peer()));
+    }
+
+    #[test]
+    fn transport_multicast_off_is_honoured_without_peers() {
+        let p = props(&[(PROP_MULTICAST_ENABLED, "false")]);
+        assert!(
+            !resolve_transport_multicast_enabled(&p, Vec::new()),
+            "Turning multicast off is a statement about the network, so a missing peer list \
+             only warns and does not turn it back on"
+        );
+    }
+
+    #[test]
+    fn transport_multicast_off_turns_spdp_multicast_off_too() {
+        let _env = clear_env();
+        let config = UdpConfig::from_property(&props(&[(PROP_MULTICAST_ENABLED, "false")]), 0);
+        assert!(!config.multicast_enabled);
+        assert!(!config.spdp_multicast_enabled);
+    }
+
+    #[test]
+    fn spdp_multicast_off_leaves_transport_multicast_on() {
+        let _env = clear_env();
+        let config =
+            UdpConfig::from_property(&props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, "false")]), 0);
+        assert!(config.multicast_enabled);
+        assert!(!config.spdp_multicast_enabled);
     }
 
     #[test]

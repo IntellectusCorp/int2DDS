@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 
+use crate::dcps::infrastructure::qos_policy::PROP_MULTICAST_ENABLED;
 use crate::rtps::common::locator::{Locator, LOCATOR_KIND_UDP_V4};
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::transport::port_manager::PortManager;
@@ -28,6 +29,7 @@ pub(crate) struct UdpTransportPlugin {
     multicast_if_netmask: Option<Ipv4Addr>,
     multicast_ttl: u8,
     multicast_enabled: bool,
+    spdp_multicast_enabled: bool,
     port_manager: PortManager,
 
     // Listeners created during construction, taken once during init.
@@ -78,8 +80,8 @@ impl UdpTransportPlugin {
         }
 
         // Discovery multicast uses a shared port, so there is no per-participant collision.
-        let multicast_enabled = udp_config.multicast_enabled;
-        let discovery_mc = if multicast_enabled {
+        let spdp_multicast_enabled = udp_config.spdp_multicast_enabled;
+        let discovery_mc = if spdp_multicast_enabled {
             let discovery_mc_port =
                 port_manager.calculate_discovery_traffic_multicast_port(domain_id)?;
             Some(UdpListener::new_discovery_multicast(
@@ -136,7 +138,8 @@ impl UdpTransportPlugin {
             multicast_if_ip: egress_if,
             multicast_if_netmask,
             multicast_ttl: udp_config.multicast_ttl,
-            multicast_enabled,
+            multicast_enabled: udp_config.multicast_enabled,
+            spdp_multicast_enabled,
             port_manager,
             discovery_multicast_listener: Mutex::new(discovery_mc),
             discovery_unicast_listener: Mutex::new(Some(discovery_uc)),
@@ -187,7 +190,7 @@ impl TransportPlugin for UdpTransportPlugin {
         match target {
             SendTarget::SPDPDiscovery { initial_peers } => {
                 // UDP multicast unless turned off, plus fan-out to initial_peers.
-                if self.multicast_enabled {
+                if self.spdp_multicast_enabled {
                     let _ = self.sender.send_multicast(self.domain_id, data);
                 }
                 for peer_addr in *initial_peers {
@@ -216,7 +219,7 @@ impl TransportPlugin for UdpTransportPlugin {
     }
 
     fn can_reach_group(&self, group: &Locator, reader_unicast_locators: &[Locator]) -> bool {
-        if !self.can_handle(group) {
+        if !self.multicast_enabled || !self.can_handle(group) {
             return false;
         }
         // TTL 1 keeps a group datagram on the link it leaves through; a higher TTL is taken as
@@ -246,6 +249,9 @@ impl TransportPlugin for UdpTransportPlugin {
     }
 
     fn advertised_default_multicast_locators(&self, groups: Vec<Ipv4Addr>) -> Vec<Locator> {
+        if !self.multicast_enabled {
+            return Vec::new();
+        }
         let Ok(port) = self.port_manager.calculate_user_traffic_multicast_port(self.domain_id)
         else {
             return Vec::new();
@@ -282,6 +288,12 @@ impl TransportPlugin for UdpTransportPlugin {
     }
 
     fn ensure_user_multicast_listener(&self, group: Ipv4Addr) -> io::Result<()> {
+        if !self.multicast_enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{PROP_MULTICAST_ENABLED} is false"),
+            ));
+        }
         let mut joined = self.joined_user_multicast_groups.lock().expect("lock poisoned");
         if joined.contains(&group) {
             return Ok(());
@@ -368,9 +380,9 @@ mod tests {
 
     const DOMAIN: u32 = 229;
 
-    fn config(multicast_enabled: bool) -> UdpConfig {
+    fn config(spdp_multicast_enabled: bool) -> UdpConfig {
         let mut config = UdpConfig::from_property(&PropertyQosPolicy::default(), DOMAIN);
-        config.multicast_enabled = multicast_enabled;
+        config.spdp_multicast_enabled = spdp_multicast_enabled;
         config
     }
 
@@ -385,8 +397,8 @@ mod tests {
         )
     }
 
-    fn plugin(multicast_enabled: bool) -> UdpTransportPlugin {
-        create(config(multicast_enabled)).expect("udp plugin")
+    fn plugin(spdp_multicast_enabled: bool) -> UdpTransportPlugin {
+        create(config(spdp_multicast_enabled)).expect("udp plugin")
     }
 
     fn plugin_on_host_interfaces(domain_id: u32) -> UdpTransportPlugin {
@@ -425,7 +437,7 @@ mod tests {
         create(off).expect("multicast ports are unused when multicast is off").close();
 
         let mut on = off;
-        on.multicast_enabled = true;
+        on.spdp_multicast_enabled = true;
         assert!(create(on).is_err());
     }
 
@@ -568,6 +580,65 @@ mod tests {
         assert!(
             plugin.can_reach_group(&test_group(), &reader_at(&[OFF_SUBNET_READER])),
             "A TTL above 1 means the deployment routes multicast, so the subnet is not checked"
+        );
+
+        plugin.close();
+    }
+
+    fn plugin_with_multicast_off(domain_id: u32) -> UdpTransportPlugin {
+        let socket = Socket::new(domain_id);
+        let mut property = PropertyQosPolicy::default();
+        property.add_property(PROP_MULTICAST_ENABLED, "false", false);
+        UdpTransportPlugin::new(
+            domain_id,
+            socket.participant_id(),
+            socket.get_sender_bind_addr(),
+            socket.get_sender_multicast_if_addr(None),
+            socket.working_ips(),
+            UdpConfig::from_property(&property, domain_id),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn multicast_off_serves_even_a_same_host_reader_over_unicast() {
+        let plugin = plugin_with_multicast_off(unique_domain_id() as u32);
+
+        assert!(
+            !plugin.can_reach_group(&test_group(), &reader_at(&[Ipv4Addr::LOCALHOST])),
+            "With multicast off no user data may be sent to a group"
+        );
+
+        plugin.close();
+    }
+
+    #[test]
+    fn multicast_off_refuses_to_join_a_user_group() {
+        let plugin = plugin_with_multicast_off(unique_domain_id() as u32);
+
+        let joined = plugin.ensure_user_multicast_listener(Ipv4Addr::new(239, 255, 13, 10));
+        assert_eq!(
+            joined.map_err(|e| e.kind()),
+            Err(io::ErrorKind::Unsupported),
+            "Unsupported is what leaves the reader on unicast instead of failing its creation"
+        );
+        assert!(
+            plugin.take_user_data_multicast_source().is_none(),
+            "With multicast off no group socket may be opened"
+        );
+
+        plugin.close();
+    }
+
+    #[test]
+    fn multicast_off_advertises_no_group() {
+        let plugin = plugin_with_multicast_off(unique_domain_id() as u32);
+
+        assert!(
+            plugin
+                .advertised_default_multicast_locators(vec![Ipv4Addr::new(239, 255, 13, 11)])
+                .is_empty(),
+            "A group advertised without a socket joined to it would draw traffic nobody reads"
         );
 
         plugin.close();
