@@ -902,7 +902,7 @@ impl UserLogic {
 
         // Pre-collect and store the information required for wire-level transmission
         // to minimize the duration of `writer_cache` and `reader_proxies`.
-        struct SendPlan {
+        struct ResendPlan {
             locators: Vec<Locator>,
             group_id: EntityId,
             reliable: bool,
@@ -973,7 +973,7 @@ impl UserLogic {
             reader_proxy.empty_requested_changes();
 
             let last_sn = cache_guard.get_seq_num_max().unwrap_or(SequenceNumber::ZERO);
-            SendPlan {
+            ResendPlan {
                 locators: reader_proxy.unicast_locator_list().to_vec(),
                 group_id: reader_proxy.remote_group_entity_id(),
                 reliable: reader_proxy.is_reliable(),
@@ -988,7 +988,7 @@ impl UserLogic {
         }
 
         // Serialize and send outside both locks, reusing one buffer.
-        let SendPlan { locators, group_id, reliable, requested_change_types, first_sn, last_sn } =
+        let ResendPlan { locators, group_id, reliable, requested_change_types, first_sn, last_sn } =
             plan;
         let piggyback = reliable && !stateful_writer.disable_piggyback_heartbeat();
 
