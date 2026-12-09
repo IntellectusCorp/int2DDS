@@ -1777,7 +1777,9 @@ impl UserLogic {
                         rp.generate_content_filter_info().is_some(),
                     )
                 }),
-                |group| self.transport.can_handle(group),
+                |group, reader_unicast_locators| {
+                    self.transport.can_reach_group(group, reader_unicast_locators)
+                },
             )
         };
 
@@ -2274,7 +2276,9 @@ impl UserLogic {
             reader_locators.iter().enumerate().map(|(index, reader_locator)| {
                 (index, reader_locator.subscription_builtin_topic_data(), false)
             }),
-            |group| self.transport.can_handle(group),
+            |group, reader_unicast_locators| {
+                self.transport.can_reach_group(group, reader_unicast_locators)
+            },
         );
 
         let participant = self.get_upgraded_participant()?;
@@ -5469,6 +5473,9 @@ mod tests {
             Ok(())
         }
         fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn can_reach_group(&self, _group: &Locator, _reader_unicast: &[Locator]) -> bool {
             true
         }
         fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {

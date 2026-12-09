@@ -150,6 +150,14 @@ pub(crate) trait TransportPlugin: Send + Sync {
     /// expressed per-locator on the trait.
     fn can_handle(&self, locator: &Locator) -> bool;
 
+    /// Whether a user data datagram sent to `group` reaches a remote Reader
+    /// whose unicast addresses are `reader_unicast_locators`. A transport that
+    /// keeps the default never sends user data to a group, so every Reader it
+    /// serves is reached over unicast.
+    fn can_reach_group(&self, group: &Locator, reader_unicast_locators: &[Locator]) -> bool {
+        false
+    }
+
     /// Metatraffic (discovery) unicast locators this transport advertises to
     /// remote participants. Populated into the SPDP announcement.
     ///

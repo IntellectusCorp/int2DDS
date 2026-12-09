@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Mutex;
 
-use crate::rtps::common::locator::Locator;
+use crate::rtps::common::locator::{Locator, LOCATOR_KIND_UDP_V4};
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::udp::udp_listener::UdpListener;
@@ -25,6 +25,8 @@ pub(crate) struct UdpTransportPlugin {
     participant_id: u32,
     working_ips: Vec<String>,
     multicast_if_ip: Ipv4Addr,
+    multicast_if_netmask: Option<Ipv4Addr>,
+    multicast_ttl: u8,
     multicast_enabled: bool,
     port_manager: PortManager,
 
@@ -66,6 +68,14 @@ impl UdpTransportPlugin {
         })?;
         let sender = UdpSender::new(bind_ip, multicast_if_ip, udp_config)?;
         let port_manager = udp_config.port_manager;
+
+        let multicast_if_netmask = interface_netmask(egress_if);
+        if multicast_if_netmask.is_none() {
+            log::warn!(
+                "[UdpTransportPlugin] No netmask found for multicast interface {egress_if}; \
+                 user data multicast reaches only readers on this host"
+            );
+        }
 
         // Discovery multicast uses a shared port, so there is no per-participant collision.
         let multicast_enabled = udp_config.multicast_enabled;
@@ -124,6 +134,8 @@ impl UdpTransportPlugin {
             participant_id,
             working_ips,
             multicast_if_ip: egress_if,
+            multicast_if_netmask,
+            multicast_ttl: udp_config.multicast_ttl,
             multicast_enabled,
             port_manager,
             discovery_multicast_listener: Mutex::new(discovery_mc),
@@ -158,6 +170,18 @@ impl UdpTransportPlugin {
     }
 }
 
+fn interface_netmask(interface_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    if_addrs::get_if_addrs().ok()?.into_iter().find_map(|interface| match interface.addr {
+        if_addrs::IfAddr::V4(v4) if v4.ip == interface_ip => Some(v4.netmask),
+        _ => None,
+    })
+}
+
+fn is_same_subnet(a: Ipv4Addr, b: Ipv4Addr, netmask: Ipv4Addr) -> bool {
+    let mask = u32::from(netmask);
+    u32::from(a) & mask == u32::from(b) & mask
+}
+
 impl TransportPlugin for UdpTransportPlugin {
     fn send(&self, data: &[u8], target: &SendTarget) -> io::Result<()> {
         match target {
@@ -189,6 +213,28 @@ impl TransportPlugin for UdpTransportPlugin {
 
     fn can_handle(&self, locator: &Locator) -> bool {
         locator.is_udp()
+    }
+
+    fn can_reach_group(&self, group: &Locator, reader_unicast_locators: &[Locator]) -> bool {
+        if !self.can_handle(group) {
+            return false;
+        }
+        // TTL 1 keeps a group datagram on the link it leaves through; a higher TTL is taken as
+        // the deployment routing multicast on purpose.
+        if self.multicast_ttl > 1 {
+            return true;
+        }
+
+        reader_unicast_locators
+            .iter()
+            .filter(|locator| locator.kind() == LOCATOR_KIND_UDP_V4)
+            .map(Locator::to_ip_v4_addr)
+            .any(|reader_ip| {
+                reader_ip.is_loopback()
+                    || self.multicast_if_netmask.is_some_and(|netmask| {
+                        is_same_subnet(reader_ip, self.multicast_if_ip, netmask)
+                    })
+            })
     }
 
     fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
@@ -443,6 +489,85 @@ mod tests {
         assert!(
             plugin.take_user_data_multicast_source().is_none(),
             "A refused group must leave no listener behind"
+        );
+
+        plugin.close();
+    }
+
+    fn plugin_on_host_interfaces_with_ttl(domain_id: u32, multicast_ttl: u8) -> UdpTransportPlugin {
+        let socket = Socket::new(domain_id);
+        let mut config = UdpConfig::from_property(&PropertyQosPolicy::default(), domain_id);
+        config.multicast_ttl = multicast_ttl;
+        UdpTransportPlugin::new(
+            domain_id,
+            socket.participant_id(),
+            socket.get_sender_bind_addr(),
+            socket.get_sender_multicast_if_addr(None),
+            socket.working_ips(),
+            config,
+        )
+        .unwrap()
+    }
+
+    fn test_group() -> Locator {
+        Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(239, 255, 13, 9), 7401)
+    }
+
+    fn reader_at(ips: &[Ipv4Addr]) -> Vec<Locator> {
+        ips.iter().map(|ip| Locator::from_ip_v4_addr_and_port(ip, 7411)).collect()
+    }
+
+    // TEST-NET-3 (RFC 5737) is never assigned to a host, so it is off every local subnet.
+    const OFF_SUBNET_READER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+
+    #[test]
+    fn a_reader_off_the_sending_subnet_is_not_reached_over_the_group() {
+        let plugin = plugin_on_host_interfaces_with_ttl(unique_domain_id() as u32, 1);
+
+        assert!(
+            !plugin.can_reach_group(&test_group(), &reader_at(&[OFF_SUBNET_READER])),
+            "With TTL 1 a group datagram stays on the sending link, so a reader off that \
+             subnet must be served over unicast"
+        );
+
+        plugin.close();
+    }
+
+    #[test]
+    fn a_reader_with_an_address_on_the_sending_subnet_is_reached_over_the_group() {
+        let plugin = plugin_on_host_interfaces_with_ttl(unique_domain_id() as u32, 1);
+        let sending_interface = plugin.multicast_if_ip;
+
+        assert!(
+            plugin.can_reach_group(
+                &test_group(),
+                &reader_at(&[OFF_SUBNET_READER, sending_interface])
+            ),
+            "One address on the sending subnet is enough for the group to reach the reader"
+        );
+
+        plugin.close();
+    }
+
+    #[test]
+    fn a_reader_on_this_host_is_reached_over_the_group() {
+        let plugin = plugin_on_host_interfaces_with_ttl(unique_domain_id() as u32, 1);
+
+        assert!(
+            plugin.can_reach_group(&test_group(), &reader_at(&[Ipv4Addr::LOCALHOST])),
+            "A group datagram loops back to readers on the sending host"
+        );
+
+        plugin.close();
+    }
+
+    #[test]
+    fn a_routable_ttl_reaches_a_reader_off_the_sending_subnet() {
+        let plugin = plugin_on_host_interfaces_with_ttl(unique_domain_id() as u32, 2);
+
+        assert!(
+            plugin.can_reach_group(&test_group(), &reader_at(&[OFF_SUBNET_READER])),
+            "A TTL above 1 means the deployment routes multicast, so the subnet is not checked"
         );
 
         plugin.close();

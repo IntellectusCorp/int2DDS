@@ -25,7 +25,7 @@ fn names_an_ipv4_group(locator: &Locator) -> bool {
 pub(crate) fn evaluate_reader_multicast(
     subscription: &SubscriptionBuiltinTopicData,
     has_content_filter: bool,
-    is_reachable: impl Fn(&Locator) -> bool,
+    is_reachable: impl Fn(&Locator, &[Locator]) -> bool,
 ) -> ReaderMulticastVerdict {
     if has_content_filter {
         trace!("[Multicast] Reader {} not eligible: content filter", subscription.endpoint_guid());
@@ -33,10 +33,15 @@ pub(crate) fn evaluate_reader_multicast(
     }
 
     let advertised_groups = subscription.multicast_locator_list();
+    let reader_unicast_locators = if advertised_groups.iter().any(names_an_ipv4_group) {
+        subscription.unicast_locator_list()
+    } else {
+        Vec::new()
+    };
     let group_locators: Vec<Locator> = advertised_groups
         .iter()
         .filter(|locator| names_an_ipv4_group(locator))
-        .filter(|locator| is_reachable(locator))
+        .filter(|locator| is_reachable(locator, &reader_unicast_locators))
         .cloned()
         .collect();
 
@@ -98,7 +103,7 @@ pub(crate) struct MulticastGrouping<K> {
 /// Split send targets into multicast groups and unicast-only targets.
 pub(crate) fn group_targets_by_multicast<'a, K, I>(
     targets: I,
-    is_reachable: impl Fn(&Locator) -> bool,
+    is_reachable: impl Fn(&Locator, &[Locator]) -> bool,
 ) -> MulticastGrouping<K>
 where
     I: IntoIterator<Item = (K, &'a SubscriptionBuiltinTopicData, bool)>,
@@ -257,7 +262,7 @@ mod tests {
         let subscription = subscription_with_groups(&[]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| true),
+            evaluate_reader_multicast(&subscription, false, |_, _| true),
             ReaderMulticastVerdict::Ineligible
         );
     }
@@ -268,7 +273,7 @@ mod tests {
         let subscription = subscription_with_groups(std::slice::from_ref(&group));
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| true),
+            evaluate_reader_multicast(&subscription, false, |_, _| true),
             ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
         );
     }
@@ -278,7 +283,7 @@ mod tests {
         let subscription = subscription_with_groups(&[group_locator(1), group_locator(2)]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| false),
+            evaluate_reader_multicast(&subscription, false, |_, _| false),
             ReaderMulticastVerdict::Ineligible
         );
     }
@@ -290,7 +295,7 @@ mod tests {
         let subscription = subscription_with_groups(&[reachable.clone(), unreachable.clone()]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |locator| locator != &unreachable),
+            evaluate_reader_multicast(&subscription, false, |locator, _| locator != &unreachable),
             ReaderMulticastVerdict::Eligible { group_locators: vec![reachable] }
         );
     }
@@ -300,7 +305,7 @@ mod tests {
         let subscription = subscription_with_groups(&[group_locator(1)]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, true, |_| true),
+            evaluate_reader_multicast(&subscription, true, |_, _| true),
             ReaderMulticastVerdict::Ineligible
         );
     }
@@ -320,7 +325,7 @@ mod tests {
         subscription.add_multicast_locator(group.clone());
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| true),
+            evaluate_reader_multicast(&subscription, false, |_, _| true),
             ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
         );
     }
@@ -332,7 +337,7 @@ mod tests {
 
         let grouping = group_targets_by_multicast(
             [("a", &subscription, false), ("b", &subscription, false)],
-            |_| true,
+            |_, _| true,
         );
 
         assert!(grouping.unicast_only_reader_list.is_empty());
@@ -347,7 +352,7 @@ mod tests {
         let second = subscription_with_groups(&[group_locator(2)]);
 
         let grouping =
-            group_targets_by_multicast([("a", &first, false), ("b", &second, false)], |_| true);
+            group_targets_by_multicast([("a", &first, false), ("b", &second, false)], |_, _| true);
 
         assert_eq!(grouping.multicast_groups.len(), 2);
         assert_eq!(grouping.multicast_groups[0].locator, group_locator(1));
@@ -363,7 +368,7 @@ mod tests {
 
         let grouping = group_targets_by_multicast(
             [("a", &with_group, false), ("b", &without_group, false), ("c", &with_group, true)],
-            |_| true,
+            |_, _| true,
         );
 
         assert_eq!(grouping.multicast_groups.len(), 1);
@@ -380,7 +385,7 @@ mod tests {
 
         let grouping = group_targets_by_multicast(
             [("a", &both, false), ("b", &only_second, false)],
-            |locator| locator != &unreachable,
+            |locator, _| locator != &unreachable,
         );
 
         assert_eq!(grouping.multicast_groups.len(), 1);
@@ -426,7 +431,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| true),
+            evaluate_reader_multicast(&subscription, false, |_, _| true),
             ReaderMulticastVerdict::Ineligible
         );
     }
@@ -443,7 +448,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            evaluate_reader_multicast(&subscription, false, |_| true),
+            evaluate_reader_multicast(&subscription, false, |_, _| true),
             ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
         );
     }
