@@ -68,27 +68,26 @@ pub(crate) fn evaluate_reader_multicast(
 }
 
 /// Select, among the Readers a multicast DATA reached, the ones listening on the group it
-/// arrived on.
+/// arrived on. Each candidate comes with the group locators that Reader joined.
 pub(crate) fn readers_listening_on<R>(
-    candidates: Vec<(R, SubscriptionBuiltinTopicData)>,
+    candidates: Vec<(R, Vec<Locator>)>,
     arrival_group: &Locator,
 ) -> Vec<R> {
     candidates
         .into_iter()
-        .filter(|(_, subscription)| {
-            let verdict =
-                evaluate_reader_multicast(subscription, false, |locator| locator == arrival_group);
+        .filter(|(_, joined_groups)| {
+            let is_listening = joined_groups
+                .iter()
+                .any(|locator| names_an_ipv4_group(locator) && locator == arrival_group);
 
-            if verdict == ReaderMulticastVerdict::Ineligible {
+            if !is_listening {
                 trace!(
-                    "[Multicast] Reader {} does not listen on {}, skipping the datagram",
-                    subscription.endpoint_guid(),
+                    "[Multicast] A Reader does not listen on {}, skipping the datagram",
                     arrival_group
                 );
-                return false;
             }
 
-            true
+            is_listening
         })
         .map(|(reader, _)| reader)
         .collect()
@@ -239,12 +238,9 @@ mod tests {
 
         let selected = readers_listening_on(
             vec![
-                (
-                    "on_arrival_group",
-                    subscription_with_groups(std::slice::from_ref(&arrival_group)),
-                ),
-                ("on_other_group", subscription_with_groups(&[other_group])),
-                ("unicast_only", subscription_with_groups(&[])),
+                ("on_arrival_group", vec![arrival_group.clone()]),
+                ("on_other_group", vec![other_group]),
+                ("unicast_only", Vec::new()),
             ],
             &arrival_group,
         );
@@ -257,10 +253,7 @@ mod tests {
         let arrival_group = group_locator(1);
 
         let selected = readers_listening_on(
-            vec![
-                ("first", subscription_with_groups(std::slice::from_ref(&arrival_group))),
-                ("second", subscription_with_groups(std::slice::from_ref(&arrival_group))),
-            ],
+            vec![("first", vec![arrival_group.clone()]), ("second", vec![arrival_group.clone()])],
             &arrival_group,
         );
 

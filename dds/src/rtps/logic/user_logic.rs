@@ -4823,12 +4823,14 @@ impl UserLogic {
 
         // The lease travels with the reader through the filter: dropping it early
         // would reopen the reader to deletion mid-delivery.
-        let matched_readers = self.get_matched_readers(remote_writer_guid, reader_id)?;
-        let mut candidates = Vec::with_capacity(matched_readers.len());
-        for reader in matched_readers {
-            let subscription = reader.get_subscription_builtin_topic_data()?;
-            candidates.push((reader, subscription));
-        }
+        let candidates = self
+            .get_matched_readers(remote_writer_guid, reader_id)?
+            .into_iter()
+            .map(|reader| {
+                let joined_groups = reader.multicast_locator_list();
+                (reader, joined_groups)
+            })
+            .collect();
 
         Ok(readers_listening_on(candidates, arrival_group))
     }
@@ -7580,15 +7582,16 @@ mod tests {
                     &SubscriberQos::default(),
                     &TopicQos::default(),
                 );
-                if on_group {
-                    subscription_data.add_multicast_locator(group.clone());
+                let joined_groups = if on_group { vec![group.clone()] } else { Vec::new() };
+                for locator in &joined_groups {
+                    subscription_data.add_multicast_locator(locator.clone());
                 }
                 let reader = Arc::new(StatefulReader::new(
                     Guid::new(participant.guid().prefix(), entity_id),
                     TopicKind::NoKey,
                     ReliabilityQosPolicyKind::Reliable,
                     Vec::new(),
-                    Vec::new(),
+                    joined_groups,
                     entity_id,
                     false,
                     None,
