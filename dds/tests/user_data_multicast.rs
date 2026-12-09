@@ -977,18 +977,30 @@ fn a_group_reader_on_a_transport_without_multicast_falls_back_to_unicast() {
     cleanup(factory, vec![writer_participant, reader_participant]);
 }
 
-fn participant_qos_with_multicast_off() -> DomainParticipantQos {
+/// With multicast off a participant neither sends nor hears SPDP multicast, so it is pointed at
+/// the SPDP unicast ports of the first few participants on this host. Naming the other side is
+/// enough: the named participant answers over unicast.
+fn participant_qos_with_multicast_off(domain_id: i32) -> DomainParticipantQos {
+    const SPDP_UNICAST_PORT_BASE: i32 = 7400 + 10;
+    let peers = (0..5)
+        .map(|participant_id| {
+            format!("127.0.0.1:{}", SPDP_UNICAST_PORT_BASE + 250 * domain_id + 2 * participant_id)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+
     let mut property = PropertyQosPolicy::default();
     property.add_property(PROP_MULTICAST_ENABLED, "false", false);
+    property.add_property("int2dds.initial_peers", peers, false);
     DomainParticipantQos { property, ..Default::default() }
 }
 
 fn assert_best_effort_group_reader_gets_every_sample(
+    domain_id: i32,
     writer_participant_qos: DomainParticipantQos,
     reader_participant_qos: DomainParticipantQos,
     failure_message: &str,
 ) {
-    let domain_id = next_domain_id();
     let factory = DomainParticipantFactory::get_instance();
     let writer_participant = factory
         .create_participant(domain_id, writer_participant_qos, None, StatusMask::default())
@@ -1023,17 +1035,21 @@ fn assert_best_effort_group_reader_gets_every_sample(
 /// sample. The reader must neither join nor advertise, and the writer must fall back to unicast.
 #[test]
 fn a_group_reader_whose_participant_has_multicast_off_receives_over_unicast() {
+    let domain_id = next_domain_id();
     assert_best_effort_group_reader_gets_every_sample(
+        domain_id,
         DomainParticipantQos::default(),
-        participant_qos_with_multicast_off(),
+        participant_qos_with_multicast_off(domain_id),
         "a reader whose participant has multicast off must be served over unicast",
     );
 }
 
 #[test]
 fn a_writer_whose_participant_has_multicast_off_serves_a_group_reader_over_unicast() {
+    let domain_id = next_domain_id();
     assert_best_effort_group_reader_gets_every_sample(
-        participant_qos_with_multicast_off(),
+        domain_id,
+        participant_qos_with_multicast_off(domain_id),
         DomainParticipantQos::default(),
         "a writer whose participant has multicast off must serve a group reader over unicast",
     );
