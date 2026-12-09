@@ -249,8 +249,8 @@ pub(crate) trait TransportPlugin: Send + Sync {
     /// Called once per DataReader that asks for multicast reception. Readers
     /// sharing a group share one listener, since two sockets on the same group
     /// would each read the same datagram. A transport that cannot carry user
-    /// data over multicast rejects here, so the DataReader fails to be created
-    /// instead of silently falling back to unicast.
+    /// data over multicast returns `ErrorKind::Unsupported`, and the DataReader
+    /// then stays on unicast with a warning.
     fn ensure_user_multicast_listener(&self, group: Ipv4Addr) -> io::Result<()>;
 
     /// Forget `group`, so a later reader on it is served by a freshly created

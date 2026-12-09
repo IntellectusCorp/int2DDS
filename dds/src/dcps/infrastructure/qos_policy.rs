@@ -2700,7 +2700,8 @@ impl ReaderReliabilityExtensionQosPolicy {
 ///
 /// `group_address` holds one or more IPv4 multicast addresses separated by commas; the first
 /// valid one is joined and advertised. The group is selected per reader. The port is not: it is
-/// derived from the domain, so a single listening socket serves every group of a participant.
+/// derived from the domain. Each group gets one listening socket, shared by every reader of the
+/// participant that selected it.
 ///
 /// The policy is a preference, never a hard requirement: a list with no valid address, or a
 /// transport that cannot carry multicast, leaves the reader on unicast instead of failing its

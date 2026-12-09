@@ -358,14 +358,6 @@ struct SendCredit {
     since: Instant,
 }
 
-/// Bytes of `spent` that still count against the window at `now`.
-///
-/// Zero once `backstop` has elapsed. Only the peer's own ACKNACK or NACK_FRAG proves the bytes
-/// left its socket, and a peer that has gone silent never sends one -- without this the writer
-/// would hold a spent window against it for good.
-///
-/// Takes `now` rather than reading the clock so the boundary is testable with no elapsed time,
-/// the same shape as `should_accept_count`.
 enum UnsentChangeType {
     Gap(SequenceNumber, SequenceNumber),
     Data(SequenceNumber),
@@ -477,6 +469,14 @@ fn plan_reader_proxy(
     }
 }
 
+/// Bytes of `spent` that still count against the window at `now`.
+///
+/// Zero once `backstop` has elapsed. Only the peer's own ACKNACK or NACK_FRAG proves the bytes
+/// left its socket, and a peer that has gone silent never sends one -- without this the writer
+/// would hold a spent window against it for good.
+///
+/// Takes `now` rather than reading the clock so the boundary is testable with no elapsed time,
+/// the same shape as `should_accept_count`.
 fn carried_spend(spent: usize, since: Instant, now: Instant, backstop: Duration) -> usize {
     if now.duration_since(since) >= backstop {
         0
