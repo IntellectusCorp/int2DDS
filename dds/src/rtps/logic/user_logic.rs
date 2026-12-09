@@ -11,7 +11,6 @@ use std::num::NonZeroU32;
 use std::ops::Add;
 use std::time::{Duration, Instant};
 
-use crate::common::builtin::topic::subscription_builtin_topic_data::SubscriptionBuiltinTopicData;
 use crate::common::instance_handle::InstanceHandle;
 use crate::rtps::common::count_filter::should_accept_count;
 use crate::rtps::common::entity_id::EntityId;
@@ -1755,18 +1754,10 @@ impl UserLogic {
 
         let piggyback = !writer.disable_piggyback_heartbeat();
 
-        // Which readers a multicast group can serve. The verdict needs each reader's
-        // advertised groups, so it is read under the proxy lock ahead of planning.
-        struct GroupCandidate {
-            reader_guid: Guid,
-            subscription: SubscriptionBuiltinTopicData,
-            has_content_filter: bool,
-            // Where this reader stands before anything is planned, which is what the
-            // group's common starting point is derived from.
-            start_sn: SequenceNumber,
-        }
-
-        let candidates: Vec<GroupCandidate> = {
+        // Grouped while the subscription data is borrowed under the proxy lock, so no reader's
+        // subscription data is copied on a send. Each member carries the position it starts
+        // from before planning, which the group's common starting point is derived from.
+        let grouping = {
             let reader_proxies_lock = writer.reader_proxies();
             let reader_proxies = reader_proxies_lock.lock().map_err(|_| {
                 RtpsError::new(
@@ -1775,28 +1766,25 @@ impl UserLogic {
                 )
             })?;
 
-            reader_proxies
-                .iter()
-                .map(|rp| GroupCandidate {
-                    reader_guid: rp.remote_reader_guid(),
-                    subscription: rp.subscription_builtin_topic_data().clone(),
-                    has_content_filter: rp.generate_content_filter_info().is_some(),
-                    start_sn: std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
-                })
-                .collect()
+            group_targets_by_multicast(
+                reader_proxies.iter().map(|rp| {
+                    (
+                        (
+                            rp.remote_reader_guid(),
+                            std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
+                        ),
+                        rp.subscription_builtin_topic_data(),
+                        rp.generate_content_filter_info().is_some(),
+                    )
+                }),
+                |group| self.transport.can_handle(group),
+            )
         };
-
-        let grouping = group_targets_by_multicast(
-            candidates.iter().enumerate().map(|(index, candidate)| {
-                (index, &candidate.subscription, candidate.has_content_filter)
-            }),
-            |group| self.transport.can_handle(group),
-        );
 
         let multicast_member_guids: Vec<Guid> = grouping
             .multicast_groups
             .iter()
-            .flat_map(|group| group.reader_list.iter().map(|&index| candidates[index].reader_guid))
+            .flat_map(|group| group.reader_list.iter().map(|&(reader_guid, _)| reader_guid))
             .collect();
 
         // Plan every unicast-only reader in ONE pass under a single lock.
@@ -1834,9 +1822,9 @@ impl UserLogic {
         // Readers reachable on a group locator: one datagram serves the whole group.
         for group in &grouping.multicast_groups {
             let member_guids: Vec<Guid> =
-                group.reader_list.iter().map(|&index| candidates[index].reader_guid).collect();
+                group.reader_list.iter().map(|&(reader_guid, _)| reader_guid).collect();
             let group_start = group_start_sequence_number(
-                group.reader_list.iter().map(|&index| candidates[index].start_sn),
+                group.reader_list.iter().map(|&(_, start_sn)| start_sn),
             );
 
             readers_with_sent_data.extend(self.send_unsent_changes_to_reader_proxy_group(
