@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use log::{debug, trace};
 
 use crate::{
@@ -18,12 +16,6 @@ use crate::{
 pub(crate) enum ReaderMulticastVerdict {
     Eligible { group_locators: Vec<Locator> },
     Ineligible,
-}
-
-/// The IPv4 multicast address `group_address` names, if it names one. Silent on purpose: the
-/// caller resolves a whole list and reports once, only when nothing in it was usable.
-pub(crate) fn resolve_group_address(group_address: &str) -> Option<Ipv4Addr> {
-    group_address.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_multicast)
 }
 
 fn names_an_ipv4_group(locator: &Locator) -> bool {
@@ -258,23 +250,6 @@ mod tests {
         );
 
         assert_eq!(selected, vec!["first", "second"]);
-    }
-
-    #[test]
-    fn multicast_group_address_resolves() {
-        assert_eq!(resolve_group_address("239.255.12.7"), Some(Ipv4Addr::new(239, 255, 12, 7)));
-    }
-
-    #[test]
-    fn unicast_group_address_does_not_resolve() {
-        assert_eq!(resolve_group_address("10.0.0.1"), None);
-    }
-
-    #[test]
-    fn malformed_group_address_does_not_resolve() {
-        for bad in ["", "239.255.12", "999.1.1.1", "not an address"] {
-            assert_eq!(resolve_group_address(bad), None, "{bad} should not resolve");
-        }
     }
 
     #[test]

@@ -63,7 +63,6 @@ use crate::{
         time::Duration,
         types::{deserialize_i32_or_unlimited, serialize_i32_or_unlimited, LENGTH_UNLIMITED},
     },
-    rtps::logic::multicast_eligibility::resolve_group_address,
     serialize::cdr::serializer::primitive::PrimitiveSerialize,
     topic::type_support::DdsType,
 };
@@ -2735,6 +2734,12 @@ impl ReaderMulticastExtensionQosPolicy {
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
     }
+}
+
+/// The IPv4 multicast address `group_address` names, if it names one. Silent on purpose: the
+/// caller resolves a whole list and reports once, only when nothing in it was usable.
+fn resolve_group_address(group_address: &str) -> Option<Ipv4Addr> {
+    group_address.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_multicast)
 }
 
 impl Default for ReaderMulticastExtensionQosPolicy {
