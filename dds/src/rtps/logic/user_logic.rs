@@ -4371,8 +4371,13 @@ impl UserLogic {
 
             // Respond immediately with NACK_FRAG (zero response delay); the
             // count check above suppresses duplicates per announcement.
-            let mut missing_fragments =
-                writer_proxy.get_ascending_missing_fn_list(heartbeat_frag.writer_sn);
+            // Fragments past lastFragmentNum have not been sent yet, so asking for
+            // them only makes the writer send them twice.
+            let mut missing_fragments: Vec<u32> = writer_proxy
+                .get_ascending_missing_fn_list(heartbeat_frag.writer_sn)
+                .into_iter()
+                .take_while(|fragment| *fragment <= heartbeat_frag.last_fragment_num)
+                .collect();
             if missing_fragments.is_empty() {
                 continue;
             }
@@ -8040,6 +8045,50 @@ mod tests {
         while nack_frag_sns(payloads, prefix).len() < n && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A HEARTBEAT_FRAG only says which fragments the writer has sent so far. Asking past its
+    /// lastFragmentNum requests fragments still on their way, and the writer sends them twice.
+    #[test]
+    fn a_heartbeat_frag_asks_only_for_fragments_up_to_its_last_fragment_num() {
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+
+        // Fragment 1 of the 4-fragment sample arrives; fragment 2 does not.
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+
+        let heartbeat_frag = HeartbeatFrag {
+            reader_id,
+            writer_id: writer_guid.entity_id(),
+            writer_sn: sn,
+            last_fragment_num: 2,
+            count: 1,
+        };
+        user_logic
+            .handle_heartbeatfrag_message(&Header::new(writer_guid.prefix()), &heartbeat_frag)
+            .expect("HEARTBEAT_FRAG handling must not error");
+
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut requested: Vec<u32> = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(prefix, &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::NackFrag(nack_frag) =
+                    &submessage.body
+                {
+                    requested.extend(nack_frag.fragment_number_state.extract_numbers());
+                }
+            }
+        }
+
+        assert_eq!(
+            requested,
+            vec![2],
+            "the reader must ask only for the missing fragments the HEARTBEAT_FRAG announced"
+        );
     }
 
     /// The oldest incomplete sample is the one the writer drops next; asking only for it failed.
