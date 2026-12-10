@@ -60,6 +60,7 @@ pub(crate) struct DataWriterHistoryCache<Foo> {
     unregistered_instances: HashMap<InstanceHandle, SequenceNumber>,
     is_keep_all: bool,
     is_reliable: bool,
+    is_durable: bool,
     // Sent samples are not retained: changes go straight to the RTPS transmit queue
     // and this cache stores nothing
     purge_sent_changes: bool,
@@ -374,6 +375,7 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
             unregistered_instances: HashMap::new(),
             is_keep_all: history_qos.kind == HistoryQosPolicyKind::KeepAll,
             is_reliable: reliability_qos.kind == ReliabilityQosPolicyKind::Reliable,
+            is_durable: durability_qos.kind != DurabilityQosPolicyKind::Volatile,
             purge_sent_changes: reliability_qos.kind == ReliabilityQosPolicyKind::BestEffort
                 && durability_qos.kind == DurabilityQosPolicyKind::Volatile
                 && history_qos.kind == HistoryQosPolicyKind::KeepAll
@@ -462,7 +464,11 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
         self.remove_acked_unregistered_instances()
     }
 
+    // A durable writer keeps unregistered instances for late joiners until a slot is needed.
     pub(crate) fn remove_acked_unregistered_instances(&mut self) -> DdsResult<()> {
+        if self.is_durable {
+            return Ok(());
+        }
         let acked: Vec<(InstanceHandle, SequenceNumber)> = self
             .unregistered_instances
             .iter()
@@ -510,8 +516,25 @@ impl<Foo: 'static + Clone> DataWriterHistoryCache<Foo> {
         if !self.is_max_instances_exceeded(instance_handle)? {
             return Ok(true);
         }
-        self.remove_acked_unregistered_instances()?;
+        if self.is_durable {
+            self.remove_oldest_acked_unregistered_instance()?;
+        } else {
+            self.remove_acked_unregistered_instances()?;
+        }
         Ok(!self.is_max_instances_exceeded(instance_handle)?)
+    }
+
+    fn remove_oldest_acked_unregistered_instance(&mut self) -> DdsResult<()> {
+        let oldest = self
+            .unregistered_instances
+            .iter()
+            .filter(|(_, sequence_number)| self.is_change_acked_by_all(**sequence_number))
+            .min_by_key(|(_, sequence_number)| **sequence_number)
+            .map(|(instance_handle, sequence_number)| (*instance_handle, *sequence_number));
+        if let Some((instance_handle, sequence_number)) = oldest {
+            self.remove_unregistered_instance(instance_handle, sequence_number)?;
+        }
+        Ok(())
     }
 
     // Removes the oldest change from all instances in reliable mode.
@@ -1846,6 +1869,7 @@ mod tests {
             unregistered_instances: HashMap::new(),
             is_keep_all: false,
             is_reliable: false,
+            is_durable: false,
             purge_sent_changes: false,
             max_blocking_time: Duration::from_millis(100),
             has_key: true,
@@ -1891,6 +1915,7 @@ mod tests {
             unregistered_instances: HashMap::new(),
             is_keep_all: false,
             is_reliable: false,
+            is_durable: false,
             purge_sent_changes: false,
             max_blocking_time: Duration::from_millis(100),
             has_key: true,

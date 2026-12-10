@@ -1491,8 +1491,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         // 5. Best-effort-only / no-reliable-reader writers get no ACKNACK, so the send
         // just completed is the only chance to purge. Runs after the cache lock is
         // released so the removal callback can re-lock it. No-op unless the all-acked
-        // callback is registered (volatile + keep_all + !strict + reliable, or after the
-        // first unregister).
+        // callback is registered (volatile + keep_all + !strict + reliable, or after a
+        // volatile writer's first unregister).
         if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
             debug!("[history-strict] trigger=send-complete seq={}", seq_num.to_i64());
             stateful_writer.process_acked_changes();
@@ -2046,12 +2046,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let change_kind =
-            if self.get_qos_arc()?.writer_data_lifecycle.autodispose_unregistered_instances {
-                ChangeKind::NotAliveDisposedUnregistered
-            } else {
-                ChangeKind::NotAliveUnregistered
-            };
+        let qos = self.get_qos_arc()?;
+        let change_kind = if qos.writer_data_lifecycle.autodispose_unregistered_instances {
+            ChangeKind::NotAliveDisposedUnregistered
+        } else {
+            ChangeKind::NotAliveUnregistered
+        };
 
         let wire_key = self.key_to_wire_payload(&serialized_key, typed)?;
         let seq_num = self.add_change_serialized(
@@ -2071,9 +2071,11 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             monitor.cancel_instance(&resolved_handle);
         }
 
-        let rtps_writer = self.get_rtps_writer()?;
-        if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
-            self.set_all_acked_callback(stateful_writer, false);
+        if qos.durability.kind == DurabilityQosPolicyKind::Volatile {
+            let rtps_writer = self.get_rtps_writer()?;
+            if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
+                self.set_all_acked_callback(stateful_writer, false);
+            }
         }
         self.datawriter_cache
             .lock()
