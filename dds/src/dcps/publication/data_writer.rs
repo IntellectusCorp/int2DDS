@@ -177,6 +177,7 @@ pub struct DataWriter<Foo> {
     wlp_logic: Option<WlpLogic>,
     // First sequence number of this writer's open coherent set; None outside a set.
     current_coherent_start: Arc<Mutex<Option<SequenceNumber>>>,
+    all_acked_callback_set: Arc<AtomicBool>,
 }
 
 impl<Foo> Debug for DataWriter<Foo> {
@@ -248,6 +249,7 @@ impl<Foo: 'static + Clone> Clone for DataWriter<Foo> {
             datawriter_cache: self.datawriter_cache.clone(),
             wlp_logic: self.wlp_logic.clone(),
             current_coherent_start: self.current_coherent_start.clone(),
+            all_acked_callback_set: self.all_acked_callback_set.clone(),
         }
     }
 }
@@ -331,14 +333,7 @@ impl<Foo: 'static + Clone> EnableChild for DataWriter<Foo> {
             && qos.reliability.kind == ReliabilityQosPolicyKind::Reliable
         {
             if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
-                let cache = Arc::downgrade(&self.datawriter_cache);
-                stateful_writer.set_all_acked_callback(Arc::new(move |max_acked| {
-                    if let Some(cache) = cache.upgrade() {
-                        if let Ok(mut cache) = cache.lock() {
-                            let _ = cache.remove_changes_acked_up_to(max_acked);
-                        }
-                    }
-                }));
+                self.set_all_acked_callback(stateful_writer, true);
             }
         }
 
@@ -515,6 +510,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             ))),
             wlp_logic,
             current_coherent_start: Arc::new(Mutex::new(None)),
+            all_acked_callback_set: Arc::new(AtomicBool::new(false)),
         };
         let writer_arc = Arc::new(writer.clone());
         let weak_ref = Arc::downgrade(&writer_arc);
@@ -1495,7 +1491,8 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         // 5. Best-effort-only / no-reliable-reader writers get no ACKNACK, so the send
         // just completed is the only chance to purge. Runs after the cache lock is
         // released so the removal callback can re-lock it. No-op unless the all-acked
-        // callback is registered (volatile + keep_all + !strict + reliable).
+        // callback is registered (volatile + keep_all + !strict + reliable, or after a
+        // volatile writer's first unregister).
         if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
             debug!("[history-strict] trigger=send-complete seq={}", seq_num.to_i64());
             stateful_writer.process_acked_changes();
@@ -1536,6 +1533,24 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             buf.extend_from_slice(bytes);
             Ok(())
         })
+    }
+
+    fn set_all_acked_callback(&self, stateful_writer: &StatefulWriter, remove_acked_changes: bool) {
+        if self.all_acked_callback_set.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cache = Arc::downgrade(&self.datawriter_cache);
+        // May run inside unregister_instance_inner, which holds instances; lock only the history.
+        stateful_writer.set_all_acked_callback(Arc::new(move |max_acked| {
+            if let Some(cache) = cache.upgrade() {
+                if let Ok(mut cache) = cache.lock() {
+                    if remove_acked_changes {
+                        let _ = cache.remove_changes_acked_up_to(max_acked);
+                    }
+                    let _ = cache.remove_acked_unregistered_instances();
+                }
+            }
+        }));
     }
 
     fn register_instance_to_datawriter_cache(
@@ -1915,9 +1930,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 Some((_, _, InstanceState::Registered)) => {
                     return Ok(handle);
                 }
-                Some((_, _, InstanceState::Unregistered))
-                | Some((_, _, InstanceState::Disposed))
-                | None => {}
+                Some((_, _, InstanceState::Disposed)) | None => {}
             }
 
             instances
@@ -1983,24 +1996,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         let mut instances = self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
         match instances.get(&resolved_handle) {
-            Some((_, _, InstanceState::Registered)) | Some((_, _, InstanceState::Unregistered)) => {
-            }
+            Some((_, _, InstanceState::Registered)) => {}
             Some((_, _, InstanceState::Disposed)) => {
                 return Ok(());
             }
             None => {
                 return Err(DdsError::BadParameter);
-            }
-        }
-
-        instances
-            .insert(resolved_handle, (serialized_key.clone(), timestamp, InstanceState::Disposed));
-
-        let monitor_guard =
-            self.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        if !resolved_handle.is_nil() {
-            if let Some(monitor) = monitor_guard.as_ref() {
-                monitor.cancel_instance(&resolved_handle);
             }
         }
 
@@ -2013,6 +2014,17 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             resolved_handle,
             Some(timestamp.into()),
         )?;
+
+        instances
+            .insert(resolved_handle, (serialized_key.clone(), timestamp, InstanceState::Disposed));
+
+        let monitor_guard =
+            self.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        if !resolved_handle.is_nil() {
+            if let Some(monitor) = monitor_guard.as_ref() {
+                monitor.cancel_instance(&resolved_handle);
+            }
+        }
 
         self.update_liveliness()?;
 
@@ -2030,20 +2042,28 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         let _operation = self.lifecycle.begin_operation()?;
         let mut instances = self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
-        match instances.get(&resolved_handle) {
-            Some((_, _, InstanceState::Registered)) => {}
-            Some((_, _, _)) => {
-                return Err(DdsError::BadParameter);
-            }
-            None => {
-                return Err(DdsError::BadParameter);
-            }
+        if !instances.contains_key(&resolved_handle) {
+            return Err(DdsError::BadParameter);
         }
 
-        instances.insert(
+        let qos = self.get_qos_arc()?;
+        let change_kind = if qos.writer_data_lifecycle.autodispose_unregistered_instances {
+            ChangeKind::NotAliveDisposedUnregistered
+        } else {
+            ChangeKind::NotAliveUnregistered
+        };
+
+        let wire_key = self.key_to_wire_payload(&serialized_key, typed)?;
+        let seq_num = self.add_change_serialized(
+            change_kind,
+            &wire_key,
             resolved_handle,
-            (serialized_key.clone(), timestamp, InstanceState::Unregistered),
-        );
+            Some(timestamp.into()),
+        )?;
+
+        if let Some((key, _, _)) = instances.remove(&resolved_handle) {
+            self.key_instances.lock().map_err(|e| DdsError::Error(e.to_string()))?.remove(&key);
+        }
 
         let monitor_guard =
             self.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))?;
@@ -2051,20 +2071,16 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             monitor.cancel_instance(&resolved_handle);
         }
 
-        let change_kind =
-            if self.get_qos_arc()?.writer_data_lifecycle.autodispose_unregistered_instances {
-                ChangeKind::NotAliveDisposedUnregistered
-            } else {
-                ChangeKind::NotAliveUnregistered
-            };
-
-        let wire_key = self.key_to_wire_payload(&serialized_key, typed)?;
-        self.add_change_serialized(
-            change_kind,
-            &wire_key,
-            resolved_handle,
-            Some(timestamp.into()),
-        )?;
+        if qos.durability.kind == DurabilityQosPolicyKind::Volatile {
+            let rtps_writer = self.get_rtps_writer()?;
+            if let Some(stateful_writer) = rtps_writer.as_any().downcast_ref::<StatefulWriter>() {
+                self.set_all_acked_callback(stateful_writer, false);
+            }
+        }
+        self.datawriter_cache
+            .lock()
+            .map_err(|e| DdsError::Error(e.to_string()))?
+            .unregister_instance(resolved_handle, seq_num)?;
 
         self.update_liveliness()?;
 
@@ -2097,8 +2113,14 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             };
 
             instance_handle = if let Some(h) = existing_handle {
+                let mut instances =
+                    self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+                if let Some((_, _, state)) = instances.get_mut(&h) {
+                    *state = InstanceState::Registered;
+                }
                 h
             } else {
+                self.register_instance_to_datawriter_cache(computed_handle)?;
                 {
                     let mut instances =
                         self.instances.lock().map_err(|e| DdsError::Error(e.to_string()))?;

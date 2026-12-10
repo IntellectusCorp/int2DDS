@@ -44,6 +44,5 @@ pub type DomainId = i32;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum InstanceState {
     Registered,
-    Unregistered,
     Disposed,
 }
