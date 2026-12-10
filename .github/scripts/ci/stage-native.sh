@@ -6,10 +6,9 @@
 #        .github/scripts/ci/stage-native.sh aarch64-apple-darwin macos-arm64 0.1.3
 #
 # max_glibc is the highest GLIBC_* symbol version the artifact may require.
-# It differs per architecture because the builder images differ: the x86_64 and
-# aarch64 gnu artifacts come out of manylinux_2_28 (AlmaLinux 8), while armhf is
-# still cross-built on ubuntu 22.04 — every older armhf builder is EOL.
-# Defaulting to 2.35 keeps the macOS and musl callers unchanged.
+# release.yml passes 2.28 for all three gnu arches: x86_64 and aarch64 build in
+# manylinux_2_28 (AlmaLinux 8) and armhf in debian 10. The 2.35 default only
+# matters to callers that pass no value; macOS and musl never check it.
 set -euo pipefail
 
 triple="${1:?usage: stage-native.sh <triple> <dist_name> <version> [libc] [max_glibc]}"

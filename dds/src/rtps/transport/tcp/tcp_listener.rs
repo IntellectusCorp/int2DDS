@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 use log::{error, log, warn};
 use mio::Token;
 
-use crate::rtps::transport::tcp::connection_registry::TcpSocketTuning;
-use crate::rtps::transport::tcp::framing::{
-    TcpBufferPool, TcpFrame, TcpFrameKind, TcpFrameReadState, TcpReadOutcome,
+use crate::rtps::transport::framing::{
+    Frame, FrameBufferPool, FrameKind, FrameReadState, ReadOutcome,
 };
+use crate::rtps::transport::tcp::connection_registry::TcpSocketTuning;
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
 use crate::rtps::transport::tls::policy::{TlsPolicyHandle, VerifiedPeer};
 use crate::rtps::transport::tls::rejection::{rejection_reason, TlsRejectionReason};
@@ -21,14 +21,14 @@ const FIRST_CONNECTION_TOKEN: usize = 100_000;
 pub(crate) struct IncomingTcpMessage {
     pub(crate) data: bytes::Bytes,
     pub(crate) source: SocketAddr,
-    pub(crate) kind: TcpFrameKind,
+    pub(crate) kind: FrameKind,
     pub(crate) peer_identity: Option<[u8; IDENTITY_LEN]>,
 }
 
 struct TcpReadConnection {
     stream: mio::net::TcpStream,
     source: SocketAddr,
-    frame_state: TcpFrameReadState,
+    frame_state: FrameReadState,
     tls: Option<rustls::ServerConnection>,
     /// Generation of the policy the handshake follows.
     tls_generation: u64,
@@ -43,8 +43,8 @@ pub(crate) struct TcpListener {
     socket: mio::net::TcpListener,
     connections: HashMap<Token, TcpReadConnection>,
     next_connection_token: usize,
-    buffer_pool: Arc<TcpBufferPool>,
-    ready_frames: Vec<TcpFrame>,
+    buffer_pool: Arc<FrameBufferPool>,
+    ready_frames: Vec<Frame>,
     ready_messages: VecDeque<IncomingTcpMessage>,
     tuning: TcpSocketTuning,
     tls_policy: Option<Arc<TlsPolicyHandle>>,
@@ -83,7 +83,7 @@ impl TcpListener {
             socket,
             connections: HashMap::new(),
             next_connection_token: FIRST_CONNECTION_TOKEN,
-            buffer_pool: TcpBufferPool::new(),
+            buffer_pool: FrameBufferPool::new(),
             ready_frames: Vec::new(),
             ready_messages: VecDeque::new(),
             tuning,
@@ -219,7 +219,7 @@ impl TcpListener {
                 TcpReadConnection {
                     stream,
                     source,
-                    frame_state: TcpFrameReadState::default(),
+                    frame_state: FrameReadState::default(),
                     tls,
                     tls_generation,
                     tls_handshake_deadline,
@@ -331,7 +331,7 @@ impl TcpListener {
                 );
             }
         }
-        let terminal = matches!(read_result, Ok(TcpReadOutcome::Closed) | Err(_));
+        let terminal = matches!(read_result, Ok(ReadOutcome::Closed) | Err(_));
         for frame in self.ready_frames.drain(..) {
             self.ready_messages.push_back(IncomingTcpMessage {
                 data: frame.payload,
@@ -350,7 +350,7 @@ impl TcpListener {
             return Ok(Some(message));
         }
         match read_result {
-            Ok(TcpReadOutcome::WouldBlock | TcpReadOutcome::Closed) => Ok(None),
+            Ok(ReadOutcome::WouldBlock | ReadOutcome::Closed) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -465,7 +465,7 @@ mod tests {
 
     use mio::{Events, Poll};
 
-    use crate::rtps::transport::tcp::framing::{test_framed, test_message};
+    use crate::rtps::transport::framing::{test_framed, test_message};
     use crate::rtps::transport::tcp::sync_connection::{OutboundConnection, SendOutcome};
     use crate::rtps::transport::tls::client::TlsClient;
     use crate::rtps::transport::tls::TlsConfig;
@@ -632,10 +632,10 @@ mod tests {
         let second = next_message(&mut listener, &mut poll, "second");
 
         assert_eq!(first.source, source);
-        assert_eq!(first.kind, TcpFrameKind::Discovery);
+        assert_eq!(first.kind, FrameKind::Discovery);
         assert_eq!(first.data.as_ref(), discovery.as_slice());
         assert_eq!(second.source, source);
-        assert_eq!(second.kind, TcpFrameKind::UserData);
+        assert_eq!(second.kind, FrameKind::UserData);
         assert_eq!(second.data.as_ref(), user.as_slice());
         assert!(listener.get_message(connection_token, poll.registry()).unwrap().is_none());
 
@@ -737,7 +737,7 @@ mod tests {
         };
 
         assert_eq!(listener.connection_count(), 1);
-        assert_eq!(received.kind, TcpFrameKind::Discovery);
+        assert_eq!(received.kind, FrameKind::Discovery);
         assert_eq!(received.data.as_ref(), frame.as_slice());
 
         let connection = client.join().unwrap();

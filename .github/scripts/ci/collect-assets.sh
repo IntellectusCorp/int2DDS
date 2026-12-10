@@ -9,9 +9,10 @@ version="${1:?usage: collect-assets.sh <version> <artifact_root> <out_dir>}"
 artifact_root="${2:?}"
 out_dir="${3:?}"
 
-# nupkg/snupkg/wheel/sdist/jar filenames use the base version (prerelease suffix
+# nupkg/snupkg/wheel/jar filenames use the base version (prerelease suffix
 # stripped) — the same value check-version.sh enforces on the source version
-# fields. dotnet-libs.zip and the 13 native archives use the full tag version.
+# fields. dotnet-libs.zip, python-sdist.tar.gz and the 13 native archives use the
+# full tag version.
 base_version="${version%%-*}"
 
 rm -rf "$out_dir"
@@ -26,6 +27,16 @@ find "$artifact_root" -type f \
      -o -name '*.jar' -o -name '*.spdx.json' -o -name '*.cdx.json' \) \
   -not -name 'int2dds-ffi-*' \
   -exec cp {} "$out_dir/" \;
+
+# The sdist comes out of python -m build as int2dds-<base_version>.tar.gz, which
+# looks like a native archive with the platform missing. Rename the release copy
+# only; the packages-python artifact keeps the PEP 625 name a PyPI upload needs.
+sdist="$out_dir/int2dds-$base_version.tar.gz"
+if [[ ! -f "$sdist" ]]; then
+  echo "ERROR: missing Python sdist int2dds-$base_version.tar.gz" >&2
+  exit 1
+fi
+mv "$sdist" "$out_dir/int2dds-$version-python-sdist.tar.gz"
 
 expected=27
 actual="$(find "$out_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')"
@@ -53,7 +64,7 @@ done
 
 # Screening the remaining 12 (3 C# + 8 Python + 1 Java) by total count alone would
 # let a wrong filename (e.g. base/full version confusion) pass, because the count
-# is still 25. Check these 12 by exact name too.
+# is still 27. Check these 12 by exact name too.
 for f in "Int2Dds.$base_version.nupkg" \
          "Int2Dds.$base_version.snupkg" \
          "Int2Dds-$version-dotnet-libs.zip"; do
@@ -72,8 +83,8 @@ for tag in win_amd64 win_arm64 \
     exit 1
   fi
 done
-if [[ ! -f "$out_dir/int2dds-$base_version.tar.gz" ]]; then
-  echo "ERROR: missing Python sdist int2dds-$base_version.tar.gz" >&2
+if [[ ! -f "$out_dir/int2dds-$version-python-sdist.tar.gz" ]]; then
+  echo "ERROR: missing Python sdist int2dds-$version-python-sdist.tar.gz" >&2
   exit 1
 fi
 

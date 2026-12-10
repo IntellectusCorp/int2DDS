@@ -16,8 +16,9 @@ use mio::Waker;
 
 use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::transport::error::{transport_io_error, TransportErrorCode};
+use crate::rtps::transport::framing::{FrameBufferPool, FrameKind};
 use crate::rtps::transport::plugin::IncomingMessage;
-use crate::rtps::transport::tcp::framing::{TcpBufferPool, TcpFrameKind};
+use crate::rtps::transport::tcp::sync_connection::SEND_QUEUE_BYTE_BUDGET;
 
 /// OS keepalive tuning applied to every inbound and outbound stream.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +36,7 @@ pub(crate) struct TcpSocketTuning {
     pub(crate) so_sndbuf: Option<usize>,
     pub(crate) unacked_timeout: Option<Duration>,
     pub(crate) keepalive: Option<KeepaliveParams>,
+    pub(crate) send_queue_bytes: usize,
 }
 
 impl Default for TcpSocketTuning {
@@ -45,6 +47,7 @@ impl Default for TcpSocketTuning {
             so_sndbuf: None,
             unacked_timeout: None,
             keepalive: None,
+            send_queue_bytes: SEND_QUEUE_BYTE_BUDGET,
         }
     }
 }
@@ -124,11 +127,11 @@ struct BackoffState {
     next_attempt: Instant,
 }
 
-type BackoffKey = (SocketAddr, TcpFrameKind);
+type BackoffKey = (SocketAddr, FrameKind);
 
 pub(crate) struct ConnectionRegistry {
     pub(crate) tuning: TcpSocketTuning,
-    buffer_pool: Arc<TcpBufferPool>,
+    buffer_pool: Arc<FrameBufferPool>,
     backoff: DashMap<BackoffKey, BackoffState>,
 
     self_delivery_tx: Sender<IncomingMessage>,
@@ -147,7 +150,7 @@ impl ConnectionRegistry {
         let (self_delivery_tx, self_delivery_rx) = flume::bounded(SELF_DELIVERY_COUNT_BACKSTOP);
         Self {
             tuning,
-            buffer_pool: TcpBufferPool::new(),
+            buffer_pool: FrameBufferPool::new(),
             backoff: DashMap::new(),
             self_delivery_tx,
             self_delivery_rx: Mutex::new(Some(self_delivery_rx)),
@@ -175,7 +178,7 @@ impl ConnectionRegistry {
         Some(message)
     }
 
-    pub(crate) fn buffer_pool(&self) -> &Arc<TcpBufferPool> {
+    pub(crate) fn buffer_pool(&self) -> &Arc<FrameBufferPool> {
         &self.buffer_pool
     }
 
@@ -202,10 +205,10 @@ impl ConnectionRegistry {
     pub(crate) fn deliver_to_self(
         &self,
         source: SocketAddr,
-        kind: TcpFrameKind,
+        kind: FrameKind,
         data: &[u8],
     ) -> io::Result<bool> {
-        if kind != TcpFrameKind::UserData {
+        if kind != FrameKind::UserData {
             return Ok(false);
         }
 
@@ -223,7 +226,11 @@ impl ConnectionRegistry {
             ));
         }
 
-        let msg = IncomingMessage { data: self.buffer_pool.copy_from_slice(data), source };
+        let msg = IncomingMessage {
+            data: self.buffer_pool.copy_from_slice(data),
+            source,
+            peer_identity: None,
+        };
         match self.self_delivery_tx.try_send(msg) {
             Ok(()) => {
                 if let Ok(guard) = self.self_delivery_waker.lock() {
@@ -266,7 +273,7 @@ mod tests {
         let registry = registry();
         let peer: SocketAddr = "127.0.0.1:7400".parse().unwrap();
         for kind in [io::ErrorKind::TimedOut, io::ErrorKind::InvalidData] {
-            let key = (peer, TcpFrameKind::UserData);
+            let key = (peer, FrameKind::UserData);
             let error = io::Error::from(kind);
             for _ in 0..6 {
                 registry.note_connect_failure(key, &error);
@@ -284,7 +291,7 @@ mod tests {
     fn a_refusal_does_not_grow_the_delay() {
         let registry = registry();
         let peer: SocketAddr = "127.0.0.1:7400".parse().unwrap();
-        let key = (peer, TcpFrameKind::Discovery);
+        let key = (peer, FrameKind::Discovery);
         let error = io::Error::from(io::ErrorKind::ConnectionRefused);
         registry.note_connect_failure(key, &error);
         let first = registry.backoff_remaining(key).unwrap();
@@ -300,12 +307,12 @@ mod tests {
         let registry = registry();
         let peer: SocketAddr = "127.0.0.1:7400".parse().unwrap();
         let error = io::Error::from(io::ErrorKind::ConnectionRefused);
-        registry.note_connect_failure((peer, TcpFrameKind::UserData), &error);
-        assert!(registry.backoff_remaining((peer, TcpFrameKind::Discovery)).is_none());
-        assert!(registry.backoff_remaining((peer, TcpFrameKind::UserData)).is_some());
+        registry.note_connect_failure((peer, FrameKind::UserData), &error);
+        assert!(registry.backoff_remaining((peer, FrameKind::Discovery)).is_none());
+        assert!(registry.backoff_remaining((peer, FrameKind::UserData)).is_some());
 
         registry.clear_peer_backoff(peer);
-        assert!(registry.backoff_remaining((peer, TcpFrameKind::UserData)).is_none());
+        assert!(registry.backoff_remaining((peer, FrameKind::UserData)).is_none());
     }
 
     #[test]
@@ -325,6 +332,7 @@ mod tests {
                 interval: Duration::from_secs(3),
                 retries: 2,
             }),
+            send_queue_bytes: SEND_QUEUE_BYTE_BUDGET,
         };
         apply_socket_tuning(&client, &tuning);
         apply_socket_tuning(&accepted, &tuning);
@@ -342,8 +350,8 @@ mod tests {
     fn self_delivery_wakes_the_poller_and_releases_queued_bytes() {
         let registry = registry();
         let source: SocketAddr = "127.0.0.1:7400".parse().unwrap();
-        assert!(!registry.deliver_to_self(source, TcpFrameKind::Discovery, b"discovery").unwrap());
-        assert!(registry.deliver_to_self(source, TcpFrameKind::UserData, b"user").unwrap());
+        assert!(!registry.deliver_to_self(source, FrameKind::Discovery, b"discovery").unwrap());
+        assert!(registry.deliver_to_self(source, FrameKind::UserData, b"user").unwrap());
         assert_eq!(registry.self_delivery_bytes.load(Ordering::Acquire), 4);
 
         let mut poll = Poll::new().unwrap();

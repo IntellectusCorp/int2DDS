@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,14 +17,14 @@ use log::{debug, info};
 use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::common::locator::{is_same_host, Locator};
 use crate::rtps::transport::error::{transport_io_error, TransportErrorCode};
-use crate::rtps::transport::peer_spec::PeerSpec;
+use crate::rtps::transport::framing::FrameKind;
+use crate::rtps::transport::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
+use crate::rtps::transport::peer_gate::{candidates, resolve_peers, DialGate};
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::tcp::connection_registry::{
     ConnectionRegistry, KeepaliveParams, TcpSocketTuning,
 };
-use crate::rtps::transport::tcp::framing::TcpFrameKind;
-use crate::rtps::transport::tcp::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
 use crate::rtps::transport::tcp::tcp_listener::TcpListener;
 use crate::rtps::transport::tcp::tcp_sender::TcpSender;
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
@@ -40,14 +40,7 @@ pub(crate) struct TcpTransportPlugin {
     working_ips: Vec<String>,
     listener_port: u16,
 
-    /// The dial gate for addresses outside this domain's port block: a peer
-    /// declared with a port may sit anywhere, so it is named exactly.
-    dial_allowed: Vec<SocketAddr>,
-
-    /// The hosts the configuration names, this one included. A participant on
-    /// one of them is reachable anywhere in this domain's port block, whatever
-    /// slot it settled on.
-    dial_allowed_hosts: HashSet<IpAddr>,
+    dial_gate: DialGate,
 
     /// Where announcements go, and how that list settles as peers answer or
     /// fail to.
@@ -58,8 +51,6 @@ pub(crate) struct TcpTransportPlugin {
 
     /// Dial peers discovered at runtime that are not in `initial_peers`
     accept_undefined_peers: bool,
-
-    port_manager: PortManager,
 
     /// Addresses already named by `report_unreachable_peer`, so one
     /// misconfigured peer is reported once instead of every announcement.
@@ -122,7 +113,7 @@ impl TcpTransportPlugin {
         tls_config: Option<Arc<TlsConfig>>,
         tcp_config: TcpConfig,
     ) -> io::Result<Self> {
-        let peers = Self::resolve_peers(&tcp_config.initial_peers);
+        let peers = resolve_peers(&tcp_config.initial_peers);
 
         // TCP has no multicast: a peer is reached because it was named, never
         // because it was overheard. With the dial gate closed, an empty list is
@@ -148,15 +139,14 @@ impl TcpTransportPlugin {
             ));
         }
 
+        let port_manager = tcp_config.port_manager;
         let pinned = bind_ip.parse::<IpAddr>().ok().filter(|ip| !ip.is_unspecified());
-        let dial_allowed = Self::allowed_dial_addresses(&peers, pinned);
-        let dial_allowed_hosts = Self::allowed_dial_hosts(&peers, pinned);
+        let dial_gate = DialGate::new(&peers, pinned, Self::domain_block(domain_id, &port_manager));
         let announce_targets = Mutex::new(AnnounceTargets::new(
-            Self::candidates(
-                domain_id,
+            candidates(
                 &peers,
+                |index| port_manager.calculate_tcp_physical_port(domain_id, index).ok(),
                 tcp_config.peer_search_slots,
-                tcp_config.port_manager,
             ),
             Some(PEER_PRUNE_DELAY),
             Instant::now(),
@@ -172,6 +162,7 @@ impl TcpTransportPlugin {
                 interval: tcp_config.keepalive_timeout,
                 retries: tcp_config.keepalive_max_misses,
             }),
+            send_queue_bytes: tcp_config.send_queue_bytes,
         };
 
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -222,12 +213,10 @@ impl TcpTransportPlugin {
             participant_id,
             working_ips,
             listener_port,
-            dial_allowed,
-            dial_allowed_hosts,
+            dial_gate,
             announce_targets,
             public_address: tcp_config.public_address,
             accept_undefined_peers: tcp_config.accept_undefined_peers,
-            port_manager: tcp_config.port_manager,
             reported_unreachable: Mutex::new(HashSet::new()),
             shutdown,
             sender,
@@ -401,134 +390,23 @@ impl TcpTransportPlugin {
             .collect()
     }
 
-    /// The addresses discovery may rewrite a peer on this host to: loopback, and
-    /// the pinned egress address when this host owns it. Empty for a peer anywhere
-    /// else.
-    fn same_host_forms(ip: IpAddr, pinned: Option<IpAddr>) -> Vec<IpAddr> {
-        if !is_same_host(SocketAddr::new(ip, 0)) {
-            return Vec::new();
-        }
-        let loopback = match ip {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        std::iter::once(loopback)
-            .chain(pinned.filter(|pinned| {
-                pinned.is_ipv4() == ip.is_ipv4() && is_same_host(SocketAddr::new(*pinned, 0))
-            }))
-            .collect()
-    }
-
-    /// Every address an outbound dial is permitted to reach: the configured
-    /// peers, plus the addresses discovery substitutes for the ones that live on
-    /// this host.
-    fn allowed_dial_addresses(
-        initial_peers: &[PeerSpec],
-        pinned: Option<IpAddr>,
-    ) -> Vec<SocketAddr> {
-        let mut allowed = Vec::new();
-        for peer in initial_peers {
-            let Some(port) = peer.port else {
-                continue;
-            };
-            let forms = std::iter::once(peer.ip).chain(Self::same_host_forms(peer.ip, pinned));
-            for addr in forms.map(|ip| SocketAddr::new(ip, port)) {
-                if !allowed.contains(&addr) {
-                    allowed.push(addr);
-                }
-            }
-        }
-        allowed
-    }
-
-    /// Every host an outbound dial is permitted to reach: the configured hosts,
-    /// plus the addresses that stand for the ones living on this host.
-    fn allowed_dial_hosts(initial_peers: &[PeerSpec], pinned: Option<IpAddr>) -> HashSet<IpAddr> {
-        initial_peers
-            .iter()
-            .flat_map(|peer| std::iter::once(peer.ip).chain(Self::same_host_forms(peer.ip, pinned)))
-            .collect()
-    }
-
-    /// Settle the configured list into the peers this participant announces to.
-    ///
-    /// A host given the wildcard port says its ports are unknown and stands for
-    /// every participant slot of the domain. A host given a real port says the
-    /// opposite and stands for that one address. Naming the same host both ways
-    /// is a contradiction, and the wider reading wins: the wildcard is what the
-    /// operator meant to search, and the ports written beside it would only
-    /// narrow what they already asked to be searched in full.
-    fn resolve_peers(initial_peers: &[PeerSpec]) -> Vec<PeerSpec> {
-        let searched: HashSet<IpAddr> =
-            initial_peers.iter().filter(|peer| peer.port.is_none()).map(|peer| peer.ip).collect();
-
-        let mut peers: Vec<PeerSpec> = Vec::with_capacity(initial_peers.len());
-        for peer in initial_peers {
-            if peer.port.is_some() && searched.contains(&peer.ip) {
-                log::debug!(
-                    "[TcpTransportPlugin] {} also carries the wildcard port, searching its \
-                     whole domain range instead",
-                    peer.ip
-                );
-                continue;
-            }
-            if !peers.contains(peer) {
-                peers.push(*peer);
-            }
-        }
-        peers
-    }
-
-    /// The addresses announcements start out going to.
-    ///
-    /// A peer declared with a port is one address and is marked as such, so the
-    /// list keeps it whatever happens. A peer named by host alone becomes one
-    /// address per participant slot the configuration says a host may hold,
-    /// which is guesswork the list is free to narrow down.
-    fn candidates(
-        domain_id: u32,
-        peers: &[PeerSpec],
-        slots: u32,
-        port_manager: PortManager,
-    ) -> Vec<(SocketAddr, bool)> {
-        let slot = |index: u32| port_manager.calculate_tcp_physical_port(domain_id, index).ok();
-        peers
-            .iter()
-            .flat_map(|peer| {
-                let declared = peer.port.is_some();
-                peer.expand(slot, slots).into_iter().map(move |addr| (addr, declared))
-            })
-            .collect()
-    }
-
-    /// Whether `port` is one this domain hands out to its own participants.
-    ///
-    /// The block ends where the next domain's begins, so a port inside it can
-    /// only ever belong to a participant of this domain.
-    fn is_in_domain_block(&self, port: u16) -> bool {
-        let Ok(first) = self.port_manager.calculate_tcp_physical_port(self.domain_id, 0) else {
-            return false;
+    /// The ports this domain hands out to its TCP participants.
+    fn domain_block(domain_id: u32, port_manager: &PortManager) -> std::ops::RangeInclusive<u16> {
+        // No port at all for the domain's first slot leaves the block empty
+        let Ok(first) = port_manager.calculate_tcp_physical_port(domain_id, 0) else {
+            return std::ops::RangeInclusive::new(1, 0);
         };
 
         // Slots above 65535 have no port, so the block ends at u16::MAX
-        let last = self
-            .port_manager
-            .calculate_tcp_physical_port(self.domain_id, self.port_manager.max_tcp_participant_id())
+        let last = port_manager
+            .calculate_tcp_physical_port(domain_id, port_manager.max_tcp_participant_id())
             .unwrap_or(u16::MAX);
 
-        (first..=last).contains(&port)
+        first..=last
     }
 
-    /// Whether an outbound dial to `addr` is permitted. Restricted to the
-    /// configured hosts unless `accept_undefined_peers` is set or no peer was
-    /// configured at all (dial-all fallback).
-    ///
-    /// A configured host is trusted at any port of this domain's block, not only
-    /// at the ports that were written down. Which slot a participant settles on
-    /// depends on what else was running when it started, so pinning the gate to
-    /// the listed ports would leave a peer that shifted by one slot discovered
-    /// but unreachable. Narrowing inside a host buys nothing anyway — a host is
-    /// one trust boundary, and separating them is what TLS is for.
+    /// Whether an outbound dial to `addr` is permitted. Restricted to what the
+    /// dial gate admits unless `accept_undefined_peers` is set.
     ///
     /// Our own listener is exempt: nobody lists themselves as an initial peer,
     /// and what a Reader and a Writer of this participant exchange is not a dial
@@ -536,10 +414,7 @@ impl TcpTransportPlugin {
     fn should_dial(&self, addr: &SocketAddr) -> bool {
         self.sender.is_self_connection(addr)
             || self.accept_undefined_peers
-            || (self.dial_allowed.is_empty() && self.dial_allowed_hosts.is_empty())
-            || self.dial_allowed.contains(addr)
-            || (self.dial_allowed_hosts.contains(&addr.ip())
-                && self.is_in_domain_block(addr.port()))
+            || self.dial_gate.permits(addr)
     }
 
     /// Report a peer this participant has discovered but is not allowed to
@@ -565,7 +440,7 @@ impl TcpTransportPlugin {
     /// one locator per NIC, and skipping the ones not named is expected rather
     /// than a fault.
     fn report_unreachable_peer(&self, addr: &SocketAddr) {
-        if !self.dial_allowed_hosts.contains(&addr.ip()) && !is_same_host(*addr) {
+        if !self.dial_gate.names_host(&addr.ip()) && !is_same_host(*addr) {
             return;
         }
         let first_report = match self.reported_unreachable.lock() {
@@ -658,8 +533,8 @@ impl TransportPlugin for TcpTransportPlugin {
                 // which is the only evidence that settles a guessed address.
                 self.note_participant_at(addr);
                 let kind = match target {
-                    SendTarget::SEDPDiscovery(_) => TcpFrameKind::Discovery,
-                    SendTarget::UserData(_) => TcpFrameKind::UserData,
+                    SendTarget::SEDPDiscovery(_) => FrameKind::Discovery,
+                    SendTarget::UserData(_) => FrameKind::UserData,
                     SendTarget::SPDPDiscovery { .. } => unreachable!(),
                 };
                 self.sender.send_to(addr, kind, data)
@@ -694,7 +569,7 @@ impl TransportPlugin for TcpTransportPlugin {
 
     fn take_stream_source(&self) -> Option<MessageSource> {
         let listener = self.listener.lock().expect("tcp listener lock").take()?;
-        Some(MessageSource::Stream { listener, shared: Arc::clone(&self.shared) })
+        Some(MessageSource::Tcp { listener, shared: Arc::clone(&self.shared) })
     }
 
     fn port(&self) -> u16 {
@@ -768,19 +643,20 @@ impl Drop for TcpTransportPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::rtps::transport::peer_spec::DEFAULT_PARTICIPANTS_PER_HOST;
-    use crate::rtps::transport::tcp::framing::{test_framed, test_message};
+    use std::net::IpAddr;
     use std::sync::atomic::AtomicU32;
+
+    use crate::rtps::transport::framing::{test_framed, test_message};
+    use crate::rtps::transport::peer_spec::{PeerSpec, DEFAULT_PARTICIPANTS_PER_HOST};
 
     fn take_listener(plugin: &TcpTransportPlugin) -> TcpListener {
         match plugin.take_stream_source().expect("stream source") {
-            MessageSource::Stream { listener, .. } => listener,
+            MessageSource::Tcp { listener, .. } => listener,
             _ => panic!("expected a stream source"),
         }
     }
 
-    fn pump(listener: &mut TcpListener, count: usize) -> Vec<(TcpFrameKind, bytes::Bytes)> {
+    fn pump(listener: &mut TcpListener, count: usize) -> Vec<(FrameKind, bytes::Bytes)> {
         let mut poll = mio::Poll::new().expect("poll");
         let mut events = mio::Events::with_capacity(64);
         let listener_token = listener.register(poll.registry()).expect("register");
@@ -883,10 +759,14 @@ mod tests {
     fn a_same_host_peer_is_also_allowed_at_its_loopback_form() {
         let configured: SocketAddr = "127.0.0.2:8650".parse().unwrap();
 
-        let allowed = TcpTransportPlugin::allowed_dial_addresses(&[configured.into()], None);
+        let gate = DialGate::new(
+            &[configured.into()],
+            None,
+            TcpTransportPlugin::domain_block(0, &PortManager::default()),
+        );
 
-        assert!(allowed.contains(&configured));
-        assert!(allowed.contains(&"127.0.0.1:8650".parse().unwrap()));
+        assert!(gate.permits(&configured));
+        assert!(gate.permits(&"127.0.0.1:8650".parse().unwrap()));
     }
 
     /// A host named with a port stands for that address alone.
@@ -894,15 +774,14 @@ mod tests {
     fn a_host_named_with_a_port_is_one_address() {
         let declared: PeerSpec = "192.168.0.5:7400".parse().unwrap();
 
-        let peers = TcpTransportPlugin::resolve_peers(&[declared]);
+        let peers = resolve_peers(&[declared]);
 
         assert_eq!(peers, vec![declared]);
         assert_eq!(
-            TcpTransportPlugin::candidates(
-                0,
+            candidates(
                 &peers,
-                DEFAULT_PARTICIPANTS_PER_HOST,
-                PortManager::default()
+                |index| PortManager::default().calculate_tcp_physical_port(0, index).ok(),
+                DEFAULT_PARTICIPANTS_PER_HOST
             ),
             vec![("192.168.0.5:7400".parse().unwrap(), true)]
         );
@@ -913,11 +792,10 @@ mod tests {
     fn a_host_given_the_wildcard_is_the_whole_domain_range() {
         let named: PeerSpec = "192.168.0.5:0".parse().unwrap();
 
-        let candidates = TcpTransportPlugin::candidates(
-            0,
-            &TcpTransportPlugin::resolve_peers(&[named]),
+        let candidates = candidates(
+            &resolve_peers(&[named]),
+            |index| PortManager::default().calculate_tcp_physical_port(0, index).ok(),
             DEFAULT_PARTICIPANTS_PER_HOST,
-            PortManager::default(),
         );
 
         assert_eq!(candidates.len(), DEFAULT_PARTICIPANTS_PER_HOST as usize);
@@ -938,11 +816,10 @@ mod tests {
         let named: PeerSpec = "192.168.0.5:0".parse().unwrap();
 
         // Domain 232: slot 67 is 65534, slot 68 would be 65536
-        let candidates = TcpTransportPlugin::candidates(
-            232,
-            &TcpTransportPlugin::resolve_peers(&[named]),
+        let candidates = candidates(
+            &resolve_peers(&[named]),
+            |index| PortManager::default().calculate_tcp_physical_port(232, index).ok(),
             PortManager::default().max_tcp_participant_id() + 1,
-            PortManager::default(),
         );
         let ports: Vec<u16> = candidates.iter().map(|(addr, _)| addr.port()).collect();
 
@@ -976,11 +853,10 @@ mod tests {
             }
             let config = TcpConfig::from_property(&property, domain);
             assert_eq!(config.peer_search_slots, expected);
-            let candidates = TcpTransportPlugin::candidates(
-                domain,
+            let candidates = candidates(
                 &[wildcard, explicit],
+                |index| config.port_manager.calculate_tcp_physical_port(domain, index).ok(),
                 config.peer_search_slots,
-                config.port_manager,
             );
             assert_eq!(candidates.len(), expected as usize + 1);
             for (id, (addr, declared)) in candidates[..expected as usize].iter().enumerate() {
@@ -1039,7 +915,7 @@ mod tests {
         let declared: PeerSpec = "192.168.0.5:7400".parse().unwrap();
         let elsewhere: PeerSpec = "192.168.0.6:7400".parse().unwrap();
 
-        let peers = TcpTransportPlugin::resolve_peers(&[declared, named, elsewhere]);
+        let peers = resolve_peers(&[declared, named, elsewhere]);
 
         assert_eq!(peers, vec![named, elsewhere], "the port beside the searched host is dropped");
     }
@@ -1049,8 +925,8 @@ mod tests {
     fn no_host_is_taken_in_that_was_not_named() {
         let named: PeerSpec = "192.168.0.5:0".parse().unwrap();
 
-        assert_eq!(TcpTransportPlugin::resolve_peers(&[named]), vec![named]);
-        assert!(TcpTransportPlugin::resolve_peers(&[]).is_empty());
+        assert_eq!(resolve_peers(&[named]), vec![named]);
+        assert!(resolve_peers(&[]).is_empty());
     }
 
     /// With the dial gate closed and no peer named, the participant could
@@ -1226,9 +1102,13 @@ mod tests {
         let not_owned: IpAddr = "192.0.2.10".parse().unwrap();
         let loopback = PeerSpec::searched(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-        let hosts = TcpTransportPlugin::allowed_dial_hosts(&[loopback], Some(not_owned));
+        let gate = DialGate::new(
+            &[loopback],
+            Some(not_owned),
+            TcpTransportPlugin::domain_block(0, &PortManager::default()),
+        );
 
-        assert!(!hosts.contains(&not_owned), "{hosts:?}");
+        assert!(!gate.names_host(&not_owned));
     }
 
     /// A peer on another host is never rewritten, so the gate stays exactly as
@@ -1237,10 +1117,14 @@ mod tests {
     fn a_peer_on_another_host_is_left_as_configured() {
         let configured: SocketAddr = "203.0.113.7:8650".parse().unwrap();
 
-        assert_eq!(
-            TcpTransportPlugin::allowed_dial_addresses(&[configured.into()], None),
-            vec![configured]
+        let gate = DialGate::new(
+            &[configured.into()],
+            None,
+            TcpTransportPlugin::domain_block(0, &PortManager::default()),
         );
+
+        assert!(gate.permits(&configured));
+        assert!(!gate.permits(&"127.0.0.1:8650".parse().unwrap()));
     }
 
     /// Two participants on one host and domain both come up, on adjacent slots
@@ -1408,7 +1292,7 @@ mod tests {
 
         let received = pump(&mut listener, 1);
         assert_eq!(received.len(), 1, "receiver got no frame despite pid mismatch");
-        assert_eq!(received[0].0, TcpFrameKind::UserData);
+        assert_eq!(received[0].0, FrameKind::UserData);
         assert_eq!(received[0].1.as_ref(), test_framed(&rtps).as_slice());
 
         sender.close();
@@ -1461,10 +1345,10 @@ mod tests {
         assert_eq!(received.len(), 2, "both frames must arrive");
         let discovery_frame = received
             .iter()
-            .find(|(kind, _)| *kind == TcpFrameKind::Discovery)
+            .find(|(kind, _)| *kind == FrameKind::Discovery)
             .expect("discovery frame");
         let user_frame =
-            received.iter().find(|(kind, _)| *kind == TcpFrameKind::UserData).expect("user frame");
+            received.iter().find(|(kind, _)| *kind == FrameKind::UserData).expect("user frame");
         assert_eq!(discovery_frame.1.as_ref(), test_framed(&discovery).as_slice());
         assert_eq!(user_frame.1.as_ref(), test_framed(&user).as_slice());
         assert_eq!(sender.sender.connection_count(), 2);
@@ -1519,7 +1403,7 @@ mod tests {
 
         let received = pump(&mut listener, 1);
         assert_eq!(received.len(), 1, "the announcement must reach the peer that answers");
-        assert_eq!(received[0].0, TcpFrameKind::Discovery);
+        assert_eq!(received[0].0, FrameKind::Discovery);
         assert_eq!(received[0].1.as_ref(), test_framed(&announcement).as_slice());
 
         sender.close();

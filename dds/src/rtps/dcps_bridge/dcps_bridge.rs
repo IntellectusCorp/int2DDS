@@ -190,6 +190,9 @@ impl DcpsBridge {
         let (spdp_logic, sedp_logic, user_logic) = participant.get_logics();
 
         let _ = SendingHandler::get_instance(participant.clone(), Some(transport.port()));
+        // Last, with the prefix known and the participant running, so the dials
+        // an introduction starts are answered at once.
+        transport.register_bridge(guid_prefix);
 
         if let Ok(mut participants) = PARTICIPANTS.write() {
             participants.push(Arc::downgrade(&participant));
@@ -2407,7 +2410,7 @@ mod tests {
         message: &[u8],
     ) {
         let mut frame = Vec::new();
-        crate::rtps::transport::tcp::framing::encode_frame(message, &mut frame).unwrap();
+        crate::rtps::transport::framing::encode_frame(message, &mut frame).unwrap();
         connection.send(&frame).unwrap();
     }
 

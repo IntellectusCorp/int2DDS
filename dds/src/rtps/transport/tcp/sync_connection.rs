@@ -20,9 +20,9 @@ use crate::rtps::transport::tls::policy::VerifiedPeer;
 #[cfg(test)]
 use crate::rtps::transport::tls::{client::TlsClient, TlsConfig};
 
-/// How much a peer may owe the stream before frames are refused instead of
-/// queued. This is a bound on memory, not a congestion threshold, so it sits
-/// far above any backlog a peer that is merely behind can build up.
+/// Default for how much a peer may owe the stream before frames are refused.
+/// It bounds memory, yet a lossy link can stall a live peer longer than this
+/// many bytes take to send, so a fast writer may need a larger budget.
 pub(crate) const SEND_QUEUE_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 
 /// How long a peer may take no bytes at all while it still owes the stream.
@@ -112,6 +112,7 @@ pub(crate) struct OutboundConnection {
     state: Mutex<ConnectionState>,
     failed: AtomicBool,
     peer: Option<VerifiedPeer>,
+    send_queue_bytes: usize,
 }
 
 struct ConnectionState {
@@ -151,7 +152,7 @@ impl OutboundConnection {
     pub(crate) fn plain(socket: TcpStream, tuning: &TcpSocketTuning) -> io::Result<Self> {
         apply_socket_tuning(&socket, tuning);
         socket.set_nonblocking(true)?;
-        Ok(Self::over(Wire::Plain(socket)))
+        Ok(Self::over(Wire::Plain(socket), tuning.send_queue_bytes))
     }
 
     /// A connected socket whose TLS handshake has already completed.
@@ -165,7 +166,10 @@ impl OutboundConnection {
         socket.set_nonblocking(true)?;
         let peer =
             tls.peer_certificates().map(|chain| VerifiedPeer { chain: chain.to_vec(), generation });
-        let mut connection = Self::over(Wire::Tls(Box::new(rustls::StreamOwned::new(tls, socket))));
+        let mut connection = Self::over(
+            Wire::Tls(Box::new(rustls::StreamOwned::new(tls, socket))),
+            tuning.send_queue_bytes,
+        );
         connection.peer = peer;
         Ok(connection)
     }
@@ -175,7 +179,7 @@ impl OutboundConnection {
         self.peer.as_ref()
     }
 
-    fn over(wire: Wire) -> Self {
+    fn over(wire: Wire, send_queue_bytes: usize) -> Self {
         Self {
             state: Mutex::new(ConnectionState {
                 wire,
@@ -185,6 +189,7 @@ impl OutboundConnection {
             }),
             failed: AtomicBool::new(false),
             peer: None,
+            send_queue_bytes,
         }
     }
 
@@ -232,7 +237,7 @@ impl OutboundConnection {
 
         let tail = &frame[written..];
         if !tail.is_empty() {
-            if state.queued() + tail.len() > SEND_QUEUE_BYTE_BUDGET {
+            if state.queued() + tail.len() > self.send_queue_bytes {
                 return Ok(SendOutcome::Stalled);
             }
             state.pending.extend_from_slice(tail);
@@ -424,6 +429,64 @@ mod tests {
         drop(connection);
         drop(accepted);
         drop(listener);
+    }
+
+    /// Opens a connection to a peer that never reads, with kernel buffers small
+    /// enough that the backlog lands in the connection's own queue.
+    fn connect_to_a_silent_peer(
+        send_queue_bytes: usize,
+    ) -> (OutboundConnection, TcpStream, std::net::TcpListener) {
+        let listener =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        listener.set_recv_buffer_size(2 * 1024).unwrap();
+        listener.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        listener.listen(8).unwrap();
+        let listener = std::net::TcpListener::from(listener);
+        let tuning = TcpSocketTuning {
+            so_sndbuf: Some(4 * 1024),
+            send_queue_bytes,
+            ..TcpSocketTuning::default()
+        };
+        let connection = OutboundConnection::connect(
+            listener.local_addr().unwrap(),
+            &tuning,
+            None,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        (connection, accepted, listener)
+    }
+
+    #[test]
+    fn the_send_queue_budget_follows_the_tuning() {
+        const FRAMES: usize = 10;
+        let frame = vec![0x5au8; 32 * 1024];
+
+        let (small, small_peer, small_listener) = connect_to_a_silent_peer(64 * 1024);
+        let outcomes: Vec<_> = (0..FRAMES).map(|_| small.send(&frame).unwrap()).collect();
+        assert!(
+            outcomes.contains(&SendOutcome::Stalled),
+            "a 64 KiB budget took {FRAMES} frames of 32 KiB: {outcomes:?}"
+        );
+        assert!(!small.is_failed(), "a refused frame must leave the connection usable");
+
+        let (large, large_peer, large_listener) = connect_to_a_silent_peer(1024 * 1024);
+        for i in 0..FRAMES {
+            assert_eq!(
+                large.send(&frame).unwrap(),
+                SendOutcome::Sent,
+                "frame {i} was refused under a 1 MiB budget"
+            );
+        }
+
+        drop(small);
+        drop(small_peer);
+        drop(small_listener);
+        drop(large);
+        drop(large_peer);
+        drop(large_listener);
     }
 
     /// A backlog on its own must never cost the connection. Only a peer that

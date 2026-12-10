@@ -5,11 +5,14 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use mio::Waker;
+
 use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::common::locator::Locator;
 use crate::rtps::transport::shm::shm_listener::ShmListener;
 use crate::rtps::transport::tcp::connection_registry::ConnectionRegistry;
 use crate::rtps::transport::tcp::tcp_listener::TcpListener;
+use crate::rtps::transport::tls::identity::IDENTITY_LEN;
 use crate::rtps::transport::tls::policy::TlsPolicyHandle;
 use crate::rtps::transport::udp::udp_listener::UdpListener;
 use bytes::Bytes;
@@ -53,6 +56,8 @@ pub(crate) enum SendTarget<'a> {
 pub(crate) struct IncomingMessage {
     pub data: Bytes,
     pub source: SocketAddr,
+    /// Identity of the certificate the message's connection authenticated with.
+    pub peer_identity: Option<[u8; IDENTITY_LEN]>,
 }
 
 /// Source of incoming messages for a ListeningTask.
@@ -71,7 +76,56 @@ pub(crate) enum MessageSource {
 
     /// A listener that owns accepted connections and reassembles framed
     /// streams from them.
-    Stream { listener: TcpListener, shared: std::sync::Arc<ConnectionRegistry> },
+    Tcp { listener: TcpListener, shared: std::sync::Arc<ConnectionRegistry> },
+
+    /// A receive loop the transport owns end to end: it reads its own socket,
+    /// drives whatever state its protocol keeps, and hands each reassembled
+    /// message back through [`ListenLoopHandler`].
+    Loop(Box<dyn ListenLoop>),
+}
+
+/// Which listening task a message belongs to, named after the RTPS traffic it
+/// carries so a transport need not know the tasks themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryKind {
+    Discovery,
+    UserData,
+}
+
+/// Ends a blocked receive loop from another thread.
+pub(crate) trait LoopWaker: Send + Sync {
+    fn wake(&self) -> io::Result<()>;
+}
+
+impl LoopWaker for Waker {
+    fn wake(&self) -> io::Result<()> {
+        Waker::wake(self)
+    }
+}
+
+/// A receive loop owned by the transport that produced it.
+///
+/// The listening task starts the loop and takes its waker; everything the loop
+/// then needs from the task it asks for through [`ListenLoopHandler`]. This is
+/// what keeps a transport's receive path — its poll, its timers, its
+/// reassembly — out of the task.
+pub(crate) trait ListenLoop: Send {
+    /// Waker that ends the loop from another thread. Taken before `run`, since
+    /// `run` only returns once the loop is over.
+    fn shutdown_waker(&self) -> Arc<dyn LoopWaker>;
+
+    /// Run until the handler stops keeping it running or the loop fails.
+    fn run(self: Box<Self>, handler: &mut dyn ListenLoopHandler) -> io::Result<()>;
+}
+
+/// The listening task as its loop sees it.
+///
+/// Both methods run on the loop's own thread: `deliver` re-enters the task for
+/// every message, and `keep_running` is asked once per poll pass.
+pub(crate) trait ListenLoopHandler {
+    fn deliver(&mut self, kind: DeliveryKind, locator_kind: i32, message: IncomingMessage);
+
+    fn keep_running(&self) -> bool;
 }
 
 /// Transport plugin trait — the only interface RTPS logic depends on.
@@ -133,6 +187,20 @@ pub(crate) trait TransportPlugin: Send + Sync {
     fn announces_to_each_known_peer(&self) -> bool {
         false
     }
+
+    /// The locators the remote participant `owner` announced, as this transport
+    /// reaches them. Most transports send where a peer announced.
+    fn routed_locators(&self, _owner: GuidPrefix, locators: Vec<Locator>) -> Vec<Locator> {
+        locators
+    }
+
+    /// Called once the participant's GUID prefix is known, which is after the
+    /// transport is made. Only a transport configured with a Bridge acts on it.
+    fn register_bridge(&self, _prefix: GuidPrefix) {}
+
+    /// Where `owner`'s last QUIC message came from. QUIC answers a peer without a
+    /// listener there, so a peer that reconnected from a new address is reached.
+    fn note_quic_source(&self, _owner: GuidPrefix, _source: SocketAddr) {}
 
     /// Take ownership of the discovery multicast message source.
     ///
@@ -263,6 +331,19 @@ impl TransportPluginFactory {
                     multicast_if_ip,
                     working_ips,
                     UdpConfig::from_property(property, domain_id),
+                )?;
+                Ok(Box::new(plugin))
+            }
+            TransportType::Quic => {
+                use crate::rtps::transport::quic::quic_config::QuicConfig;
+                use crate::rtps::transport::quic::quic_transport_plugin::QuicTransportPlugin;
+                crate::rtps::transport::quic::engine::require_enterprise()?;
+                let plugin = QuicTransportPlugin::new(
+                    domain_id,
+                    participant_id,
+                    working_ips,
+                    tls_config,
+                    QuicConfig::from_property(property, domain_id),
                 )?;
                 Ok(Box::new(plugin))
             }
