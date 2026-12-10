@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::dcps::infrastructure::qos_policy::{
     PropertyQosPolicy, PROP_ACCEPT_UNDEFINED_PEERS, PROP_INITIAL_PEERS, PROP_TRANSPORT,
 };
+use crate::rtps::transport::bind_port::{bind_port_from_property, BindPort};
 use crate::rtps::transport::peer_spec::PeerSpec;
 use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::quic::quic_properties::*;
@@ -18,7 +19,7 @@ use crate::rtps::transport::TransportType;
 #[derive(Debug, Clone)]
 pub(crate) struct QuicConfig {
     pub transport_type: TransportType,
-    pub bind_port: Option<u16>,
+    pub bind_port: Result<BindPort, String>,
     /// As written; `QuicTransportPlugin` resolves it.
     pub public_address: Option<String>,
     pub initial_peers: Vec<PeerSpec>,
@@ -77,7 +78,7 @@ impl TransportConfig for QuicConfig {
                 .find_property(PROP_TRANSPORT)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(crate::rtps::transport::get_transport_type),
-            bind_port: prop_parse::<u16>(property, PROP_QUIC_BIND_PORT),
+            bind_port: bind_port_from_property(property, PROP_QUIC_BIND_PORT),
             public_address: text(property, PROP_QUIC_PUBLIC_ADDRESS),
             initial_peers: property
                 .find_property(PROP_INITIAL_PEERS)
@@ -190,7 +191,7 @@ mod tests {
     fn quic_config_defaults_when_property_missing() {
         let _env = clear_env();
         let cfg = QuicConfig::from_property(&PropertyQosPolicy::default(), 0);
-        assert_eq!(cfg.bind_port, None);
+        assert_eq!(cfg.bind_port, Ok(BindPort::Formula));
         assert_eq!(cfg.public_address, None);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(5_000));
         assert_eq!(cfg.dial_retry_interval, Some(Duration::from_millis(300)));
@@ -255,7 +256,7 @@ mod tests {
         p.add_property(PROP_QUIC_UDP_GRO, "false", false);
 
         let cfg = QuicConfig::from_property(&p, 0);
-        assert_eq!(cfg.bind_port, Some(17400));
+        assert_eq!(cfg.bind_port, Ok(BindPort::Fixed(17400)));
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1500));
         assert_eq!(cfg.ack_eliciting_threshold, 0);
         assert!(!cfg.udp_gro);
