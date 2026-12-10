@@ -374,6 +374,31 @@ struct SendPlan {
     unsent_change_types: Vec<UnsentChangeType>,
 }
 
+/// What one ReaderLocator needs on the wire, taken under the reader locator lock so that a
+/// send copies none of its subscription data.
+struct ReaderLocatorTarget {
+    locator: Locator,
+    guid_prefix: GuidPrefix,
+    remote_entity_id: EntityId,
+    highest_sent_change_sn: SequenceNumber,
+}
+
+impl ReaderLocatorTarget {
+    fn new(reader_locator: &ReaderLocator) -> Self {
+        Self {
+            locator: reader_locator.locator(),
+            guid_prefix: reader_locator.guid_prefix(),
+            remote_entity_id: reader_locator.remote_entity_id(),
+            highest_sent_change_sn: reader_locator.highest_sent_change_sn(),
+        }
+    }
+
+    /// The fields ReaderLocator equality compares.
+    fn identity(&self) -> (GuidPrefix, EntityId, Locator) {
+        (self.guid_prefix, self.remote_entity_id, self.locator.clone())
+    }
+}
+
 /// Plan one ReaderProxy's unsent changes, stopping after `upper_bound` when given.
 ///
 /// Advances the proxy's highest-sent mark as it goes, so the caller must send what
@@ -1774,7 +1799,7 @@ impl UserLogic {
                             std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
                         ),
                         rp.subscription_builtin_topic_data(),
-                        rp.generate_content_filter_info().is_some(),
+                        rp.content_filter_signatures().is_some(),
                     )
                 }),
                 |group, reader_unicast_locators| {
@@ -2094,7 +2119,7 @@ impl UserLogic {
     fn send_change_to_reader_locator(
         &self,
         change: &CacheChange,
-        reader_locator: &ReaderLocator,
+        reader_locator: &ReaderLocatorTarget,
         writer_entity_id: EntityId,
         participant: &Participant,
         max_message_size: usize,
@@ -2129,8 +2154,8 @@ impl UserLogic {
 
                 if MessageCreator::create_data_frag_msg(
                     change,
-                    Guid::new(reader_locator.guid_prefix(), EntityId::PARTICIPANT),
-                    reader_locator.remote_entity_id(),
+                    Guid::new(reader_locator.guid_prefix, EntityId::PARTICIPANT),
+                    reader_locator.remote_entity_id,
                     writer_entity_id,
                     fragment_num,
                     count as u16,
@@ -2143,9 +2168,10 @@ impl UserLogic {
                 )
                 .is_ok()
                 {
-                    if let Err(e) = self
-                        .send_rtps_message_to_locators(&[reader_locator.locator()], &send_buffer)
-                    {
+                    if let Err(e) = self.send_rtps_message_to_locators(
+                        std::slice::from_ref(&reader_locator.locator),
+                        &send_buffer,
+                    ) {
                         warn!("Failed to send DATA_FRAG message: {:?}", e);
                     }
                 }
@@ -2153,8 +2179,8 @@ impl UserLogic {
         } else {
             match MessageCreator::create_data_msg(
                 change,
-                Guid::new(reader_locator.guid_prefix(), EntityId::PARTICIPANT),
-                reader_locator.remote_entity_id(),
+                Guid::new(reader_locator.guid_prefix, EntityId::PARTICIPANT),
+                reader_locator.remote_entity_id,
                 writer_entity_id,
                 None, // No heartbeat
                 true, // Use inline QoS (default)
@@ -2162,9 +2188,10 @@ impl UserLogic {
                 &mut send_buffer,
             ) {
                 Ok(()) => {
-                    if let Err(e) = self
-                        .send_rtps_message_to_locators(&[reader_locator.locator()], &send_buffer)
-                    {
+                    if let Err(e) = self.send_rtps_message_to_locators(
+                        std::slice::from_ref(&reader_locator.locator),
+                        &send_buffer,
+                    ) {
                         warn!("Failed to send DATA message: {:?}", e);
                         // Continue sending other messages instead of aborting
                     }
@@ -2255,8 +2282,9 @@ impl UserLogic {
         writer: &StatelessWriter,
         cache: &WriterHistoryCache,
     ) -> RtpsResult<()> {
-        // Work off a snapshot so no send runs while the reader_locator lock is held.
-        let reader_locators: Vec<ReaderLocator> = {
+        // Grouped while the subscription data is borrowed under the lock, so that no send runs
+        // while it is held and the snapshot carries only what goes on the wire.
+        let (targets, grouping) = {
             let reader_locators = writer.reader_locator();
             let reader_locators_guard = reader_locators.lock().map_err(|e| {
                 RtpsError::new(
@@ -2265,21 +2293,23 @@ impl UserLogic {
                 )
             })?;
 
-            reader_locators_guard.iter().cloned().collect()
+            if reader_locators_guard.is_empty() {
+                return Ok(()); // Nothing to send
+            }
+
+            let grouping = group_targets_by_multicast(
+                reader_locators_guard.iter().enumerate().map(|(index, reader_locator)| {
+                    (index, reader_locator.subscription_builtin_topic_data(), false)
+                }),
+                |group, reader_unicast_locators| {
+                    self.transport.can_reach_group(group, reader_unicast_locators)
+                },
+            );
+            let targets: Vec<ReaderLocatorTarget> =
+                reader_locators_guard.iter().map(ReaderLocatorTarget::new).collect();
+
+            (targets, grouping)
         };
-
-        if reader_locators.is_empty() {
-            return Ok(()); // Nothing to send
-        }
-
-        let grouping = group_targets_by_multicast(
-            reader_locators.iter().enumerate().map(|(index, reader_locator)| {
-                (index, reader_locator.subscription_builtin_topic_data(), false)
-            }),
-            |group, reader_unicast_locators| {
-                self.transport.can_reach_group(group, reader_unicast_locators)
-            },
-        );
 
         let participant = self.get_upgraded_participant()?;
         let writer_entity_id = writer.endpoint_id();
@@ -2288,7 +2318,7 @@ impl UserLogic {
         let max_message_size = crate::common::env::get_max_message_size();
 
         let mut highest_sent: Vec<SequenceNumber> =
-            reader_locators.iter().map(|rl| rl.highest_sent_change_sn()).collect();
+            targets.iter().map(|target| target.highest_sent_change_sn).collect();
 
         for group in &grouping.multicast_groups {
             let group_start = group
@@ -2308,7 +2338,7 @@ impl UserLogic {
 
                     self.send_change_to_reader_locator(
                         &change,
-                        &reader_locators[index],
+                        &targets[index],
                         writer_entity_id,
                         &participant,
                         max_message_size,
@@ -2340,7 +2370,7 @@ impl UserLogic {
             while let Some(change) = cache.next_change_after(highest_sent[index]) {
                 self.send_change_to_reader_locator(
                     &change,
-                    &reader_locators[index],
+                    &targets[index],
                     writer_entity_id,
                     &participant,
                     max_message_size,
@@ -2349,7 +2379,16 @@ impl UserLogic {
             }
         }
 
-        {
+        // The list may have changed since the snapshot, so each entry is found by identity
+        // rather than by its position in the snapshot.
+        let advanced: HashMap<(GuidPrefix, EntityId, Locator), SequenceNumber> = targets
+            .iter()
+            .zip(&highest_sent)
+            .filter(|(target, sent_sn)| **sent_sn != target.highest_sent_change_sn)
+            .map(|(target, sent_sn)| (target.identity(), *sent_sn))
+            .collect();
+
+        if !advanced.is_empty() {
             let reader_locators_lock = writer.reader_locator();
             let mut reader_locators_guard = reader_locators_lock.lock().map_err(|e| {
                 RtpsError::new(
@@ -2358,17 +2397,14 @@ impl UserLogic {
                 )
             })?;
 
-            // The snapshot may be stale, so each entry is looked up by identity rather than
-            // by its position in the snapshot.
-            for (index, sent_reader_locator) in reader_locators.iter().enumerate() {
-                if highest_sent[index] == sent_reader_locator.highest_sent_change_sn() {
-                    continue;
-                }
-
-                if let Some(reader_locator) =
-                    reader_locators_guard.iter_mut().find(|rl| *rl == sent_reader_locator)
-                {
-                    reader_locator.set_highest_sent_change_sn(highest_sent[index]);
+            for reader_locator in reader_locators_guard.iter_mut() {
+                let identity = (
+                    reader_locator.guid_prefix(),
+                    reader_locator.remote_entity_id(),
+                    reader_locator.locator(),
+                );
+                if let Some(&sent_sn) = advanced.get(&identity) {
+                    reader_locator.set_highest_sent_change_sn(sent_sn);
                 }
             }
         }
@@ -4827,16 +4863,9 @@ impl UserLogic {
 
         // The lease travels with the reader through the filter: dropping it early
         // would reopen the reader to deletion mid-delivery.
-        let candidates = self
-            .get_matched_readers(remote_writer_guid, reader_id)?
-            .into_iter()
-            .map(|reader| {
-                let joined_groups = reader.multicast_locator_list();
-                (reader, joined_groups)
-            })
-            .collect();
+        let candidates = self.get_matched_readers(remote_writer_guid, reader_id)?;
 
-        Ok(readers_listening_on(candidates, arrival_group))
+        Ok(readers_listening_on(candidates, arrival_group, |reader| reader.multicast_locators()))
     }
 }
 

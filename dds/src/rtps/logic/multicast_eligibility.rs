@@ -11,10 +11,10 @@ use crate::{
     },
 };
 
-/// Whether a matched remote Reader can be served over multicast.
+/// Whether a matched remote Reader can be served over multicast, and on which group.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReaderMulticastVerdict {
-    Eligible { group_locators: Vec<Locator> },
+    Eligible { group_locator: Locator },
     Ineligible,
 }
 
@@ -32,62 +32,53 @@ pub(crate) fn evaluate_reader_multicast(
         return ReaderMulticastVerdict::Ineligible;
     }
 
-    let advertised_groups = subscription.multicast_locator_list();
-    let reader_unicast_locators = if advertised_groups.iter().any(names_an_ipv4_group) {
-        subscription.unicast_locator_list()
-    } else {
-        Vec::new()
-    };
-    let group_locators: Vec<Locator> = advertised_groups
-        .iter()
-        .filter(|locator| names_an_ipv4_group(locator))
-        .filter(|locator| is_reachable(locator, &reader_unicast_locators))
-        .cloned()
-        .collect();
-
-    if group_locators.is_empty() {
+    // A Reader advertising several groups is served by its first reachable one: one copy
+    // reaches it either way, and one group per Reader keeps the groups from splitting.
+    let advertised_groups = subscription.multicast_locators();
+    let reader_unicast_locators = subscription.unicast_locators();
+    let Some(group_locator) = advertised_groups.iter().find(|locator| {
+        names_an_ipv4_group(locator) && is_reachable(locator, reader_unicast_locators)
+    }) else {
         trace!(
             "[Multicast] Reader {} not eligible: none of its {} advertised group(s) is reachable",
             subscription.endpoint_guid(),
             advertised_groups.len()
         );
         return ReaderMulticastVerdict::Ineligible;
-    }
+    };
 
     trace!(
         "[Multicast] Reader {} eligible on {} of its {} advertised group(s)",
         subscription.endpoint_guid(),
-        group_locators.len(),
+        group_locator,
         advertised_groups.len()
     );
 
-    ReaderMulticastVerdict::Eligible { group_locators }
+    ReaderMulticastVerdict::Eligible { group_locator: group_locator.clone() }
 }
 
-/// Select, among the Readers a multicast DATA reached, the ones listening on the group it
-/// arrived on. Each candidate comes with the group locators that Reader joined.
+/// Keep, among the Readers a multicast DATA reached, the ones listening on the group it
+/// arrived on. `joined_groups` lends the group locators each Reader joined.
 pub(crate) fn readers_listening_on<R>(
-    candidates: Vec<(R, Vec<Locator>)>,
+    mut candidates: Vec<R>,
     arrival_group: &Locator,
+    joined_groups: impl Fn(&R) -> &[Locator],
 ) -> Vec<R> {
+    candidates.retain(|reader| {
+        let is_listening = joined_groups(reader)
+            .iter()
+            .any(|locator| names_an_ipv4_group(locator) && locator == arrival_group);
+
+        if !is_listening {
+            trace!(
+                "[Multicast] A Reader does not listen on {}, skipping the datagram",
+                arrival_group
+            );
+        }
+
+        is_listening
+    });
     candidates
-        .into_iter()
-        .filter(|(_, joined_groups)| {
-            let is_listening = joined_groups
-                .iter()
-                .any(|locator| names_an_ipv4_group(locator) && locator == arrival_group);
-
-            if !is_listening {
-                trace!(
-                    "[Multicast] A Reader does not listen on {}, skipping the datagram",
-                    arrival_group
-                );
-            }
-
-            is_listening
-        })
-        .map(|(reader, _)| reader)
-        .collect()
 }
 
 pub(crate) struct MulticastGroup<K> {
@@ -112,17 +103,9 @@ where
     let mut unicast_only: Vec<K> = Vec::new();
 
     for (target, subscription, has_content_filter) in targets {
-        // A Reader advertising several groups is served by its first reachable one: one copy
-        // reaches it either way, and one key per Reader keeps the groups from splitting.
-        let group_locator =
-            match evaluate_reader_multicast(subscription, has_content_filter, &is_reachable) {
-                ReaderMulticastVerdict::Eligible { group_locators } => {
-                    group_locators.into_iter().next()
-                }
-                ReaderMulticastVerdict::Ineligible => None,
-            };
-
-        let Some(locator) = group_locator else {
+        let ReaderMulticastVerdict::Eligible { group_locator: locator } =
+            evaluate_reader_multicast(subscription, has_content_filter, &is_reachable)
+        else {
             unicast_only.push(target);
             continue;
         };
@@ -228,6 +211,16 @@ mod tests {
         SequenceNumber::from_i64(value)
     }
 
+    type NamedReader = (&'static str, Vec<Locator>);
+
+    fn joined_groups(reader: &NamedReader) -> &[Locator] {
+        &reader.1
+    }
+
+    fn names(readers: Vec<NamedReader>) -> Vec<&'static str> {
+        readers.into_iter().map(|(name, _)| name).collect()
+    }
+
     #[test]
     fn a_reader_without_a_group_is_not_selected_for_an_arriving_datagram() {
         let arrival_group = group_locator(1);
@@ -240,9 +233,10 @@ mod tests {
                 ("unicast_only", Vec::new()),
             ],
             &arrival_group,
+            joined_groups,
         );
 
-        assert_eq!(selected, vec!["on_arrival_group"]);
+        assert_eq!(names(selected), vec!["on_arrival_group"]);
     }
 
     #[test]
@@ -252,9 +246,10 @@ mod tests {
         let selected = readers_listening_on(
             vec![("first", vec![arrival_group.clone()]), ("second", vec![arrival_group.clone()])],
             &arrival_group,
+            joined_groups,
         );
 
-        assert_eq!(selected, vec!["first", "second"]);
+        assert_eq!(names(selected), vec!["first", "second"]);
     }
 
     #[test]
@@ -274,7 +269,7 @@ mod tests {
 
         assert_eq!(
             evaluate_reader_multicast(&subscription, false, |_, _| true),
-            ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
+            ReaderMulticastVerdict::Eligible { group_locator: group }
         );
     }
 
@@ -296,7 +291,7 @@ mod tests {
 
         assert_eq!(
             evaluate_reader_multicast(&subscription, false, |locator, _| locator != &unreachable),
-            ReaderMulticastVerdict::Eligible { group_locators: vec![reachable] }
+            ReaderMulticastVerdict::Eligible { group_locator: reachable }
         );
     }
 
@@ -326,7 +321,7 @@ mod tests {
 
         assert_eq!(
             evaluate_reader_multicast(&subscription, false, |_, _| true),
-            ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
+            ReaderMulticastVerdict::Eligible { group_locator: group }
         );
     }
 
@@ -449,7 +444,7 @@ mod tests {
 
         assert_eq!(
             evaluate_reader_multicast(&subscription, false, |_, _| true),
-            ReaderMulticastVerdict::Eligible { group_locators: vec![group] }
+            ReaderMulticastVerdict::Eligible { group_locator: group }
         );
     }
 

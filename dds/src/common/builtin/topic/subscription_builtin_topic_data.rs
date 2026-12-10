@@ -150,6 +150,14 @@ impl SubscriptionBuiltinTopicData {
         self.multicast_locator_list.clone()
     }
 
+    pub(crate) fn unicast_locators(&self) -> &[Locator] {
+        &self.unicast_locator_list
+    }
+
+    pub(crate) fn multicast_locators(&self) -> &[Locator] {
+        &self.multicast_locator_list
+    }
+
     pub fn add_multicast_locator(&mut self, locator: Locator) {
         self.multicast_locator_list.push(locator);
     }
