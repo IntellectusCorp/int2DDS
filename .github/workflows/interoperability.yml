@@ -305,7 +305,8 @@ jobs:
           import os
 
           wb = openpyxl.load_workbook('interoperability_report.xlsx')
-          ws = wb['int2DDS']
+          # The sheet is named after the product with its version, e.g. "int2DDS 1.0.1"
+          ws = wb[next(name for name in wb.sheetnames if name.startswith('int2DDS'))]
 
           rows = list(ws.iter_rows(values_only=True))
 
