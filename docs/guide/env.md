@@ -450,8 +450,10 @@ export INT2DDS_MAX_MESSAGE_SIZE=14720
 cargo run --example hello_world_pub
 ```
 
-The Rust core reads this via `env::get_max_message_size` each time a sample is
-written, so a new value takes effect for samples written afterward.
+The Rust core resolves this via `env::get_max_message_size` when the RTPS
+writer is created, so the value must be set **before** the DataWriter is
+created. Batched SEDP DATA, GAP, and NACK_FRAG messages still read it on each
+send.
 
 ### INT2DDS_MULTICAST_TTL
 

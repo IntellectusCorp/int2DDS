@@ -71,6 +71,7 @@ pub(crate) struct StatefulWriter {
     last_change_sequence_number: Arc<Mutex<SequenceNumber>>,
     periodic_heartbeat_timer_id: TimerId,
     data_max_size_serialized: i32,
+    max_message_size: usize,
     matched_readers: Arc<Mutex<Vec<ReaderProxy>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>,
     heartbeat_count: Arc<Mutex<u32>>,
@@ -128,6 +129,7 @@ impl StatefulWriter {
             last_change_sequence_number: Arc::new(Mutex::new(SequenceNumber::new(0, 0))),
             periodic_heartbeat_timer_id: TimerId::PeriodicHeartbeat { entity_id: guid.entity_id() },
             data_max_size_serialized,
+            max_message_size: crate::common::env::get_max_message_size(),
             matched_readers: Arc::new(Mutex::new(Vec::new())),
             writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(participant, endpoint_id))),
             heartbeat_count: Arc::new(Mutex::new(1)),
@@ -754,7 +756,7 @@ impl Writer for StatefulWriter {
             }
         };
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = self.max_message_size;
 
         if data.len() > max_message_size {
             // Create fragmented cache change for large payload
@@ -801,7 +803,7 @@ impl Writer for StatefulWriter {
 
         let data = data_fn(self.guid, last_change_sequence_number);
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = self.max_message_size;
 
         if data.len() > max_message_size {
             CacheChange::create_fragmented(
@@ -828,6 +830,10 @@ impl Writer for StatefulWriter {
 
     fn data_max_size_serialized(&self) -> i32 {
         self.data_max_size_serialized
+    }
+
+    fn max_message_size(&self) -> usize {
+        self.max_message_size
     }
 
     fn heartbeat_period(&self) -> RtpsDuration {
