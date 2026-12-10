@@ -28,6 +28,7 @@ pub const LOCATOR_KIND_SHM: i32 = 16; // LOCATOR_KIND_SHM (Shared Memory)
 pub const LOCATOR_KIND_QUIC_V4: i32 = 32; // vendor-specific QUIC over IPv4
 pub const LOCATOR_KIND_QUIC_V4_REPLY: i32 = -32; // core-internal, never on the wire: answered over the peer's own connection
 pub const LOCATOR_KIND_QUIC_V4_ROUTED: i32 = -33; // core-internal, never on the wire: sent where the engine routes its owner
+pub const LOCATOR_KIND_TCP_V4_REPLY: i32 = -4; // core-internal, never on the wire: answered over the connection the peer opened
 pub const LOCATOR_PORT_INVALID: u32 = 0;
 
 pub const LOCATOR_ADDRESS_INVALID: [u8; 16] = [0; 16];
@@ -184,6 +185,15 @@ impl Locator {
         Self::new(LOCATOR_KIND_TCP_V4, port, address)
     }
 
+    /// Create a TCP locator for a peer without a listener, answered over the
+    /// connection it opened from `ip_addr:port`.
+    pub fn from_tcp_v4_reply(owner: GuidPrefix, ip_addr: Ipv4Addr, port: u32) -> Self {
+        let mut address = [0u8; 16];
+        address[0..12].copy_from_slice(&owner);
+        address[12..16].copy_from_slice(&ip_addr.octets());
+        Self::new(LOCATOR_KIND_TCP_V4_REPLY, port, address)
+    }
+
     /// Create a QUIC locator from IPv4 address and the UDP port its endpoint
     /// answers on.
     pub fn from_quic_v4(ip_addr: Ipv4Addr, port: u32) -> Self {
@@ -225,7 +235,7 @@ impl Locator {
     /// Check if this locator is a TCP locator
     ///
     /// # Returns
-    /// `true` if kind is TCP_V4 or TCP_V6, `false` otherwise
+    /// `true` if kind is TCP_V4, TCP_V4_REPLY or TCP_V6, `false` otherwise
     ///
     /// # Example
     /// ```ignore
@@ -236,7 +246,12 @@ impl Locator {
     /// assert!(!udp_locator.is_tcp());
     /// ```
     pub fn is_tcp(&self) -> bool {
-        self.kind == LOCATOR_KIND_TCP_V4 || self.kind == LOCATOR_KIND_TCP_V6
+        matches!(self.kind, LOCATOR_KIND_TCP_V4 | LOCATOR_KIND_TCP_V4_REPLY | LOCATOR_KIND_TCP_V6)
+    }
+
+    /// Whether this TCP locator is answered over the peer's connection rather than dialed.
+    pub fn is_tcp_reply(&self) -> bool {
+        self.kind == LOCATOR_KIND_TCP_V4_REPLY
     }
 
     /// Check if this locator is a UDP locator
@@ -288,7 +303,8 @@ impl Locator {
     /// The participant a reply locator answers, so a reconnected peer is answered
     /// where it was heard last; `None` for any other kind.
     pub fn reply_owner(&self) -> Option<GuidPrefix> {
-        self.is_quic_reply().then(|| self.address[..12].try_into().expect("12 bytes"))
+        (self.is_quic_reply() || self.is_tcp_reply())
+            .then(|| self.address[..12].try_into().expect("12 bytes"))
     }
 
     /// The participant a routed locator belongs to; `None` for any other kind.
@@ -309,6 +325,8 @@ impl Locator {
     pub fn kind_name(&self) -> &'static str {
         if self.is_shm() {
             "SHM"
+        } else if self.is_tcp_reply() {
+            "TCP-REPLY"
         } else if self.is_tcp() {
             "TCP"
         } else if self.is_quic_reply() {
@@ -439,6 +457,26 @@ pub(crate) fn observed_quic_locators(
 
     let mut redirected = locators.to_vec();
     redirected.push(Locator::from_quic_v4_reply(owner, *source.ip(), u32::from(source.port())));
+    redirected
+}
+
+/// A peer heard over TCP that announces no TCP locator runs no listener, so a
+/// reply locator to the address its connection came from is appended. A list
+/// with a TCP locator is the peer's word that it listens there, and is kept.
+pub(crate) fn observed_tcp_locators(
+    owner: GuidPrefix,
+    locators: &[Locator],
+    source: SocketAddr,
+) -> Vec<Locator> {
+    let SocketAddr::V4(source) = source else {
+        return locators.to_vec();
+    };
+    if locators.iter().any(Locator::is_tcp) {
+        return locators.to_vec();
+    }
+
+    let mut redirected = locators.to_vec();
+    redirected.push(Locator::from_tcp_v4_reply(owner, *source.ip(), u32::from(source.port())));
     redirected
 }
 
@@ -799,6 +837,46 @@ mod tests {
         let source: SocketAddr = "[2001:db8::5]:40001".parse().unwrap();
 
         assert_eq!(observed_quic_locators(OWNER, &announced, source), announced);
+    }
+
+    fn tcp_reply_to_nat_mapping() -> Locator {
+        Locator::from_tcp_v4_reply(OWNER, NAT_MAPPING, 40001)
+    }
+
+    #[test]
+    fn a_tcp_peer_without_a_tcp_locator_gains_a_reply_locator() {
+        let announced = vec![Locator::from_ip_v4_addr_and_port(&PRIVATE_ADDRESS, 7400)];
+        let source = SocketAddr::from((NAT_MAPPING, 40001));
+
+        assert_eq!(
+            observed_tcp_locators(OWNER, &announced, source),
+            vec![
+                Locator::from_ip_v4_addr_and_port(&PRIVATE_ADDRESS, 7400),
+                tcp_reply_to_nat_mapping()
+            ]
+        );
+        assert_eq!(observed_tcp_locators(OWNER, &[], source), vec![tcp_reply_to_nat_mapping()]);
+    }
+
+    #[test]
+    fn a_tcp_peer_that_announces_a_tcp_locator_is_left_as_announced() {
+        let announced = vec![Locator::from_tcp_v4(PRIVATE_ADDRESS, 7420)];
+        let source = SocketAddr::from((NAT_MAPPING, 40001));
+
+        assert_eq!(observed_tcp_locators(OWNER, &announced, source), announced);
+        let replied = vec![tcp_reply_to_nat_mapping()];
+        assert_eq!(observed_tcp_locators(OWNER, &replied, source), replied);
+    }
+
+    #[test]
+    fn a_tcp_reply_locator_is_tcp_and_names_its_owner() {
+        let reply = tcp_reply_to_nat_mapping();
+
+        assert!(reply.is_tcp() && reply.is_tcp_reply() && !reply.is_quic());
+        assert_eq!(reply.reply_owner(), Some(OWNER));
+        assert_eq!(reply.to_ip_v4_addr(), NAT_MAPPING);
+        assert_eq!(reply.port(), 40001);
+        assert_eq!(reply.kind_name(), "TCP-REPLY");
     }
 
     const OWNER: crate::rtps::common::guid::GuidPrefix = [0x01, 0x19, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1];

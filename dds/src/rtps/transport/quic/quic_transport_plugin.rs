@@ -16,6 +16,7 @@ use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::common::locator::{is_same_host, routed_quic_locators, Locator};
 use crate::rtps::messages::submessage_id::SubmessageId;
 use crate::rtps::messages::traffic_class::first_endpoint_submessage;
+use crate::rtps::transport::bind_port::BindPort;
 use crate::rtps::transport::peer_candidates::{AnnounceTargets, PEER_PRUNE_DELAY};
 use crate::rtps::transport::peer_gate::{candidates, resolve_peers, DialGate};
 use crate::rtps::transport::plugin::{
@@ -105,34 +106,38 @@ impl QuicTransportPlugin {
         tls_config: Option<Arc<TlsConfig>>,
         quic_config: QuicConfig,
     ) -> io::Result<Self> {
+        let bind_port = quic_config
+            .bind_port
+            .clone()
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
         let peers = resolve_peers(&quic_config.initial_peers);
         let connect_timeout = quic_config.connect_timeout;
         let dial_retry_interval = quic_config.dial_retry_interval;
 
-        // bind_port=0 is a participant behind NAT that only dials out. Without
+        // bind_port=-1 is a participant behind NAT that only dials out. Without
         // peers to dial it could do nothing at all, and with no listener it has
         // no address to publish, so both are refused before anything is bound.
-        let dial_only = quic_config.bind_port == Some(0);
+        let dial_only = bind_port == BindPort::DialOnly;
         // A punch opens only when each side takes the other's dial.
         if dial_only && quic_config.bridge.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "int2dds.transport.QUICv4.bind_port=0 runs no QUIC listener, so it cannot take \
-                 the dials a Bridge introduction punches through: drop bind_port=0 to use \
+                "int2dds.transport.QUICv4.bind_port=-1 runs no QUIC listener, so it cannot take \
+                 the dials a Bridge introduction punches through: drop bind_port=-1 to use \
                  int2dds.transport.QUICv4.bridge",
             ));
         }
         if dial_only && peers.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "int2dds.transport.QUICv4.bind_port=0 runs no QUIC listener, so set \
+                "int2dds.transport.QUICv4.bind_port=-1 runs no QUIC listener, so set \
                  int2dds.initial_peers to the peers this participant connects to",
             ));
         }
         if dial_only && quic_config.public_address.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "int2dds.transport.QUICv4.bind_port=0 runs no QUIC listener, so it has no \
+                "int2dds.transport.QUICv4.bind_port=-1 runs no QUIC listener, so it has no \
                  int2dds.transport.QUICv4.public_address to announce",
             ));
         }
@@ -181,7 +186,7 @@ impl QuicTransportPlugin {
         let credentials = credentials_from(&tls_policy)?;
 
         let (socket, participant_id) =
-            Self::bind_endpoint(domain_id, participant_id, &quic_config)?;
+            Self::bind_endpoint(domain_id, participant_id, &quic_config, bind_port)?;
         let (engine, listener) = QuicEngine::open(
             socket,
             EngineSettings {
@@ -262,6 +267,7 @@ impl QuicTransportPlugin {
         domain_id: u32,
         first_participant_id: u32,
         quic_config: &QuicConfig,
+        bind_port: BindPort,
     ) -> io::Result<(UdpSocket, u32)> {
         // One socket serves both directions, so a peer dialing back reaches the advertised port.
         // The port is never shared, so a bind on a held port fails and the walk below moves on.
@@ -288,7 +294,13 @@ impl QuicTransportPlugin {
             None => (first_participant_id, max_participant_id),
         };
 
-        if let Some(port) = quic_config.bind_port {
+        // A participant without a listener still needs a socket to dial from.
+        let configured_port = match bind_port {
+            BindPort::DialOnly | BindPort::Ephemeral => Some(0),
+            BindPort::Fixed(port) => Some(port),
+            BindPort::Formula => None,
+        };
+        if let Some(port) = configured_port {
             return open(port).map(|socket| (socket, first_participant_id)).map_err(|e| {
                 log::error!(
                     "[QuicTransportPlugin] Failed to bind QUIC endpoint on the configured port {} \
@@ -1018,10 +1030,10 @@ mod tests {
         message
     }
 
-    fn quic_config(bind_port: Option<u16>, peer: SocketAddr) -> QuicConfig {
+    fn quic_config(bind_port: BindPort, peer: SocketAddr) -> QuicConfig {
         QuicConfig {
             transport_type: TransportType::Quic,
-            bind_port,
+            bind_port: Ok(bind_port),
             initial_peers: vec![peer.into()],
             ..QuicConfig::default()
         }
@@ -1049,7 +1061,12 @@ mod tests {
     #[ignore = "needs the enterprise library"]
     fn the_engine_reports_no_route_for_a_peer_nobody_introduced() {
         let tls = tls_from(&generate_certs());
-        let plugin = make_plugin(91, 3, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let plugin = make_plugin(
+            91,
+            3,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let nobody = [0x01, 0x19, 9, 9, 9, 9, 9, 9, 0, 0, 0, 1];
 
         assert!(!plugin.engine.is_introduced(&nobody));
@@ -1062,7 +1079,12 @@ mod tests {
     #[ignore = "needs the enterprise library"]
     fn the_locators_of_a_peer_nobody_introduced_are_left_as_announced() {
         let tls = tls_from(&generate_certs());
-        let plugin = make_plugin(91, 4, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let plugin = make_plugin(
+            91,
+            4,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let nobody = [0x01, 0x19, 9, 9, 9, 9, 9, 9, 0, 0, 0, 1];
         let announced = vec![
             Locator::from_quic_v4(Ipv4Addr::new(10, 0, 2, 2), 7410),
@@ -1209,7 +1231,12 @@ mod tests {
     #[ignore = "needs the enterprise library"]
     fn a_send_to_a_routed_locator_without_a_route_dials_nothing() {
         let tls = tls_from(&generate_certs());
-        let plugin = make_plugin(91, 5, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let plugin = make_plugin(
+            91,
+            5,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let routed = routed_locator(ROUTED_OWNER, "127.0.0.1:7410".parse().unwrap());
 
         plugin.send(&numbered(&plugin, 1, 64), &SendTarget::UserData(&routed)).expect("skipped");
@@ -1236,13 +1263,23 @@ mod tests {
     fn identity_bytes_come_from_the_configured_leaf_certificate() {
         let files = generate_certs();
         let tls = tls_from(&files);
-        let plugin = make_plugin(91, 0, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let plugin = make_plugin(
+            91,
+            0,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
 
         let leaf = tls.load_cert_chain().expect("chain").remove(0);
         assert_eq!(plugin.identity_bytes(), Some(identity_from_cert(&leaf)));
 
         let other = tls_from(&generate_certs());
-        let second = make_plugin(91, 1, &other, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let second = make_plugin(
+            91,
+            1,
+            &other,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         assert_ne!(plugin.identity_bytes(), second.identity_bytes());
     }
 
@@ -1255,8 +1292,12 @@ mod tests {
         use crate::utils::timer::timer_handler::TimerHandler;
 
         let tls = tls_from(&generate_certs());
-        let plugin =
-            Arc::new(make_plugin(91, 2, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap())));
+        let plugin = Arc::new(make_plugin(
+            91,
+            2,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        ));
         let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
         let sedp_logic = SedpLogic::new(participant.clone(), plugin.clone());
 
@@ -1395,13 +1436,14 @@ mod tests {
         let tls = tls_from(&certs);
 
         // Room for discovery, control and a single writer stream.
-        let mut receiver_cfg = quic_config(None, "127.0.0.1:1".parse().unwrap());
+        let mut receiver_cfg = quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap());
         receiver_cfg.max_uni_streams = Some(3);
         let receiver = make_plugin(domain, 1, &tls, receiver_cfg);
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         sender.send(&numbered(&sender, u32::MAX, 64), &SendTarget::UserData(&loc)).expect("prime");
@@ -1437,13 +1479,18 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
         assert!(loc.is_quic());
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         let rtps = sent_by(&sender, test_message(USER_WRITER_KIND, b"payload"));
@@ -1470,13 +1517,22 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
         let impostor_tls = other_tls_from(&certs);
-        let impostor = make_plugin(domain, 0, &impostor_tls, quic_config(None, addr_of(&receiver)));
+        let impostor = make_plugin(
+            domain,
+            0,
+            &impostor_tls,
+            quic_config(BindPort::Formula, addr_of(&receiver)),
+        );
         let impostor_loop = ReceiveLoop::start(&impostor);
 
         let victim = receiver.identity_bytes().expect("identity");
@@ -1504,12 +1560,17 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         let user_writer_as_discovery =
@@ -1547,12 +1608,17 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         // Establish the connection before the run below. Sends made while the
@@ -1592,12 +1658,16 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let mut sender_cfg = quic_config(None, addr_of(&receiver));
+        let mut sender_cfg = quic_config(BindPort::Formula, addr_of(&receiver));
         sender_cfg.send_queue_bytes = 64 * 1024 * 1024;
         let sender = make_plugin(domain, 0, &tls, sender_cfg);
         let sender_loop = ReceiveLoop::start(&sender);
@@ -1651,12 +1721,16 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let mut sender_cfg = quic_config(None, addr_of(&receiver));
+        let mut sender_cfg = quic_config(BindPort::Formula, addr_of(&receiver));
         sender_cfg.send_window = Some(SEND_WINDOW);
         let sender = make_plugin(domain, 0, &tls, sender_cfg);
         let sender_loop = ReceiveLoop::start(&sender);
@@ -1694,12 +1768,17 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let recv_loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         // The delivered frame proves the inbound connection is up and registered.
@@ -1733,15 +1812,21 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 2, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            2,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let recv_loc = locator_of(&receiver);
 
         let forger_tls = other_tls_from(&certs);
-        let forger = make_plugin(domain, 0, &forger_tls, quic_config(None, addr_of(&receiver)));
+        let forger =
+            make_plugin(domain, 0, &forger_tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let forger_loop = ReceiveLoop::start(&forger);
-        let honest = make_plugin(domain, 1, &tls, quic_config(None, addr_of(&receiver)));
+        let honest =
+            make_plugin(domain, 1, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let honest_loop = ReceiveLoop::start(&honest);
 
         for peer in [&forger, &honest] {
@@ -1780,7 +1865,7 @@ mod tests {
         config: TlsConfig,
         peer: SocketAddr,
     ) -> QuicTransportPlugin {
-        make_plugin(domain, participant_id, &Arc::new(config), quic_config(None, peer))
+        make_plugin(domain, participant_id, &Arc::new(config), quic_config(BindPort::Formula, peer))
     }
 
     /// Sends one numbered message from each of `senders` to `receiver` and
@@ -1991,7 +2076,7 @@ mod tests {
             0,
             vec!["127.0.0.1".to_string()],
             Some(Arc::new(config)),
-            quic_config(None, "127.0.0.1:1".parse().unwrap()),
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
         );
 
         let error = result.err().expect("verify_peer=false must be refused");
@@ -2008,12 +2093,17 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let recv_loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         // The delivered frame proves the outbound connection is up and cached.
@@ -2048,14 +2138,23 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let recv_loc = Arc::new(
             receiver.advertised_metatraffic_unicast_locators().into_iter().next().expect("locator"),
         );
 
-        let sender = Arc::new(make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver))));
+        let sender = Arc::new(make_plugin(
+            domain,
+            0,
+            &tls,
+            quic_config(BindPort::Formula, addr_of(&receiver)),
+        ));
         let sender_loop = ReceiveLoop::start(&sender);
 
         let barrier = Arc::new(std::sync::Barrier::new(RACERS));
@@ -2108,7 +2207,7 @@ mod tests {
         // timeouts keep their defaults: an inline dial would show up as a call
         // measured in seconds rather than one that returns straight away.
         let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let cfg = quic_config(None, dead_addr);
+        let cfg = quic_config(BindPort::Formula, dead_addr);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(5_000));
         assert_eq!(cfg.idle_timeout, Some(Duration::from_millis(30_000)));
         let sender = make_plugin(domain, 0, &tls, cfg);
@@ -2145,12 +2244,17 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver =
-            make_plugin(domain, 1, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let receiver = make_plugin(
+            domain,
+            1,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
         let receiver_loop = ReceiveLoop::start(&receiver);
         let loc = locator_of(&receiver);
 
-        let sender = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&receiver)));
+        let sender =
+            make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&receiver)));
         let sender_loop = ReceiveLoop::start(&sender);
 
         // No prior send, so every frame here is handed over inside the dial
@@ -2195,7 +2299,7 @@ mod tests {
             .port();
         let late_addr: SocketAddr = format!("127.0.0.1:{late_port}").parse().unwrap();
 
-        let mut early_cfg = quic_config(None, late_addr);
+        let mut early_cfg = quic_config(BindPort::Formula, late_addr);
         // Disabled so the interval cannot reach the peer on its own: the inbound
         // handshake has to be what restarts this dial.
         early_cfg.dial_retry_interval = None;
@@ -2208,7 +2312,8 @@ mod tests {
             early.send(&numbered(&early, i, 64), &SendTarget::UserData(&late_loc)).expect("send");
         }
 
-        let late = make_plugin(domain, 1, &tls, quic_config(Some(late_port), addr_of(&early)));
+        let late =
+            make_plugin(domain, 1, &tls, quic_config(BindPort::Fixed(late_port), addr_of(&early)));
         let late_loop = ReceiveLoop::start(&late);
 
         let started = Instant::now();
@@ -2242,7 +2347,7 @@ mod tests {
         let tls = tls_from(&certs);
 
         let dead_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let mut cfg = quic_config(None, dead_addr);
+        let mut cfg = quic_config(BindPort::Formula, dead_addr);
         cfg.connect_timeout = Duration::from_millis(900);
         cfg.dial_retry_interval = Some(Duration::from_millis(150));
         let sender = make_plugin(domain, 0, &tls, cfg);
@@ -2295,7 +2400,7 @@ mod tests {
             .port();
         let late_addr: SocketAddr = format!("127.0.0.1:{late_port}").parse().unwrap();
 
-        let mut early_cfg = quic_config(None, late_addr);
+        let mut early_cfg = quic_config(BindPort::Formula, late_addr);
         early_cfg.connect_timeout = Duration::from_secs(3);
         early_cfg.dial_retry_interval = Some(Duration::from_millis(150));
         let early = make_plugin(domain, 0, &tls, early_cfg);
@@ -2308,7 +2413,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         // The late peer never sends, so only the dial's own restarts can reach it.
-        let late = make_plugin(domain, 1, &tls, quic_config(Some(late_port), addr_of(&early)));
+        let late =
+            make_plugin(domain, 1, &tls, quic_config(BindPort::Fixed(late_port), addr_of(&early)));
         let late_loop = ReceiveLoop::start(&late);
         let started = Instant::now();
 
@@ -2336,7 +2442,7 @@ mod tests {
 
     fn make_scanning_plugin(
         domain: u32,
-        bind_port: Option<u16>,
+        bind_port: BindPort,
         tls: &Arc<TlsConfig>,
     ) -> io::Result<QuicTransportPlugin> {
         QuicTransportPlugin::new(
@@ -2357,8 +2463,8 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let first = make_scanning_plugin(domain, None, &tls).expect("first plugin");
-        let second = make_scanning_plugin(domain, None, &tls).expect("second plugin");
+        let first = make_scanning_plugin(domain, BindPort::Formula, &tls).expect("first plugin");
+        let second = make_scanning_plugin(domain, BindPort::Formula, &tls).expect("second plugin");
 
         assert!(second.participant_id() > first.participant_id());
         for plugin in [&first, &second] {
@@ -2386,7 +2492,7 @@ mod tests {
         ))
         .expect("hold the first slot");
 
-        let plugin = make_scanning_plugin(domain, None, &tls).expect("plugin");
+        let plugin = make_scanning_plugin(domain, BindPort::Formula, &tls).expect("plugin");
 
         assert_ne!(plugin.participant_id(), 0);
         let slot_port =
@@ -2472,7 +2578,7 @@ mod tests {
     }
 
     fn dial_only_config(peer: SocketAddr) -> QuicConfig {
-        quic_config(Some(0), peer)
+        quic_config(BindPort::DialOnly, peer)
     }
 
     const REPLY_OWNER: GuidPrefix = [0x01, 0x19, 7, 7, 7, 7, 7, 7, 0, 0, 0, 1];
@@ -2519,14 +2625,30 @@ mod tests {
     fn a_dial_only_participant_without_initial_peers_is_refused() {
         let certs = generate_certs();
         let tls = tls_from(&certs);
-        let cfg = QuicConfig { bind_port: Some(0), ..server_config() };
+        let cfg = QuicConfig { bind_port: Ok(BindPort::DialOnly), ..server_config() };
 
         let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
             .err()
             .expect("a participant that can neither dial nor be dialed is refused");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("bind_port"), "{error}");
+        assert!(error.to_string().contains("bind_port=-1"), "{error}");
+        certs.remove();
+    }
+
+    #[test]
+    fn an_invalid_bind_port_is_refused_with_its_reason() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let reason = "invalid int2dds.transport.QUICv4.bind_port value '70000'".to_string();
+        let cfg = QuicConfig { bind_port: Err(reason.clone()), ..server_config() };
+
+        let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
+            .err()
+            .expect("refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), reason);
         certs.remove();
     }
 
@@ -2629,7 +2751,7 @@ mod tests {
         let tls = tls_from(&certs);
         let server = make_plugin(domain, 1, &tls, server_config());
         let server_loop = ReceiveLoop::start(&server);
-        let client = make_plugin(domain, 0, &tls, quic_config(None, addr_of(&server)));
+        let client = make_plugin(domain, 0, &tls, quic_config(BindPort::Formula, addr_of(&server)));
         let client_loop = ReceiveLoop::start(&client);
         client
             .send(&numbered(&client, 0, 64), &SendTarget::UserData(&locator_of(&server)))
@@ -2838,7 +2960,7 @@ mod tests {
         pair.stop();
     }
 
-    /// A participant run with bind_port=0 has no listener: a dial towards it
+    /// A participant run with bind_port=-1 has no listener: a dial towards it
     /// is turned away at once rather than left to time out.
     #[test]
     #[ignore = "needs the enterprise library"]
@@ -2870,7 +2992,7 @@ mod tests {
         let occupied = std::net::UdpSocket::bind("0.0.0.0:0").expect("occupy a port");
         let port = occupied.local_addr().expect("local addr").port();
 
-        let result = make_scanning_plugin(domain, Some(port), &tls);
+        let result = make_scanning_plugin(domain, BindPort::Fixed(port), &tls);
 
         assert!(result.is_err());
         drop(occupied);
@@ -2886,7 +3008,7 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
         let build = |mtu| {
-            let mut cfg = quic_config(None, "127.0.0.1:1".parse().unwrap());
+            let mut cfg = quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap());
             cfg.initial_mtu = Some(mtu);
             QuicTransportPlugin::new(
                 domain,
@@ -2931,7 +3053,7 @@ mod tests {
 
     #[test]
     fn quic_without_certificates_is_refused() {
-        let cfg = quic_config(None, "127.0.0.1:1".parse().unwrap());
+        let cfg = quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap());
         let refused = QuicTransportPlugin::new(
             next_test_domain(),
             0,
@@ -2951,7 +3073,7 @@ mod tests {
         let certs = generate_certs();
         let tls = tls_from(&certs);
 
-        let receiver_cfg = quic_config(None, "127.0.0.1:1".parse().unwrap());
+        let receiver_cfg = quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap());
         let receiver = make_plugin(domain, 1, &tls, receiver_cfg);
         let receiver_loop = ReceiveLoop::start(&receiver);
 
@@ -2985,7 +3107,7 @@ mod tests {
             })
         };
 
-        let sender_cfg = quic_config(None, relay_addr);
+        let sender_cfg = quic_config(BindPort::Formula, relay_addr);
         let sender = make_plugin(domain, 0, &tls, sender_cfg);
         let sender_loop = ReceiveLoop::start(&sender);
 
@@ -3075,8 +3197,10 @@ mod tests {
         let tls = tls_from(&certs);
         let peer = "127.0.0.1:1".parse().unwrap();
         let announced = |setting: &str| {
-            let cfg =
-                QuicConfig { public_address: Some(setting.to_string()), ..quic_config(None, peer) };
+            let cfg = QuicConfig {
+                public_address: Some(setting.to_string()),
+                ..quic_config(BindPort::Formula, peer)
+            };
             let plugin = make_plugin(next_test_domain(), 0, &tls, cfg);
             let locators = plugin.advertised_default_unicast_locators();
             assert_eq!(locators, plugin.advertised_metatraffic_unicast_locators());
@@ -3184,7 +3308,7 @@ mod tests {
         let tls = tls_from(&certs);
         let cfg = QuicConfig {
             bridge: Some("no-such-host.invalid".to_string()),
-            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+            ..quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap())
         };
 
         let error = QuicTransportPlugin::new(next_test_domain(), 0, Vec::new(), Some(tls), cfg)
@@ -3206,7 +3330,7 @@ mod tests {
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let cfg = QuicConfig {
             bridge: Some(silent.local_addr().unwrap().to_string()),
-            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+            ..quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap())
         };
         let plugin = make_plugin(91, 5, &tls, cfg);
 
@@ -3226,7 +3350,7 @@ mod tests {
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let cfg = QuicConfig {
             bridge: Some(silent.local_addr().unwrap().to_string()),
-            ..quic_config(None, "127.0.0.1:1".parse().unwrap())
+            ..quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap())
         };
         let plugin = make_plugin(91, 6, &tls, cfg);
 
@@ -3240,7 +3364,12 @@ mod tests {
     #[ignore = "needs the enterprise library"]
     fn without_a_bridge_registering_does_nothing() {
         let tls = tls_from(&generate_certs());
-        let plugin = make_plugin(91, 7, &tls, quic_config(None, "127.0.0.1:1".parse().unwrap()));
+        let plugin = make_plugin(
+            91,
+            7,
+            &tls,
+            quic_config(BindPort::Formula, "127.0.0.1:1".parse().unwrap()),
+        );
 
         plugin.register_bridge(OURS);
 

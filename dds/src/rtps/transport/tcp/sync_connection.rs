@@ -1,4 +1,4 @@
-//! One outbound TCP connection, written from the calling thread.
+//! One TCP connection, written from the calling thread.
 //!
 //! The socket is non-blocking and never decides on its own that a frame is
 //! expendable. Bytes the send queue will not take are held in order and go out
@@ -11,10 +11,11 @@ use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::rtps::transport::error::{transport_io_error, TransportErrorCode};
+use crate::rtps::transport::framing::{Frame, FrameBufferPool, FrameReadState, ReadOutcome};
 use crate::rtps::transport::tcp::connection_registry::{apply_socket_tuning, TcpSocketTuning};
 use crate::rtps::transport::tls::policy::VerifiedPeer;
 #[cfg(test)]
@@ -34,16 +35,28 @@ const SEND_STALL_DEADLINE: Duration = Duration::from_secs(5);
 /// to the front, so draining a long backlog does not memmove on every write.
 const QUEUE_COMPACT_THRESHOLD: usize = 64 * 1024;
 
+type Socket = mio::net::TcpStream;
+
 enum Wire {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(Socket),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Socket>>),
+    TlsServer(Box<rustls::StreamOwned<rustls::ServerConnection, Socket>>),
 }
 
 impl Wire {
-    fn socket(&self) -> &TcpStream {
+    fn socket(&self) -> &Socket {
         match self {
             Wire::Plain(stream) => stream,
             Wire::Tls(stream) => &stream.sock,
+            Wire::TlsServer(stream) => &stream.sock,
+        }
+    }
+
+    fn socket_mut(&mut self) -> &mut Socket {
+        match self {
+            Wire::Plain(stream) => stream,
+            Wire::Tls(stream) => &mut stream.sock,
+            Wire::TlsServer(stream) => &mut stream.sock,
         }
     }
 
@@ -51,6 +64,7 @@ impl Wire {
         match self {
             Wire::Plain(stream) => stream.write(bytes),
             Wire::Tls(stream) => stream.write(bytes),
+            Wire::TlsServer(stream) => stream.write(bytes),
         }
     }
 
@@ -58,6 +72,20 @@ impl Wire {
         match self {
             Wire::Plain(stream) => stream.flush(),
             Wire::Tls(stream) => stream.flush(),
+            Wire::TlsServer(stream) => stream.flush(),
+        }
+    }
+
+    fn read_frames(
+        &mut self,
+        frame_state: &mut FrameReadState,
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+    ) -> io::Result<ReadOutcome> {
+        match self {
+            Wire::Plain(stream) => frame_state.read_available(stream, pool, frames),
+            Wire::Tls(stream) => frame_state.read_available(&mut **stream, pool, frames),
+            Wire::TlsServer(stream) => frame_state.read_available(&mut **stream, pool, frames),
         }
     }
 
@@ -93,6 +121,8 @@ impl Wire {
                     Err(_) => return true,
                 }
             },
+            // Only ever read by the listening task, which settles a close itself.
+            Wire::TlsServer(_) => false,
         }
     }
 }
@@ -108,9 +138,23 @@ pub(crate) enum SendOutcome {
     Stalled,
 }
 
+#[derive(Debug)]
+pub(crate) struct ConnectionClosedBeforeWrite;
+
+impl std::fmt::Display for ConnectionClosedBeforeWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the connection was closed before sending the frame")
+    }
+}
+
+impl std::error::Error for ConnectionClosedBeforeWrite {}
+
 pub(crate) struct OutboundConnection {
     state: Mutex<ConnectionState>,
     failed: AtomicBool,
+    /// Set once a listening task reads what the peer sends, so a send no
+    /// longer reads the stream to learn whether the peer has gone.
+    read_by_listener: AtomicBool,
     peer: Option<VerifiedPeer>,
     send_queue_bytes: usize,
 }
@@ -152,7 +196,23 @@ impl OutboundConnection {
     pub(crate) fn plain(socket: TcpStream, tuning: &TcpSocketTuning) -> io::Result<Self> {
         apply_socket_tuning(&socket, tuning);
         socket.set_nonblocking(true)?;
-        Ok(Self::over(Wire::Plain(socket), tuning.send_queue_bytes))
+        Ok(Self::over(Wire::Plain(Socket::from_std(socket)), tuning.send_queue_bytes))
+    }
+
+    /// A connection a peer opened to this participant's listener, which the
+    /// listening task keeps reading while replies are written here.
+    pub(crate) fn accepted(
+        socket: Socket,
+        tls: Option<rustls::ServerConnection>,
+        send_queue_bytes: usize,
+    ) -> Self {
+        let wire = match tls {
+            None => Wire::Plain(socket),
+            Some(tls) => Wire::TlsServer(Box::new(rustls::StreamOwned::new(tls, socket))),
+        };
+        let connection = Self::over(wire, send_queue_bytes);
+        connection.read_by_listener();
+        connection
     }
 
     /// A connected socket whose TLS handshake has already completed.
@@ -167,7 +227,7 @@ impl OutboundConnection {
         let peer =
             tls.peer_certificates().map(|chain| VerifiedPeer { chain: chain.to_vec(), generation });
         let mut connection = Self::over(
-            Wire::Tls(Box::new(rustls::StreamOwned::new(tls, socket))),
+            Wire::Tls(Box::new(rustls::StreamOwned::new(tls, Socket::from_std(socket)))),
             tuning.send_queue_bytes,
         );
         connection.peer = peer;
@@ -188,6 +248,7 @@ impl OutboundConnection {
                 last_progress: Instant::now(),
             }),
             failed: AtomicBool::new(false),
+            read_by_listener: AtomicBool::new(false),
             peer: None,
             send_queue_bytes,
         }
@@ -203,10 +264,14 @@ impl OutboundConnection {
     /// backlog before it looks at its own frame.
     pub(crate) fn send(&self, frame: &[u8]) -> io::Result<SendOutcome> {
         let mut state = self.lock();
+        let read_by_listener = self.read_by_listener.load(Ordering::Acquire);
+        if read_by_listener && self.is_failed() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, ConnectionClosedBeforeWrite));
+        }
 
         // A write into a stream the peer has already closed is accepted locally
         // and then lost, so the frame must not start on it.
-        if state.wire.peer_is_gone() {
+        if !read_by_listener && state.wire.peer_is_gone() {
             let peer = state.peer();
             return Err(self.fail(io::Error::new(
                 io::ErrorKind::ConnectionReset,
@@ -252,6 +317,44 @@ impl OutboundConnection {
         }
     }
 
+    /// Hand what the peer sends to a listening task from now on.
+    pub(crate) fn read_by_listener(&self) {
+        self.read_by_listener.store(true, Ordering::Release);
+    }
+
+    /// Read every complete frame the peer has sent so far.
+    pub(crate) fn read_frames(
+        &self,
+        frame_state: &mut FrameReadState,
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+    ) -> io::Result<ReadOutcome> {
+        let mut state = self.lock();
+        let result = state.wire.read_frames(frame_state, pool, frames);
+        if matches!(result, Ok(ReadOutcome::Closed) | Err(_)) {
+            // Publish the failure before another thread can take the lock and write.
+            self.failed.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    pub(crate) fn register(
+        &self,
+        registry: &mio::Registry,
+        token: mio::Token,
+        interest: mio::Interest,
+    ) -> io::Result<()> {
+        registry.register(self.lock().wire.socket_mut(), token, interest)
+    }
+
+    pub(crate) fn deregister(&self, registry: &mio::Registry) -> io::Result<()> {
+        registry.deregister(self.lock().wire.socket_mut())
+    }
+
+    pub(crate) fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.lock().wire.socket().peer_addr()
+    }
+
     /// Closes the connection at once instead of when the last holder lets go.
     pub(crate) fn close(&self) {
         self.failed.store(true, Ordering::Release);
@@ -265,6 +368,11 @@ impl OutboundConnection {
 
     fn lock(&self) -> MutexGuard<'_, ConnectionState> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nodelay(&self) -> bool {
+        self.lock().wire.socket().nodelay().unwrap_or(false)
     }
 
     /// Closes this side for writing while the peer stays open, so the next
@@ -372,6 +480,43 @@ mod tests {
     use std::io::Read;
     use std::net::SocketAddr;
     use std::time::Instant;
+
+    #[test]
+    fn shared_tcp_read_eof_stops_a_send_before_socket_shutdown() {
+        use crate::rtps::transport::framing::{test_framed, test_message};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        let connection = OutboundConnection::plain(socket, &TcpSocketTuning::default()).unwrap();
+        connection.read_by_listener();
+
+        let message = test_message(0x02, b"last message before EOF");
+        let frame = test_framed(&message);
+        peer.write_all(&frame).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while connection.read_frames(&mut state, &pool, &mut received).unwrap()
+            != ReadOutcome::Closed
+        {
+            assert!(Instant::now() < deadline, "the reader never observed EOF");
+            std::thread::yield_now();
+        }
+
+        let failed = connection.is_failed();
+        let send = connection.send(&frame);
+        connection.close();
+        drop(peer);
+        drop(listener);
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].payload.as_ref(), frame.as_slice());
+        assert!(failed && send.is_err(), "read reached EOF, but send returned {send:?}");
+    }
 
     /// A peer that stops reading must cost latency, not data: its frames queue
     /// instead of being refused, no call waits on it, and every byte arrives

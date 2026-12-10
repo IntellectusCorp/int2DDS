@@ -127,6 +127,7 @@ pub struct Participant {
     working_ips: Vec<String>,
     remote_same_host: Arc<DashMap<GuidPrefix, bool>>,
     remote_quic_source: Arc<DashMap<GuidPrefix, SocketAddr>>,
+    remote_tcp_source: Arc<DashMap<GuidPrefix, SocketAddr>>,
     pinned_egress_ipv4: OnceLock<Ipv4Addr>,
     identity: OnceLock<[u8; IDENTITY_LEN]>,
     tls_policy: OnceLock<Arc<TlsPolicyHandle>>,
@@ -249,6 +250,7 @@ impl Participant {
             working_ips,
             remote_same_host: Arc::new(DashMap::new()),
             remote_quic_source: Arc::new(DashMap::new()),
+            remote_tcp_source: Arc::new(DashMap::new()),
             pinned_egress_ipv4: OnceLock::new(),
             identity: OnceLock::new(),
             tls_policy: OnceLock::new(),
@@ -575,6 +577,20 @@ impl Participant {
     /// Where the peer was last heard from over QUIC, if it ever was.
     pub(crate) fn quic_source(&self, remote_prefix: GuidPrefix) -> Option<SocketAddr> {
         self.remote_quic_source.get(&remote_prefix).map(|entry| *entry)
+    }
+
+    /// Record the address the peer's last TCP discovery message came from,
+    /// which is the connection a peer without a listener is answered over.
+    pub(crate) fn note_tcp_source(&self, remote_prefix: GuidPrefix, source: SocketAddr) {
+        self.remote_tcp_source.insert(remote_prefix, source);
+        if let Some(transport) = self.transport.get() {
+            transport.note_tcp_source(remote_prefix, source);
+        }
+    }
+
+    /// Where the peer was last heard from over TCP, if it ever was.
+    pub(crate) fn tcp_source(&self, remote_prefix: GuidPrefix) -> Option<SocketAddr> {
+        self.remote_tcp_source.get(&remote_prefix).map(|entry| *entry)
     }
 
     /// The locators `owner` announced, as the transport reaches them; as
@@ -1480,6 +1496,7 @@ impl Participant {
 
         self.remote_same_host.remove(&remote_prefix);
         self.remote_quic_source.remove(&remote_prefix);
+        self.remote_tcp_source.remove(&remote_prefix);
 
         // The peer is gone, so it will never answer to release what is charged against it, and
         // the entry would sit there until the backstop -- or for good, since a peer that

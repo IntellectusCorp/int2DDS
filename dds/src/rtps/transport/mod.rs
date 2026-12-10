@@ -30,6 +30,7 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]
 
+pub(crate) mod bind_port;
 pub(crate) mod error;
 pub(crate) mod framing;
 pub(crate) mod hybrid_transport_plugin;

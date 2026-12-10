@@ -202,6 +202,10 @@ pub(crate) trait TransportPlugin: Send + Sync {
     /// listener there, so a peer that reconnected from a new address is reached.
     fn note_quic_source(&self, _owner: GuidPrefix, _source: SocketAddr) {}
 
+    /// Where `owner`'s last TCP discovery message came from. TCP answers a peer
+    /// without a listener over that connection.
+    fn note_tcp_source(&self, _owner: GuidPrefix, _source: SocketAddr) {}
+
     /// Take ownership of the discovery multicast message source.
     ///
     /// Returns `None` if the transport does not support multicast (e.g., TCP).

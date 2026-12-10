@@ -9,6 +9,7 @@ use log::{debug, info};
 
 use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::common::locator::Locator;
+use crate::rtps::transport::bind_port::BindPort;
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::transport::tcp::tcp_transport_plugin::TcpTransportPlugin;
 use crate::rtps::transport::udp::udp_listener::UdpListener;
@@ -66,7 +67,9 @@ impl HybridTransportPlugin {
         // Peers learn the TCP listen port from the SPDP locators carried over UDP
         // multicast, so it never has to be predictable. Binding an ephemeral port
         // by default lets several participants share one host without colliding.
-        tcp_config.bind_port = Some(tcp_config.bind_port.unwrap_or(0));
+        if tcp_config.bind_port == Ok(BindPort::Formula) {
+            tcp_config.bind_port = Ok(BindPort::Ephemeral);
+        }
         let tcp_plugin = TcpTransportPlugin::new(
             domain_id,
             participant_id,
@@ -174,6 +177,10 @@ impl TransportPlugin for HybridTransportPlugin {
 
     fn port(&self) -> u16 {
         self.udp_sender.port()
+    }
+
+    fn note_tcp_source(&self, owner: GuidPrefix, source: std::net::SocketAddr) {
+        self.tcp_plugin.note_tcp_source(owner, source);
     }
 
     fn tcp_listener_port(&self) -> Option<u16> {

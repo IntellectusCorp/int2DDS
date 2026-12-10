@@ -108,6 +108,9 @@ impl StreamUnicastListeningTask {
                     participant.identity(),
                 );
             }
+            for token in listener.take_handed_over(poll.registry()) {
+                self.read_connection(&mut listener, token, poll.registry());
+            }
             for event in &events {
                 let token = event.token();
                 if token == listener_token {
@@ -125,37 +128,45 @@ impl StreamUnicastListeningTask {
                 {
                     continue;
                 }
+                self.read_connection(&mut listener, token, poll.registry());
+            }
+        }
+    }
 
-                loop {
-                    match listener.get_message(token, poll.registry()) {
-                        Ok(Some(message)) => {
-                            let locator_kind = tcp_locator_kind(&message.source.ip());
+    fn read_connection(
+        &mut self,
+        listener: &mut TcpListener,
+        token: mio::Token,
+        registry: &mio::Registry,
+    ) {
+        loop {
+            match listener.get_message(token, registry) {
+                Ok(Some(message)) => {
+                    let locator_kind = tcp_locator_kind(&message.source.ip());
 
-                            match message.kind {
-                                FrameKind::Discovery => {
-                                    let _ = self.discovery_task.process_rtps_message(
-                                        message.data,
-                                        message.source,
-                                        locator_kind,
-                                        message.peer_identity,
-                                    );
-                                }
-                                FrameKind::UserData => {
-                                    self.user_task.process_rtps_message(
-                                        message.data,
-                                        message.source,
-                                        locator_kind,
-                                        message.peer_identity,
-                                    );
-                                }
-                            }
+                    match message.kind {
+                        FrameKind::Discovery => {
+                            let _ = self.discovery_task.process_rtps_message(
+                                message.data,
+                                message.source,
+                                locator_kind,
+                                message.peer_identity,
+                            );
                         }
-                        Ok(None) => break,
-                        Err(error) => {
-                            warn!("TCP connection read failed: {error}");
-                            break;
+                        FrameKind::UserData => {
+                            self.user_task.process_rtps_message(
+                                message.data,
+                                message.source,
+                                locator_kind,
+                                message.peer_identity,
+                            );
                         }
                     }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    warn!("TCP connection read failed: {error}");
+                    break;
                 }
             }
         }

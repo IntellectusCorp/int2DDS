@@ -10,7 +10,8 @@ use mio::Token;
 use crate::rtps::transport::framing::{
     Frame, FrameBufferPool, FrameKind, FrameReadState, ReadOutcome,
 };
-use crate::rtps::transport::tcp::connection_registry::TcpSocketTuning;
+use crate::rtps::transport::tcp::connection_registry::{ConnectionRegistry, TcpSocketTuning};
+use crate::rtps::transport::tcp::sync_connection::OutboundConnection;
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
 use crate::rtps::transport::tls::policy::{TlsPolicyHandle, VerifiedPeer};
 use crate::rtps::transport::tls::rejection::{rejection_reason, TlsRejectionReason};
@@ -25,11 +26,22 @@ pub(crate) struct IncomingTcpMessage {
     pub(crate) peer_identity: Option<[u8; IDENTITY_LEN]>,
 }
 
+enum ConnectionIo {
+    /// A TLS connection still in its handshake, on which nothing may be sent.
+    Handshaking {
+        stream: mio::net::TcpStream,
+        tls: Box<rustls::ServerConnection>,
+    },
+    Open(Arc<OutboundConnection>),
+}
+
 struct TcpReadConnection {
-    stream: mio::net::TcpStream,
+    io: Option<ConnectionIo>,
     source: SocketAddr,
     frame_state: FrameReadState,
-    tls: Option<rustls::ServerConnection>,
+    /// Opened by this participant rather than accepted, so a close has to
+    /// reach the sender that dials it again.
+    opened_here: bool,
     /// Generation of the policy the handshake follows.
     tls_generation: u64,
     tls_handshake_deadline: Option<Instant>,
@@ -38,9 +50,49 @@ struct TcpReadConnection {
     peer: Option<VerifiedPeer>,
 }
 
+impl TcpReadConnection {
+    fn io_mut(&mut self) -> &mut ConnectionIo {
+        self.io.as_mut().expect("connection io is only moved while it is replaced")
+    }
+
+    fn deregister(&mut self, registry: &mio::Registry) -> io::Result<()> {
+        match self.io_mut() {
+            ConnectionIo::Handshaking { stream, .. } => registry.deregister(stream),
+            ConnectionIo::Open(connection) => connection.deregister(registry),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self.io_mut() {
+            ConnectionIo::Handshaking { stream, .. } => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            ConnectionIo::Open(connection) => connection.close(),
+        }
+    }
+}
+
+/// A connection a peer opened becomes usable for replies.
+fn open_accepted(
+    shared: Option<&Arc<ConnectionRegistry>>,
+    send_queue_bytes: usize,
+    stream: mio::net::TcpStream,
+    tls: Option<rustls::ServerConnection>,
+    source: SocketAddr,
+) -> Arc<OutboundConnection> {
+    let connection = Arc::new(OutboundConnection::accepted(stream, tls, send_queue_bytes));
+    if let Some(shared) = shared {
+        shared.add_accepted(source, Arc::clone(&connection));
+    }
+    connection
+}
+
 pub(crate) struct TcpListener {
     port: u16,
-    socket: mio::net::TcpListener,
+    /// Absent on a participant that only dials out: it then reads just the
+    /// connections it opened itself.
+    socket: Option<mio::net::TcpListener>,
+    shared: Option<Arc<ConnectionRegistry>>,
     connections: HashMap<Token, TcpReadConnection>,
     next_connection_token: usize,
     buffer_pool: Arc<FrameBufferPool>,
@@ -80,7 +132,8 @@ impl TcpListener {
 
         Ok(Self {
             port: actual_port,
-            socket,
+            socket: Some(socket),
+            shared: None,
             connections: HashMap::new(),
             next_connection_token: FIRST_CONNECTION_TOKEN,
             buffer_pool: FrameBufferPool::new(),
@@ -94,6 +147,36 @@ impl TcpListener {
         })
     }
 
+    /// A listener that accepts nothing and reads only the connections this
+    /// participant opened and handed over.
+    pub(crate) fn without_socket(
+        tuning: TcpSocketTuning,
+        tls_handshake_timeout: Duration,
+        first_frame_timeout: Duration,
+    ) -> Self {
+        Self {
+            port: 0,
+            socket: None,
+            shared: None,
+            connections: HashMap::new(),
+            next_connection_token: FIRST_CONNECTION_TOKEN,
+            buffer_pool: FrameBufferPool::new(),
+            ready_frames: Vec::new(),
+            ready_messages: VecDeque::new(),
+            tuning,
+            tls_policy: None,
+            checked_generation: 0,
+            tls_handshake_timeout,
+            first_frame_timeout,
+        }
+    }
+
+    /// Share usable connections with the sender: accepted ones to reply on,
+    /// and the handed-over ones it opened to be read here.
+    pub(crate) fn share_connections_with(&mut self, shared: Arc<ConnectionRegistry>) {
+        self.shared = Some(shared);
+    }
+
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
@@ -104,14 +187,83 @@ impl TcpListener {
 
     pub(crate) fn register(&mut self, registry: &mio::Registry) -> io::Result<Token> {
         let token = ListenerToken::Tcp(self.port).to_mio();
-        registry.register(&mut self.socket, token, mio::Interest::READABLE)?;
+        if let Some(socket) = self.socket.as_mut() {
+            registry.register(socket, token, mio::Interest::READABLE)?;
+        }
         Ok(token)
+    }
+
+    /// Start reading the connections handed over since the last call, and
+    /// report their tokens so what already arrived on them is read at once.
+    pub(crate) fn take_handed_over(&mut self, registry: &mio::Registry) -> Vec<Token> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Vec::new();
+        };
+        let mut tokens = Vec::new();
+        for connection in shared.take_handed_over() {
+            let source = match connection.peer_addr() {
+                Ok(source) => source,
+                Err(error) => {
+                    warn!("TCP connection handed over without a peer: {error}");
+                    connection.close();
+                    continue;
+                }
+            };
+            let token = Token(self.next_connection_token);
+            self.next_connection_token += 1;
+            if let Err(error) = connection.register(registry, token, mio::Interest::READABLE) {
+                warn!("TCP connection to {source} could not be registered: {error}");
+                connection.close();
+                continue;
+            }
+            let peer_identity = connection
+                .verified_peer()
+                .and_then(|peer| peer.chain.first())
+                .map(identity_from_cert);
+            self.connections.insert(
+                token,
+                TcpReadConnection {
+                    io: Some(ConnectionIo::Open(connection)),
+                    source,
+                    frame_state: FrameReadState::default(),
+                    opened_here: true,
+                    tls_generation: 0,
+                    tls_handshake_deadline: None,
+                    first_frame_deadline: None,
+                    peer_identity,
+                    peer: None,
+                },
+            );
+            tokens.push(token);
+        }
+        tokens
+    }
+
+    /// Stop reading a connection and close it, so neither a reply nor the
+    /// sender's next frame goes out on a stream nobody reads anymore.
+    fn drop_connection(
+        &mut self,
+        token: &Token,
+        registry: &mio::Registry,
+    ) -> Option<TcpReadConnection> {
+        let mut connection = self.connections.remove(token)?;
+        let _ = connection.deregister(registry);
+        connection.shutdown();
+        if let (Some(shared), Some(ConnectionIo::Open(open))) = (&self.shared, &connection.io) {
+            if !connection.opened_here {
+                shared.remove_accepted(connection.source, open);
+            }
+        }
+        Some(connection)
     }
 
     pub(crate) fn accept_ready(&mut self, registry: &mio::Registry) -> io::Result<usize> {
         let mut accepted_count = 0;
         loop {
-            let (mut stream, source) = match self.socket.accept() {
+            let Some(socket) = self.socket.as_ref() else {
+                return Ok(accepted_count);
+            };
+            let (mut stream, source) = match socket.accept() {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -214,13 +366,23 @@ impl TcpListener {
 
             let tls_handshake_deadline = tls.as_ref().map(|_| now + self.tls_handshake_timeout);
             let first_frame_deadline = tls.is_none().then_some(now + self.first_frame_timeout);
+            let io = match tls {
+                Some(tls) => ConnectionIo::Handshaking { stream, tls: Box::new(tls) },
+                None => ConnectionIo::Open(open_accepted(
+                    self.shared.as_ref(),
+                    self.tuning.send_queue_bytes,
+                    stream,
+                    None,
+                    source,
+                )),
+            };
             self.connections.insert(
                 token,
                 TcpReadConnection {
-                    stream,
+                    io: Some(io),
                     source,
                     frame_state: FrameReadState::default(),
-                    tls,
+                    opened_here: false,
                     tls_generation,
                     tls_handshake_deadline,
                     first_frame_deadline,
@@ -251,6 +413,7 @@ impl TcpListener {
         };
         let source = connection.source;
 
+        let mut handshake_done = false;
         let read_result = if connection
             .tls_handshake_deadline
             .is_some_and(|deadline| deadline <= now)
@@ -259,11 +422,13 @@ impl TcpListener {
         } else if connection.first_frame_deadline.is_some_and(|deadline| deadline <= now) {
             Err(io::Error::new(io::ErrorKind::TimedOut, "first TCP frame timed out"))
         } else {
-            match connection.tls.as_mut() {
-                Some(tls) => {
+            let io =
+                connection.io.as_mut().expect("connection io is only moved while it is replaced");
+            match io {
+                ConnectionIo::Handshaking { stream, tls } => {
                     let was_handshaking = tls.is_handshaking();
                     let result = {
-                        let mut stream = rustls::Stream::new(tls, &mut connection.stream);
+                        let mut stream = rustls::Stream::new(&mut **tls, stream);
                         connection.frame_state.read_available(
                             &mut stream,
                             &pool,
@@ -301,25 +466,35 @@ impl TcpListener {
                                 self.ready_frames.clear();
                                 Err(io::Error::new(io::ErrorKind::InvalidData, error))
                             }
-                            None => {
-                                match registry.reregister(&mut connection.stream, token, interest) {
-                                    Ok(()) => result,
-                                    Err(error) => Err(error),
+                            None => match registry.reregister(stream, token, interest) {
+                                Ok(()) => {
+                                    handshake_done = true;
+                                    result
                                 }
-                            }
+                                Err(error) => Err(error),
+                            },
                         }
                     } else {
                         result
                     }
                 }
-                None => connection.frame_state.read_available(
-                    &mut connection.stream,
-                    &pool,
-                    &mut self.ready_frames,
-                ),
+                ConnectionIo::Open(open) => {
+                    open.read_frames(&mut connection.frame_state, &pool, &mut self.ready_frames)
+                }
             }
         };
 
+        if handshake_done {
+            if let Some(ConnectionIo::Handshaking { stream, tls }) = connection.io.take() {
+                connection.io = Some(ConnectionIo::Open(open_accepted(
+                    self.shared.as_ref(),
+                    self.tuning.send_queue_bytes,
+                    stream,
+                    Some(*tls),
+                    source,
+                )));
+            }
+        }
         if !self.ready_frames.is_empty() {
             connection.first_frame_deadline = None;
         }
@@ -341,9 +516,7 @@ impl TcpListener {
             });
         }
         if terminal {
-            if let Some(mut connection) = self.connections.remove(&token) {
-                let _ = registry.deregister(&mut connection.stream);
-            }
+            self.drop_connection(&token, registry);
         }
 
         if let Some(message) = self.ready_messages.pop_front() {
@@ -368,11 +541,10 @@ impl TcpListener {
             .collect();
 
         for token in &expired_tokens {
-            if let Some(mut connection) = self.connections.remove(token) {
+            if let Some(connection) = self.drop_connection(token, registry) {
                 if connection.tls_handshake_deadline.is_some() {
                     warn!("TLS handshake from {} timed out", connection.source);
                 }
-                let _ = registry.deregister(&mut connection.stream);
             }
         }
         expired_tokens.len()
@@ -387,9 +559,8 @@ impl TcpListener {
                 .connections
                 .iter()
                 .find_map(|(token, connection)| (connection.source == address).then_some(*token));
-            if let Some(mut connection) = token.and_then(|token| self.connections.remove(&token)) {
-                let _ = registry.deregister(&mut connection.stream);
-                let _ = connection.stream.shutdown(std::net::Shutdown::Both);
+            if let Some(token) = token {
+                self.drop_connection(&token, registry);
             }
             self.ready_messages.retain(|message| message.source != address);
         }
@@ -417,7 +588,7 @@ impl TcpListener {
             })
             .collect();
         for (token, error) in refused {
-            let Some(mut connection) = self.connections.remove(&token) else {
+            let Some(connection) = self.drop_connection(&token, registry) else {
                 continue;
             };
             let error = io::Error::new(io::ErrorKind::InvalidData, error);
@@ -427,23 +598,23 @@ impl TcpListener {
                 "TLS peer {} fails the reloaded policy: {reason} ({error})",
                 connection.source
             );
-            let _ = registry.deregister(&mut connection.stream);
-            let _ = connection.stream.shutdown(std::net::Shutdown::Both);
         }
     }
 
     pub(crate) fn deregister_all(&mut self, registry: &mio::Registry) -> io::Result<()> {
         let mut first_error = None;
-        for (_, mut connection) in self.connections.drain() {
-            if let Err(error) = registry.deregister(&mut connection.stream) {
-                if first_error.is_none() {
-                    first_error = Some(error);
+        let tokens: Vec<Token> = self.connections.keys().copied().collect();
+        for token in tokens {
+            if let Some(connection) = self.connections.get_mut(&token) {
+                if let Err(error) = connection.deregister(registry) {
+                    first_error.get_or_insert(error);
                 }
             }
+            self.drop_connection(&token, registry);
         }
-        if let Err(error) = registry.deregister(&mut self.socket) {
-            if first_error.is_none() {
-                first_error = Some(error);
+        if let Some(socket) = self.socket.as_mut() {
+            if let Err(error) = registry.deregister(socket) {
+                first_error.get_or_insert(error);
             }
         }
         self.ready_frames.clear();
@@ -495,7 +666,7 @@ mod tests {
         poll.poll(&mut events, Some(Duration::from_secs(1))).unwrap();
         assert!(events.iter().any(|event| event.token() == token && event.is_readable()));
 
-        let (accepted, source) = listener.socket.accept().unwrap();
+        let (accepted, source) = listener.socket.as_ref().unwrap().accept().unwrap();
         assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
 
         listener.deregister_all(poll.registry()).unwrap();
@@ -546,10 +717,12 @@ mod tests {
         assert_eq!(actual_tokens, expected_tokens);
         for connection in listener.connections.values() {
             assert_eq!(connection.source.ip(), Ipv4Addr::LOCALHOST);
-            assert!(connection.tls.is_none());
+            let Some(ConnectionIo::Open(open)) = &connection.io else {
+                panic!("a plain connection is usable as soon as it is accepted");
+            };
             assert!(connection.tls_handshake_deadline.is_none());
             assert!(connection.first_frame_deadline.is_some());
-            assert!(connection.stream.nodelay().unwrap());
+            assert!(open.nodelay());
         }
 
         for client in &mut clients {

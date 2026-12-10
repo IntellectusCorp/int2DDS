@@ -38,7 +38,7 @@ use crate::{
             count_filter::should_accept_count,
             entity_id::EntityId,
             guid::{Guid, GuidPrefix},
-            locator::{observed_quic_locators, same_host_locators, Locator},
+            locator::{observed_quic_locators, observed_tcp_locators, same_host_locators, Locator},
             parameters::ParameterList,
             rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
             sequence::SequenceNumber,
@@ -1398,6 +1398,10 @@ impl SedpLogic {
         let observed = match participant.quic_source(remote_prefix) {
             Some(source) => observed_quic_locators(remote_prefix, &locators, source),
             None => locators,
+        };
+        let observed = match participant.tcp_source(remote_prefix) {
+            Some(source) => observed_tcp_locators(remote_prefix, &observed, source),
+            None => observed,
         };
         participant.routed_locators(remote_prefix, observed)
     }
@@ -5242,7 +5246,7 @@ mod tests {
                     prefix,
                     TcpConfig {
                         initial_peers: vec!["127.0.0.1:7400".parse().unwrap()],
-                        bind_port: Some(0),
+                        bind_port: Ok(crate::rtps::transport::bind_port::BindPort::Ephemeral),
                         ..TcpConfig::default()
                     },
                 )
