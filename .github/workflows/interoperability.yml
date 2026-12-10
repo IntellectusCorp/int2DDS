@@ -275,6 +275,12 @@ jobs:
         with:
           name: xml_report
           path: .
+      - name: Checkout int2DDS version
+        uses: actions/checkout@v4
+        with:
+          path: int2dds-src
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -286,19 +292,9 @@ jobs:
       - name: Generate xlsx report
         run: |
           source .venv/bin/activate
-          # Insert int2DDS naming before the "unknown product" RuntimeError anchors so it
-          # survives upstream line shifts in generate_xlsx_report.py
-          python3 - <<'PY'
-          path = 'generate_xlsx_report.py'
-          src = open(path).read()
-          src = src.replace(
-              "        else:\n            raise RuntimeError('Impossible to get company name: ' + product)",
-              "        elif 'int2' in product.lower():\n            return 'Intellectus'\n        else:\n            raise RuntimeError('Impossible to get company name: ' + product)")
-          src = src.replace(
-              "        else:\n            raise RuntimeError('Impossible to get product name: ' + product)",
-              "        elif 'int2' in product.lower():\n            return 'int2DDS'\n        else:\n            raise RuntimeError('Impossible to get product name: ' + product)")
-          open(path, 'w').write(src)
-          PY
+          # The report reads each product's version from its suite name, as <name>-<version>
+          VERSION=$(grep -m1 '^version' int2dds-src/Cargo.toml | cut -d'"' -f2)
+          sed -i "/<testsuite /s/\bint2DDS\b/int2dds-${VERSION}/g" junit_interoperability_report.xml
           python3 generate_xlsx_report.py --input junit_interoperability_report.xml --output interoperability_report.xlsx
       - name: Display report in summary
         run: |
