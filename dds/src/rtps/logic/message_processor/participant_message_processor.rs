@@ -69,7 +69,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         }
 
         self.redirect_same_host_locators(&mut spdp_discovered_participant_data, from_addr)?;
-        self.resolve_quic_locators(&mut spdp_discovered_participant_data)?;
+        self.resolve_reachable_locators(&mut spdp_discovered_participant_data)?;
 
         let participant = self.get_upgraded_participant()?;
 
@@ -202,7 +202,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
     /// Resolve both unicast lists for QUIC and TCP: a peer heard over either
     /// without a listener gains a reply locator, and the transport routes the
     /// locators of a peer the Bridge introduced, heard yet or not.
-    fn resolve_quic_locators(
+    fn resolve_reachable_locators(
         &self,
         spdp_discovered_participant_data: &mut SPDPDiscoveredParticipantData,
     ) -> RtpsResult<()> {
