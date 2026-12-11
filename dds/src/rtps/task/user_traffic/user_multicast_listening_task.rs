@@ -19,7 +19,8 @@ use std::time::Duration;
 pub(crate) struct UserMulticastListeningTask {
     guid_prefix: GuidPrefix,
     participant: Weak<Participant>,
-    user_logic: Arc<Option<UserLogic>>,
+    // Cloned once for the task, so a datagram does not bump every shared counter it holds.
+    user_logic: Option<UserLogic>,
     shutdown_waker: Arc<OnceLock<Arc<Waker>>>,
     group_locator: Locator,
     stop: Arc<AtomicBool>,
@@ -36,7 +37,7 @@ impl UserMulticastListeningTask {
         Self {
             guid_prefix,
             participant: Arc::downgrade(&participant),
-            user_logic,
+            user_logic: user_logic.as_ref().clone(),
             shutdown_waker: Arc::new(OnceLock::new()),
             group_locator,
             stop,
@@ -127,8 +128,7 @@ impl UserMulticastListeningTask {
             return;
         }
 
-        let mut user_logic =
-            self.user_logic.as_ref().as_ref().expect("UserLogic is not initialized").clone();
+        let user_logic = self.user_logic.as_mut().expect("UserLogic is not initialized");
         if let Err(e) = user_logic.handle_multicast_rtps_message(message_receiver) {
             debug!("Failed to handle user RTPS message from {:?}: {:?}", from_addr, e);
         }

@@ -4884,17 +4884,20 @@ impl MulticastMessageProcessor for UserLogic {
         let readers =
             self.readers_on_arrival_group(remote_writer_guid, data.reader_id, message_receiver)?;
 
-        // Detach from the receive arena before retaining, as the unicast path does.
-        let detached_payload = bytes::Bytes::copy_from_slice(&data.serialized_data());
+        // A group shared by several topics also brings samples no local reader wants, so the
+        // payload is detached from the receive arena only when someone will retain it.
+        if !readers.is_empty() {
+            let detached_payload = bytes::Bytes::copy_from_slice(&data.serialized_data());
 
-        for reader in readers {
-            self.deliver_data_change_to_reader(
-                &reader,
-                remote_writer_guid,
-                data,
-                &detached_payload,
-                message_receiver,
-            )?;
+            for reader in readers {
+                self.deliver_data_change_to_reader(
+                    &reader,
+                    remote_writer_guid,
+                    data,
+                    &detached_payload,
+                    message_receiver,
+                )?;
+            }
         }
 
         // The writer proved itself alive by sending, whether or not this
