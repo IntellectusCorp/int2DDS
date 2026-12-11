@@ -86,33 +86,34 @@ pub(crate) struct MulticastGroup<K> {
     pub(crate) reader_list: Vec<K>,
 }
 
-pub(crate) struct MulticastGrouping<K> {
-    pub(crate) multicast_groups: Vec<MulticastGroup<K>>,
-    pub(crate) unicast_only_reader_list: Vec<K>,
-}
-
-/// Split send targets into multicast groups and unicast-only targets.
-pub(crate) fn group_targets_by_multicast<'a, K, I>(
-    targets: I,
+/// Split send targets into multicast groups, handing each target that no group can serve to
+/// `on_unicast_only` as it is met. The subscription borrowed from a target is released
+/// before the target moves on, so a target may be a mutable handle on the same data.
+pub(crate) fn group_targets_by_multicast<K, M>(
+    targets: impl IntoIterator<Item = K>,
+    subscription_of: impl Fn(&K) -> (&SubscriptionBuiltinTopicData, bool),
     is_reachable: impl Fn(&Locator, &[Locator]) -> bool,
-) -> MulticastGrouping<K>
-where
-    I: IntoIterator<Item = (K, &'a SubscriptionBuiltinTopicData, bool)>,
-{
-    let mut groups: Vec<MulticastGroup<K>> = Vec::new();
-    let mut unicast_only: Vec<K> = Vec::new();
+    mut into_member: impl FnMut(K) -> M,
+    mut on_unicast_only: impl FnMut(K),
+) -> Vec<MulticastGroup<M>> {
+    let mut groups: Vec<MulticastGroup<M>> = Vec::new();
+    let mut unicast_only_count = 0usize;
 
-    for (target, subscription, has_content_filter) in targets {
-        let ReaderMulticastVerdict::Eligible { group_locator: locator } =
+    for target in targets {
+        let verdict = {
+            let (subscription, has_content_filter) = subscription_of(&target);
             evaluate_reader_multicast(subscription, has_content_filter, &is_reachable)
-        else {
-            unicast_only.push(target);
+        };
+        let ReaderMulticastVerdict::Eligible { group_locator: locator } = verdict else {
+            unicast_only_count += 1;
+            on_unicast_only(target);
             continue;
         };
 
+        let member = into_member(target);
         match groups.iter_mut().find(|group| group.locator == locator) {
-            Some(group) => group.reader_list.push(target),
-            None => groups.push(MulticastGroup { locator, reader_list: vec![target] }),
+            Some(group) => group.reader_list.push(member),
+            None => groups.push(MulticastGroup { locator, reader_list: vec![member] }),
         }
     }
 
@@ -121,7 +122,7 @@ where
         debug!(
             "[Multicast] {} group(s) formed, {} target(s) stay unicast-only",
             groups.len(),
-            unicast_only.len()
+            unicast_only_count
         );
         for group in &groups {
             debug!(
@@ -132,7 +133,7 @@ where
         }
     }
 
-    MulticastGrouping { multicast_groups: groups, unicast_only_reader_list: unicast_only }
+    groups
 }
 
 pub(crate) fn group_start_sequence_number(
@@ -182,6 +183,21 @@ mod tests {
             &Ipv4Addr::new(239, 255, 0, last_octet),
             USER_TRAFFIC_MULTICAST_PORT,
         )
+    }
+
+    fn group_named<'a>(
+        targets: impl IntoIterator<Item = (&'static str, &'a SubscriptionBuiltinTopicData, bool)>,
+        is_reachable: impl Fn(&Locator, &[Locator]) -> bool,
+    ) -> (Vec<MulticastGroup<&'static str>>, Vec<&'static str>) {
+        let mut unicast_only = Vec::new();
+        let groups = group_targets_by_multicast(
+            targets,
+            |&(_, subscription, has_content_filter)| (subscription, has_content_filter),
+            is_reachable,
+            |(name, _, _)| name,
+            |(name, _, _)| unicast_only.push(name),
+        );
+        (groups, unicast_only)
     }
 
     fn subscription_with_groups(groups: &[Locator]) -> SubscriptionBuiltinTopicData {
@@ -330,15 +346,13 @@ mod tests {
         let group = group_locator(1);
         let subscription = subscription_with_groups(std::slice::from_ref(&group));
 
-        let grouping = group_targets_by_multicast(
-            [("a", &subscription, false), ("b", &subscription, false)],
-            |_, _| true,
-        );
+        let (groups, unicast_only) =
+            group_named([("a", &subscription, false), ("b", &subscription, false)], |_, _| true);
 
-        assert!(grouping.unicast_only_reader_list.is_empty());
-        assert_eq!(grouping.multicast_groups.len(), 1);
-        assert_eq!(grouping.multicast_groups[0].locator, group);
-        assert_eq!(grouping.multicast_groups[0].reader_list, vec!["a", "b"]);
+        assert!(unicast_only.is_empty());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].locator, group);
+        assert_eq!(groups[0].reader_list, vec!["a", "b"]);
     }
 
     #[test]
@@ -346,14 +360,13 @@ mod tests {
         let first = subscription_with_groups(&[group_locator(1)]);
         let second = subscription_with_groups(&[group_locator(2)]);
 
-        let grouping =
-            group_targets_by_multicast([("a", &first, false), ("b", &second, false)], |_, _| true);
+        let (groups, _) = group_named([("a", &first, false), ("b", &second, false)], |_, _| true);
 
-        assert_eq!(grouping.multicast_groups.len(), 2);
-        assert_eq!(grouping.multicast_groups[0].locator, group_locator(1));
-        assert_eq!(grouping.multicast_groups[0].reader_list, vec!["a"]);
-        assert_eq!(grouping.multicast_groups[1].locator, group_locator(2));
-        assert_eq!(grouping.multicast_groups[1].reader_list, vec!["b"]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].locator, group_locator(1));
+        assert_eq!(groups[0].reader_list, vec!["a"]);
+        assert_eq!(groups[1].locator, group_locator(2));
+        assert_eq!(groups[1].reader_list, vec!["b"]);
     }
 
     #[test]
@@ -361,14 +374,14 @@ mod tests {
         let with_group = subscription_with_groups(&[group_locator(1)]);
         let without_group = subscription_with_groups(&[]);
 
-        let grouping = group_targets_by_multicast(
+        let (groups, unicast_only) = group_named(
             [("a", &with_group, false), ("b", &without_group, false), ("c", &with_group, true)],
             |_, _| true,
         );
 
-        assert_eq!(grouping.multicast_groups.len(), 1);
-        assert_eq!(grouping.multicast_groups[0].reader_list, vec!["a"]);
-        assert_eq!(grouping.unicast_only_reader_list, vec!["b", "c"]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].reader_list, vec!["a"]);
+        assert_eq!(unicast_only, vec!["b", "c"]);
     }
 
     #[test]
@@ -378,14 +391,14 @@ mod tests {
         let both = subscription_with_groups(&[unreachable.clone(), reachable.clone()]);
         let only_second = subscription_with_groups(std::slice::from_ref(&reachable));
 
-        let grouping = group_targets_by_multicast(
-            [("a", &both, false), ("b", &only_second, false)],
-            |locator, _| locator != &unreachable,
-        );
+        let (groups, _) =
+            group_named([("a", &both, false), ("b", &only_second, false)], |locator, _| {
+                locator != &unreachable
+            });
 
-        assert_eq!(grouping.multicast_groups.len(), 1);
-        assert_eq!(grouping.multicast_groups[0].locator, reachable);
-        assert_eq!(grouping.multicast_groups[0].reader_list, vec!["a", "b"]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].locator, reachable);
+        assert_eq!(groups[0].reader_list, vec!["a", "b"]);
     }
 
     #[test]

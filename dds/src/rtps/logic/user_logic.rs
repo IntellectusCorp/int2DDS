@@ -1772,52 +1772,11 @@ impl UserLogic {
 
         let piggyback = !writer.disable_piggyback_heartbeat();
 
-        // Grouped while the subscription data is borrowed under the proxy lock, so no reader's
-        // subscription data is copied on a send. Each member carries the position it starts
-        // from before planning, which the group's common starting point is derived from, and
-        // whether it is reliable, so the group send needs no second look at the proxies for it.
-        let grouping = {
-            let reader_proxies_lock = writer.reader_proxies();
-            let reader_proxies = reader_proxies_lock.lock().map_err(|_| {
-                RtpsError::new(
-                    RtpsErrorCode::LockError,
-                    "[Data] Failed to acquire reader proxies lock",
-                )
-            })?;
-
-            group_targets_by_multicast(
-                reader_proxies.iter().map(|rp| {
-                    (
-                        (
-                            rp.remote_reader_guid(),
-                            std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
-                            rp.is_reliable(),
-                        ),
-                        rp.subscription_builtin_topic_data(),
-                        rp.content_filter_signatures().is_some(),
-                    )
-                }),
-                |group, reader_unicast_locators| {
-                    self.transport.can_reach_group(group, reader_unicast_locators)
-                },
-            )
-        };
-
-        // Membership lists are kept sorted, so each check is a binary search.
-        let mut multicast_member_guids: Vec<Guid> = grouping
-            .multicast_groups
-            .iter()
-            .flat_map(|group| group.reader_list.iter().map(|&(reader_guid, _, _)| reader_guid))
-            .collect();
-        multicast_member_guids.sort_unstable();
-
-        // Plan every unicast-only reader in ONE pass under a single lock.
-        //
-        // Batching across readers needs every plan in hand before anything goes out,
-        // so the plans are collected first. Nothing is sent while the lock is held -
-        // the property the pre-collect exists for - and the per-reader re-lock plus
-        // linear `find` (O(N^2) in fan-out) disappears with it.
-        let plans: Vec<(Guid, SendPlan)> = {
+        // One pass under one lock: a reader no group can serve is planned on the spot, and a
+        // group member records the position it starts from, which the group's common starting
+        // point is derived from, and whether it is reliable, so the group send needs no second
+        // look at the proxies for it. Nothing is sent while the lock is held.
+        let (multicast_groups, plans) = {
             let reader_proxies_lock = writer.reader_proxies();
             let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
                 RtpsError::new(
@@ -1827,23 +1786,36 @@ impl UserLogic {
             })?;
 
             let mut plans: Vec<(Guid, SendPlan)> = Vec::with_capacity(reader_proxies.len());
-            for reader_proxy in reader_proxies.iter_mut().filter(|rp| {
-                multicast_member_guids.binary_search(&rp.remote_reader_guid()).is_err()
-            }) {
-                let reader_guid = reader_proxy.remote_reader_guid();
-                if let Some(plan) = plan_reader_proxy(reader_proxy, history_cache, piggyback, None)
-                {
-                    plans.push((reader_guid, plan));
-                }
-            }
-            plans
+            let multicast_groups = group_targets_by_multicast(
+                reader_proxies.iter_mut(),
+                |rp| {
+                    (rp.subscription_builtin_topic_data(), rp.content_filter_signatures().is_some())
+                },
+                |group, reader_unicast_locators| {
+                    self.transport.can_reach_group(group, reader_unicast_locators)
+                },
+                |rp| {
+                    (
+                        rp.remote_reader_guid(),
+                        std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
+                        rp.is_reliable(),
+                    )
+                },
+                |rp| {
+                    let reader_guid = rp.remote_reader_guid();
+                    if let Some(plan) = plan_reader_proxy(rp, history_cache, piggyback, None) {
+                        plans.push((reader_guid, plan));
+                    }
+                },
+            );
+            (multicast_groups, plans)
         };
 
         // Readers whose DATA reached the wire.
         let mut readers_with_sent_data: Vec<Guid> = Vec::new();
 
         // Readers reachable on a group locator: one datagram serves the whole group.
-        for group in &grouping.multicast_groups {
+        for group in &multicast_groups {
             let mut member_guids: Vec<Guid> =
                 group.reader_list.iter().map(|&(reader_guid, _, _)| reader_guid).collect();
             member_guids.sort_unstable();
@@ -2288,7 +2260,7 @@ impl UserLogic {
     ) -> RtpsResult<()> {
         // Grouped while the subscription data is borrowed under the lock, so that no send runs
         // while it is held and the snapshot carries only what goes on the wire.
-        let (targets, grouping) = {
+        let (targets, multicast_groups, unicast_only_indices) = {
             let reader_locators = writer.reader_locator();
             let reader_locators_guard = reader_locators.lock().map_err(|e| {
                 RtpsError::new(
@@ -2301,18 +2273,20 @@ impl UserLogic {
                 return Ok(()); // Nothing to send
             }
 
-            let grouping = group_targets_by_multicast(
-                reader_locators_guard.iter().enumerate().map(|(index, reader_locator)| {
-                    (index, reader_locator.subscription_builtin_topic_data(), false)
-                }),
+            let mut unicast_only_indices: Vec<usize> = Vec::new();
+            let multicast_groups = group_targets_by_multicast(
+                reader_locators_guard.iter().enumerate(),
+                |&(_, reader_locator)| (reader_locator.subscription_builtin_topic_data(), false),
                 |group, reader_unicast_locators| {
                     self.transport.can_reach_group(group, reader_unicast_locators)
                 },
+                |(index, _)| index,
+                |(index, _)| unicast_only_indices.push(index),
             );
             let targets: Vec<ReaderLocatorTarget> =
                 reader_locators_guard.iter().map(ReaderLocatorTarget::new).collect();
 
-            (targets, grouping)
+            (targets, multicast_groups, unicast_only_indices)
         };
 
         let participant = self.get_upgraded_participant()?;
@@ -2324,7 +2298,7 @@ impl UserLogic {
         let mut highest_sent: Vec<SequenceNumber> =
             targets.iter().map(|target| target.highest_sent_change_sn).collect();
 
-        for group in &grouping.multicast_groups {
+        for group in &multicast_groups {
             let group_start = group
                 .reader_list
                 .iter()
@@ -2370,7 +2344,7 @@ impl UserLogic {
         }
 
         // Readers with no usable group take one send per unicast locator.
-        for &index in &grouping.unicast_only_reader_list {
+        for &index in &unicast_only_indices {
             while let Some(change) = cache.next_change_after(highest_sent[index]) {
                 self.send_change_to_reader_locator(
                     &change,
