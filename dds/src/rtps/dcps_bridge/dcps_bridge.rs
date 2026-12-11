@@ -346,7 +346,7 @@ impl DcpsBridge {
         {
             Arc::new(StatefulWriter::new(
                 datawriter_guid,
-                unicast_locator_list.clone(),
+                unicast_locator_list,
                 Vec::new(),
                 ReliabilityQosPolicyKind::Reliable,
                 topic_kind,
@@ -359,7 +359,7 @@ impl DcpsBridge {
         } else {
             Arc::new(StatelessWriter::new(
                 datawriter_guid,
-                unicast_locator_list.clone(),
+                unicast_locator_list,
                 Vec::new(),
                 ReliabilityQosPolicyKind::BestEffort,
                 topic_kind,
@@ -521,8 +521,8 @@ impl DcpsBridge {
                 datareader_guid,
                 topic_kind,
                 ReliabilityQosPolicyKind::Reliable,
-                unicast_locator_list.clone(),
-                multicast_locator_list.clone(),
+                unicast_locator_list,
+                multicast_locator_list,
                 datareader_guid.entity_id(),
                 false,
                 change_callback,
@@ -557,8 +557,8 @@ impl DcpsBridge {
                 datareader_guid,
                 topic_kind,
                 ReliabilityQosPolicyKind::BestEffort,
-                unicast_locator_list.clone(),
-                multicast_locator_list.clone(),
+                unicast_locator_list,
+                multicast_locator_list,
                 datareader_guid.entity_id(),
                 false,
                 change_callback,
