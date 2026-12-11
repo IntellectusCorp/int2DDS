@@ -482,6 +482,58 @@ impl MessageCreator {
         Ok(())
     }
 
+    /// One DATA datagram addressed to a multicast group rather than to a participant.
+    ///
+    /// No INFO_DST: a group datagram has no single destination Participant, and every
+    /// receiver in the group would drop a message addressed to someone else. A piggybacked
+    /// HEARTBEAT likewise names no reader, so it reaches every group reader matched to the
+    /// writer. No ContentFilterInfo, since the readers sharing this datagram do not share a filter.
+    pub(crate) fn create_data_msg_multicast(
+        cache_change: &CacheChange,
+        writer_entity_id: EntityId,
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        use_inline_qos: bool,
+        send_buffer: &mut Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        debug!("Creating multicast RTPS message from cache change: {}", cache_change);
+
+        let mut rtps_message = RtpsMessage::new(Header::new(cache_change.writer_guid().prefix()));
+        rtps_message.add_submessage(SubmessageCreator::create_info_ts_submessage(Utc::now()));
+        rtps_message.add_submessage(Self::build_data_submessage(
+            cache_change,
+            EntityId::UNKNOWN,
+            writer_entity_id,
+            use_inline_qos,
+            None,
+        ));
+
+        if let Some((heartbeat_count, first_sn, last_sn, final_flag, liveliness_flag, group_info)) =
+            heartbeat_info
+        {
+            rtps_message.add_submessage(SubmessageCreator::create_heartbeat_submessage(
+                heartbeat_count,
+                EntityId::UNKNOWN,
+                writer_entity_id,
+                first_sn,
+                last_sn,
+                final_flag,
+                liveliness_flag,
+                group_info,
+            )?);
+        }
+
+        send_buffer.clear();
+        rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;
+        Ok(())
+    }
+
     // Pack several DATA changes bound for the same reader into as few datagrams as fit under
     // INT2DDS_MAX_MESSAGE_SIZE. Each datagram is Header, INFO_DST, INFO_TS, then DATA submessages.
     pub(crate) fn create_multiple_data_msgs(
@@ -749,6 +801,76 @@ impl MessageCreator {
         }
 
         // Serialize directly into the reusable Vec via its `Write` impl.
+        send_buffer.clear();
+        rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;
+        Ok(())
+    }
+
+    /// A DATA_FRAG for a multicast group: no INFO_DST and an unknown readerId, since the
+    /// datagram is addressed to every member at once. A piggybacked HEARTBEAT is addressed the
+    /// same way.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_data_frag_msg_multicast(
+        cache_change: &CacheChange,
+        writer_entity_id: EntityId,
+        fragment_starting_num: u32,
+        fragments_in_submessage: u16,
+        fragment_size: u16,
+        sample_size: u32,
+        fragment_data: &[u8],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        timestamp: DateTime<Utc>,
+        send_buffer: &mut Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut rtps_message = RtpsMessage::new(Header::new(cache_change.writer_guid().prefix()));
+        rtps_message.add_submessage(SubmessageCreator::create_info_ts_submessage(timestamp));
+
+        let mut data_frag_header_flag = SubmessageHeaderFlag::new();
+        data_frag_header_flag.add_flag(SubmessageFlagType::EndiannessFlag, SubmessageId::DATA_FRAG);
+        data_frag_header_flag.add_flag(SubmessageFlagType::DataFlag, SubmessageId::DATA_FRAG);
+
+        let mut data_frag = DataFrag::new(
+            EntityId::UNKNOWN,
+            writer_entity_id,
+            cache_change.sequence_number(),
+            fragment_starting_num,
+            fragments_in_submessage,
+            fragment_size,
+            sample_size,
+        );
+        data_frag.add_serialized_data(SubmessagePayload::Borrowed(fragment_data));
+
+        rtps_message.add_submessage(Submessage {
+            header: SubmessageHeader::new(
+                SubmessageId::DATA_FRAG,
+                data_frag_header_flag.flag,
+                data_frag.octets_to_next_header(),
+            ),
+            body: SubmessageBody::DataFrag(data_frag),
+        });
+
+        if let Some((heartbeat_count, first_sn, last_sn, final_flag, liveliness_flag, group_info)) =
+            heartbeat_info
+        {
+            rtps_message.add_submessage(SubmessageCreator::create_heartbeat_submessage(
+                heartbeat_count,
+                EntityId::UNKNOWN,
+                writer_entity_id,
+                first_sn,
+                last_sn,
+                final_flag,
+                liveliness_flag,
+                group_info,
+            )?);
+        }
+
         send_buffer.clear();
         rtps_message.write_to_stream_with_ctx(Endianness::LittleEndian, &mut *send_buffer)?;
         Ok(())

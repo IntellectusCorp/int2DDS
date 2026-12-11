@@ -39,6 +39,7 @@
 //! |--------|-------------|---------------|
 //! | [`WriterReliabilityExtensionQosPolicy`] | Writer reliability options | DataWriter |
 //! | [`ReaderReliabilityExtensionQosPolicy`] | Reader reliability options | DataReader |
+//! | [`ReaderMulticastExtensionQosPolicy`] | User-data multicast enabling option | DataReader |
 //!
 //! # Unsupported QoS Policies
 //!
@@ -49,6 +50,8 @@
 //! | [`LatencyBudgetQosPolicy`] | Acceptable delivery delay hint | DataWriter, DataReader, Topic |
 //! | [`TransportPriorityQosPolicy`] | Transport priority for delivery | DataWriter, Topic |
 //! | [`DurabilityServiceQosPolicy`] | Transient/Persistent service config | DataWriter, Topic |
+
+use std::net::Ipv4Addr;
 
 use const_default::ConstDefault;
 use serde::{Deserialize, Serialize};
@@ -136,6 +139,7 @@ const DATAREPRESENTATION_QOS_POLICY_NAME: &str = "DataRepresentation";
 const TYPECONSISTENCYENFORCEMENT_QOS_POLICY_NAME: &str = "TypeConsistencyEnforcement";
 const WRITER_RELIABILITY_EXTENSION_QOS_POLICY_NAME: &str = "WriterReliabilityExtension";
 const READER_RELIABILITY_EXTENSION_QOS_POLICY_NAME: &str = "ReaderReliabilityExtension";
+const READER_MULTICAST_EXTENSION_QOS_POLICY_NAME: &str = "ReaderMulticastExtension";
 const PROPERTY_QOS_POLICY_NAME: &str = "Property";
 const DATA_FRAG_QOS_POLICY_NAME: &str = "DataFrag";
 const LIFESPAN_REFERENCE_QOS_POLICY_NAME: &str = "LifespanReference";
@@ -886,6 +890,13 @@ pub struct BinaryProperty {
 /// `INT2DDS_MULTICAST_TTL` env var when absent.
 pub const PROP_MULTICAST_TTL: &str = "int2dds.transport.UDPv4.multicast_ttl";
 
+/// Property key for the IPv4 address of the interface multicast is sent out of.
+pub const PROP_MULTICAST_INTERFACE: &str = "int2dds.transport.UDPv4.multicast_interface";
+
+/// Property key that lets the UDP transport use multicast at all (`true` | `false`). Default
+/// `true`.
+pub const PROP_MULTICAST_ENABLED: &str = "int2dds.transport.UDPv4.multicast_enabled";
+
 /// Transport selection (`udp` | `tcp` | `hybrid` | `shm`). Falls back to the
 /// `INT2DDS_TRANSPORT` env var when absent.
 pub const PROP_TRANSPORT: &str = "int2dds.transport";
@@ -921,7 +932,8 @@ pub const PROP_INITIAL_PEERS: &str = "int2dds.initial_peers";
 /// `false` stops sending SPDP to the multicast group and joining it, so only
 /// the initial peers are announced to. Default `true`. Ignored when no unicast
 /// IPv4 initial peer is configured, and on the hybrid transport. UDP and SHM only. Falls
-/// back to the `INT2DDS_INITIAL_PEERS_MULTICAST` env var when absent.
+/// back to the `INT2DDS_INITIAL_PEERS_MULTICAST` env var when absent. It governs SPDP only;
+/// [`PROP_MULTICAST_ENABLED`] turns user data multicast off as well.
 pub const PROP_INITIAL_PEERS_MULTICAST: &str = "int2dds.initial_peers.multicast";
 
 /// Whether to dial peers discovered at runtime that are NOT in `initial_peers`.
@@ -1083,6 +1095,10 @@ impl PropertyQosPolicy {
     /// Equivalent to `add_property(PROP_MULTICAST_TTL, ttl.to_string(), false)`.
     pub fn set_multicast_ttl(&mut self, ttl: u8) {
         self.add_property(PROP_MULTICAST_TTL, ttl.to_string(), false);
+    }
+
+    pub fn set_multicast_interface(&mut self, ip: String) {
+        self.add_property(PROP_MULTICAST_INTERFACE, ip, false);
     }
 
     /// Convenience setter for the TCP listen (server bind) port. Pin a distinct
@@ -2684,6 +2700,71 @@ impl ReaderReliabilityExtensionQosPolicy {
     }
 }
 
+/// Extension for int2DDS-specific user-data multicast reception on a DataReader.
+///
+/// `group_address` holds one or more IPv4 multicast addresses separated by commas; the first
+/// valid one is joined and advertised. The group is selected per reader. The port is not: it is
+/// derived from the domain. Each group gets one listening socket, shared by every reader of the
+/// participant that selected it.
+///
+/// The policy is a preference, never a hard requirement: a list with no valid address, a transport
+/// that cannot carry multicast, or a participant with [`PROP_MULTICAST_ENABLED`] set to `false`
+/// leaves the reader on unicast instead of failing its creation. A writer likewise serves the
+/// reader over unicast when its group datagram cannot reach it: with a multicast TTL of 1, the
+/// reader needs an address on the subnet of the writer's multicast interface, or on its host.
+///
+/// # Default
+/// - `group_address: None` - multicast reception disabled; user data is received on unicast only.
+#[derive(DdsType, Eq)]
+#[dds_type(crate_path = "crate", no_default)]
+pub struct ReaderMulticastExtensionQosPolicy {
+    pub group_address: Option<String>,
+}
+
+impl ReaderMulticastExtensionQosPolicy {
+    /// The first entry of `group_address` that is an IPv4 multicast address.
+    pub(crate) fn group_ipv4(&self) -> Option<Ipv4Addr> {
+        self.group_entries().find_map(resolve_group_address)
+    }
+
+    /// Whether the policy names any group at all, valid or not. Distinguishes "nothing asked
+    /// for" from "asked for, but nothing usable", which is what deserves a warning.
+    pub(crate) fn requests_multicast(&self) -> bool {
+        self.group_entries().next().is_some()
+    }
+
+    fn group_entries(&self) -> impl Iterator<Item = &str> {
+        self.group_address
+            .as_deref()
+            .into_iter()
+            .flat_map(|list| list.split(','))
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+    }
+}
+
+/// The IPv4 multicast address `group_address` names, if it names one. Silent on purpose: the
+/// caller resolves a whole list and reports once, only when nothing in it was usable.
+fn resolve_group_address(group_address: &str) -> Option<Ipv4Addr> {
+    group_address.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_multicast)
+}
+
+impl Default for ReaderMulticastExtensionQosPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl ConstDefault for ReaderMulticastExtensionQosPolicy {
+    const DEFAULT: Self = Self { group_address: None };
+}
+
+impl QosPolicy for ReaderMulticastExtensionQosPolicy {
+    fn name(&self) -> &str {
+        READER_MULTICAST_EXTENSION_QOS_POLICY_NAME
+    }
+}
+
 #[cfg(test)]
 mod data_frag_tests {
     use super::*;
@@ -2731,6 +2812,44 @@ mod data_frag_tests {
         }
 
         unsafe { std::env::remove_var(ENV_KEY) };
+    }
+}
+
+#[cfg(test)]
+mod reader_multicast_extension_tests {
+    use super::*;
+
+    fn policy(group_address: Option<&str>) -> ReaderMulticastExtensionQosPolicy {
+        ReaderMulticastExtensionQosPolicy { group_address: group_address.map(str::to_string) }
+    }
+
+    #[test]
+    fn absent_group_address_requests_nothing() {
+        assert!(!policy(None).requests_multicast());
+        assert_eq!(policy(None).group_ipv4(), None);
+        assert!(!policy(Some("")).requests_multicast());
+        assert!(!policy(Some(" , ")).requests_multicast());
+    }
+
+    #[test]
+    fn a_single_multicast_group_address_resolves() {
+        assert_eq!(policy(Some("239.255.12.7")).group_ipv4(), Some(Ipv4Addr::new(239, 255, 12, 7)));
+    }
+
+    #[test]
+    fn the_first_valid_entry_of_a_comma_list_is_chosen() {
+        let list = policy(Some("10.0.0.1, not an address ,239.255.12.7,239.255.12.8"));
+        assert!(list.requests_multicast());
+        assert_eq!(list.group_ipv4(), Some(Ipv4Addr::new(239, 255, 12, 7)));
+    }
+
+    #[test]
+    fn a_list_without_a_valid_entry_requests_multicast_but_resolves_to_none() {
+        for bad in ["10.0.0.1", "239.255.12", "999.1.1.1", "not an address", "10.0.0.1,10.0.0.2"] {
+            let list = policy(Some(bad));
+            assert!(list.requests_multicast(), "{bad} names a group");
+            assert_eq!(list.group_ipv4(), None, "{bad} should not resolve");
+        }
     }
 }
 

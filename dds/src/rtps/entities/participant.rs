@@ -1849,6 +1849,15 @@ mod tests {
             fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
                 Ok(())
             }
+            fn advertised_default_multicast_locators(
+                &self,
+                _groups: Vec<Ipv4Addr>,
+            ) -> Vec<Locator> {
+                Vec::new()
+            }
+            fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
+                Ok(())
+            }
             fn can_handle(&self, _locator: &Locator) -> bool {
                 true
             }
