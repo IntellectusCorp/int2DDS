@@ -1552,19 +1552,21 @@ impl UserLogic {
 
         // A member that joined behind the group is filled over unicast first, so the group
         // send can start from a single sequence number.
-        readers_with_sent_data.extend(self.send_group_members_up_to(
-            writer,
-            history_cache,
-            participant,
-            members,
-            group_start,
-            piggyback,
-            windows,
-            send_buffer,
-            first_sn,
-            last_sn,
-            max_message_size,
-        )?);
+        if members.iter().any(|&(_, start_sn, _)| start_sn != group_start) {
+            readers_with_sent_data.extend(self.send_group_members_up_to(
+                writer,
+                history_cache,
+                participant,
+                members,
+                group_start,
+                piggyback,
+                windows,
+                send_buffer,
+                first_sn,
+                last_sn,
+                max_message_size,
+            )?);
+        }
 
         let is_piggyback_wanted = piggyback && members.iter().any(|&(_, _, reliable)| reliable);
         let mut is_any_heartbeat_sent = false;
