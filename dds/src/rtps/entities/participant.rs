@@ -1497,6 +1497,9 @@ impl Participant {
         self.remote_same_host.remove(&remote_prefix);
         self.remote_quic_source.remove(&remote_prefix);
         self.remote_tcp_source.remove(&remote_prefix);
+        if let Some(transport) = self.transport.get() {
+            transport.forget_reply_source(remote_prefix);
+        }
 
         // The peer is gone, so it will never answer to release what is charged against it, and
         // the entry would sit there until the backstop -- or for good, since a peer that
@@ -1983,5 +1986,41 @@ mod tests {
             .lock()
             .expect("timer handler")
             .terminate();
+    }
+    /// A peer that comes back after a restart does so under a new prefix, so
+    /// whatever the transport kept for the old one would never be used again.
+    #[test]
+    fn an_unmatched_tcp_peer_leaves_no_reply_source_in_the_transport() {
+        use crate::rtps::transport::bind_port::BindPort;
+        use crate::rtps::transport::tcp::tcp_transport_plugin::TcpTransportPlugin;
+        use crate::rtps::transport::TcpConfig;
+
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let tcp = Arc::new(
+            TcpTransportPlugin::new(
+                0,
+                0,
+                "127.0.0.1".to_string(),
+                vec!["127.0.0.1".to_string()],
+                [9u8; 12],
+                TcpConfig { bind_port: Ok(BindPort::Ephemeral), ..TcpConfig::default() },
+            )
+            .expect("tcp plugin"),
+        );
+        let _ = participant.transport.set(tcp.clone());
+        let prefix = [4u8; 12];
+        let mut data =
+            SPDPDiscoveredParticipantData::new(0, prefix, Participant::init_builtin_endpoints());
+        data.add_metatraffic_unicast_locator(Locator::from_tcp_v4(Ipv4Addr::LOCALHOST, 7430));
+        participant.add_remote_participant_proxy_data(data);
+        participant.note_tcp_source(prefix, "127.0.0.1:50000".parse().unwrap());
+        assert_eq!(tcp.reply_source_count(), 1);
+
+        participant
+            .unmatch_with_remote_participant(&Guid::new(prefix, EntityId::PARTICIPANT))
+            .expect("unmatch");
+
+        assert_eq!(tcp.reply_source_count(), 0, "the unmatched peer's source is kept");
+        tcp.close();
     }
 }

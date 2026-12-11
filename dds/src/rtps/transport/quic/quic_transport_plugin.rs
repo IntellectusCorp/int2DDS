@@ -687,6 +687,13 @@ impl TransportPlugin for QuicTransportPlugin {
         }
     }
 
+    fn forget_reply_source(&self, owner: GuidPrefix) {
+        let source = lock(&self.reply_sources).remove(&owner);
+        if let Some(source) = source {
+            self.reply_peers().remove(&source);
+        }
+    }
+
     fn disconnect_peer(&self, locators: &[Locator]) {
         let mut seen: Vec<SocketAddr> = Vec::new();
         for locator in locators {
@@ -2603,6 +2610,26 @@ mod tests {
 
         assert_eq!(plugin.destination(&reply_locator_to(old)), Some(now));
         assert!(!plugin.reply_peers().contains(&old), "announcements leave the old address");
+        certs.remove();
+    }
+
+    /// A participant that restarts comes back under a new prefix, so what was
+    /// kept for the old one is released rather than left to pile up.
+    #[test]
+    #[ignore = "needs the enterprise library"]
+    fn a_forgotten_peer_leaves_no_reply_source_or_announcement() {
+        let certs = generate_certs();
+        let tls = tls_from(&certs);
+        let plugin = make_plugin(next_test_domain(), 0, &tls, server_config());
+        let heard: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+        plugin.note_quic_source(REPLY_OWNER, heard);
+        plugin.reply_peers().insert(heard);
+
+        plugin.forget_reply_source(REPLY_OWNER);
+
+        assert!(lock(&plugin.reply_sources).is_empty(), "the gone peer's source is kept");
+        assert!(plugin.reply_peers().is_empty(), "the gone peer is still announced to");
+        plugin.close();
         certs.remove();
     }
 

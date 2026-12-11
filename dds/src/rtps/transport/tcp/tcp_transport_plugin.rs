@@ -5,13 +5,14 @@
 //! which writes from whichever thread called it. Neither half owns a task
 //! runtime.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dashmap::{DashMap, DashSet};
 use log::{debug, info};
 
 use crate::rtps::common::guid::GuidPrefix;
@@ -31,10 +32,6 @@ use crate::rtps::transport::tcp::tcp_sender::TcpSender;
 use crate::rtps::transport::tls::identity::{identity_from_cert, IDENTITY_LEN};
 use crate::rtps::transport::tls::{client::TlsClient, policy::TlsPolicyHandle, TlsConfig};
 use crate::rtps::transport::TcpConfig;
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 // ── TcpTransportPlugin ──────────────────────────────────────────────────
 
@@ -75,11 +72,11 @@ pub(crate) struct TcpTransportPlugin {
 
     /// Peers without a listener that were answered over their own connection,
     /// so announcements keep reaching them there.
-    reply_peers: Mutex<HashSet<SocketAddr>>,
+    reply_peers: DashSet<SocketAddr>,
 
     /// Where each peer's discovery was last heard from: a reply locator holds
     /// the address its owner had then, which a reconnect leaves behind.
-    reply_sources: Mutex<HashMap<GuidPrefix, SocketAddr>>,
+    reply_sources: DashMap<GuidPrefix, SocketAddr>,
 
     /// Connection bookkeeping and the self-delivery queue, shared with the
     /// sender and with the stream listening task.
@@ -252,8 +249,8 @@ impl TcpTransportPlugin {
             shutdown,
             sender,
             listener: Mutex::new(Some(listener)),
-            reply_peers: Mutex::new(HashSet::new()),
-            reply_sources: Mutex::new(HashMap::new()),
+            reply_peers: DashSet::new(),
+            reply_sources: DashMap::new(),
             shared,
             identity,
             tls_policy,
@@ -462,24 +459,32 @@ impl TcpTransportPlugin {
             || self.dial_gate.permits(addr)
     }
 
+    #[cfg(test)]
+    pub(crate) fn reply_source_count(&self) -> usize {
+        self.reply_sources.len()
+    }
+
     /// Where a reply locator's owner was heard last, or the address the locator
     /// names when its owner was never heard.
     fn reply_destination(&self, locator: &Locator) -> SocketAddr {
         let named = SocketAddr::new(IpAddr::V4(locator.to_ip_v4_addr()), locator.port() as u16);
         locator
             .reply_owner()
-            .and_then(|owner| lock(&self.reply_sources).get(&owner).copied())
+            .and_then(|owner| self.reply_sources.get(&owner).map(|source| *source))
             .unwrap_or(named)
     }
 
     fn reply(&self, addr: SocketAddr, kind: FrameKind, data: &[u8]) -> io::Result<()> {
         match self.sender.reply_to(addr, kind, data) {
             Ok(()) => {
-                lock(&self.reply_peers).insert(addr);
+                // Checked first, so the samples to a known peer only ever read the set.
+                if !self.reply_peers.contains(&addr) {
+                    self.reply_peers.insert(addr);
+                }
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotConnected => {
-                lock(&self.reply_peers).remove(&addr);
+                self.reply_peers.remove(&addr);
                 debug!("[TcpTransportPlugin] no connection from {addr} to reply on");
                 Ok(())
             }
@@ -585,7 +590,7 @@ impl TransportPlugin for TcpTransportPlugin {
                     let _ = self.sender.send_to_discovery(peer_addr, data);
                 }
                 let reply_peers: Vec<SocketAddr> =
-                    lock(&self.reply_peers).iter().copied().collect();
+                    self.reply_peers.iter().map(|peer| *peer).collect();
                 for peer_addr in reply_peers {
                     let _ = self.reply(peer_addr, FrameKind::Discovery, data);
                 }
@@ -683,9 +688,15 @@ impl TransportPlugin for TcpTransportPlugin {
     }
 
     fn note_tcp_source(&self, owner: GuidPrefix, source: SocketAddr) {
-        let previous = lock(&self.reply_sources).insert(owner, source);
+        let previous = self.reply_sources.insert(owner, source);
         if let Some(previous) = previous.filter(|previous| *previous != source) {
-            lock(&self.reply_peers).remove(&previous);
+            self.reply_peers.remove(&previous);
+        }
+    }
+
+    fn forget_reply_source(&self, owner: GuidPrefix) {
+        if let Some((_, source)) = self.reply_sources.remove(&owner) {
+            self.reply_peers.remove(&source);
         }
     }
 
@@ -694,7 +705,7 @@ impl TransportPlugin for TcpTransportPlugin {
         for locator in locators {
             if locator.is_tcp_reply() {
                 let addr = self.reply_destination(locator);
-                lock(&self.reply_peers).remove(&addr);
+                self.reply_peers.remove(&addr);
                 self.sender.close_accepted(addr);
                 continue;
             }
@@ -1250,7 +1261,7 @@ mod tests {
 
         pair.server.disconnect_peer(std::slice::from_ref(&reply));
 
-        assert!(lock(&pair.server.reply_peers).is_empty());
+        assert!(pair.server.reply_peers.is_empty());
         assert!(pair.server.shared.accepted_from(&pair.client_source).is_none());
         pair.server.send(&sedp, &SendTarget::SEDPDiscovery(&reply)).expect("nothing to reply on");
         assert!(pair.client_reader.read(1, std::time::Duration::from_millis(300)).is_empty());
@@ -1268,7 +1279,7 @@ mod tests {
         plugin.send(&data, &SendTarget::UserData(&nowhere)).expect("no error");
 
         assert_eq!(plugin.sender.connection_count(), 0);
-        assert!(lock(&plugin.reply_peers).is_empty());
+        assert!(plugin.reply_peers.is_empty());
         plugin.close();
     }
 

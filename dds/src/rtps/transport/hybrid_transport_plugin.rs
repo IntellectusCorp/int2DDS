@@ -183,6 +183,10 @@ impl TransportPlugin for HybridTransportPlugin {
         self.tcp_plugin.note_tcp_source(owner, source);
     }
 
+    fn forget_reply_source(&self, owner: GuidPrefix) {
+        self.tcp_plugin.forget_reply_source(owner);
+    }
+
     fn tcp_listener_port(&self) -> Option<u16> {
         self.tcp_plugin.tcp_listener_port()
     }
