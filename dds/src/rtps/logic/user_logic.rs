@@ -1529,7 +1529,8 @@ impl UserLogic {
     }
 
     /// Serve one multicast group: a single datagram per eligible sample, and unicast for
-    /// everything the group cannot carry. `member_guids` must be sorted.
+    /// everything the group cannot carry. `members` holds (GUID, starting position, reliable)
+    /// per member and must be sorted by GUID.
     #[allow(clippy::too_many_arguments)]
     fn send_unsent_changes_to_reader_proxy_group(
         &self,
@@ -1537,9 +1538,7 @@ impl UserLogic {
         history_cache: &WriterHistoryCache,
         participant: &Participant,
         group_locator: &Locator,
-        member_guids: &[Guid],
-        reliable_members: Vec<Guid>,
-        group_start: SequenceNumber,
+        members: &[(Guid, SequenceNumber, bool)],
         piggyback: bool,
         windows: &mut SendWindows,
         send_buffer: &mut Vec<u8>,
@@ -1548,6 +1547,8 @@ impl UserLogic {
         let first_sn = history_cache.get_seq_num_min();
         let last_sn = history_cache.get_seq_num_max();
         let mut readers_with_sent_data: Vec<Guid> = Vec::new();
+        let group_start =
+            group_start_sequence_number(members.iter().map(|&(_, start_sn, _)| start_sn));
 
         // A member that joined behind the group is filled over unicast first, so the group
         // send can start from a single sequence number.
@@ -1555,7 +1556,7 @@ impl UserLogic {
             writer,
             history_cache,
             participant,
-            member_guids,
+            members,
             group_start,
             piggyback,
             windows,
@@ -1565,7 +1566,7 @@ impl UserLogic {
             max_message_size,
         )?);
 
-        let is_piggyback_wanted = piggyback && !reliable_members.is_empty();
+        let is_piggyback_wanted = piggyback && members.iter().any(|&(_, _, reliable)| reliable);
         let mut is_any_heartbeat_sent = false;
 
         let mut group_sent_sn = group_start;
@@ -1575,12 +1576,12 @@ impl UserLogic {
             if !group_can_carry_change(&change, group_sent_sn) {
                 // The hole below the change needs a GAP, and only per-reader state knows how
                 // far back it runs, so the single-reader path is handed the change.
-                self.advance_group_highest_sent_change_sn(writer, member_guids, group_sent_sn)?;
+                self.advance_group_highest_sent_change_sn(writer, members, group_sent_sn)?;
                 readers_with_sent_data.extend(self.send_group_members_up_to(
                     writer,
                     history_cache,
                     participant,
-                    member_guids,
+                    members,
                     change_sn,
                     piggyback,
                     windows,
@@ -1654,24 +1655,29 @@ impl UserLogic {
             group_sent_sn = change_sn;
         }
 
-        self.advance_group_highest_sent_change_sn(writer, member_guids, group_sent_sn)?;
+        self.advance_group_highest_sent_change_sn(writer, members, group_sent_sn)?;
 
         if is_any_heartbeat_sent {
-            readers_with_sent_data.extend(reliable_members);
+            readers_with_sent_data.extend(
+                members
+                    .iter()
+                    .filter(|&&(_, _, reliable)| reliable)
+                    .map(|&(reader_guid, _, _)| reader_guid),
+            );
         }
 
         Ok(readers_with_sent_data)
     }
 
     /// Send each group member whatever it still owes up to `upper_bound`, over unicast.
-    /// `member_guids` must be sorted.
+    /// `members` must be sorted by GUID.
     #[allow(clippy::too_many_arguments)]
     fn send_group_members_up_to(
         &self,
         writer: &StatefulWriter,
         history_cache: &WriterHistoryCache,
         participant: &Participant,
-        member_guids: &[Guid],
+        members: &[(Guid, SequenceNumber, bool)],
         upper_bound: SequenceNumber,
         piggyback: bool,
         windows: &mut SendWindows,
@@ -1691,7 +1697,13 @@ impl UserLogic {
 
             reader_proxies
                 .iter_mut()
-                .filter(|rp| member_guids.binary_search(&rp.remote_reader_guid()).is_ok())
+                .filter(|rp| {
+                    members
+                        .binary_search_by_key(&rp.remote_reader_guid(), |&(reader_guid, _, _)| {
+                            reader_guid
+                        })
+                        .is_ok()
+                })
                 .filter_map(|rp| {
                     let reader_guid = rp.remote_reader_guid();
                     plan_reader_proxy(rp, history_cache, piggyback, Some(upper_bound))
@@ -1720,11 +1732,11 @@ impl UserLogic {
         Ok(readers_with_sent_data)
     }
 
-    /// `member_guids` must be sorted.
+    /// `members` must be sorted by GUID.
     fn advance_group_highest_sent_change_sn(
         &self,
         writer: &StatefulWriter,
-        member_guids: &[Guid],
+        members: &[(Guid, SequenceNumber, bool)],
         sent_sn: SequenceNumber,
     ) -> RtpsResult<()> {
         let reader_proxies_lock = writer.reader_proxies();
@@ -1732,10 +1744,11 @@ impl UserLogic {
             RtpsError::new(RtpsErrorCode::LockError, "[Data] Failed to acquire reader proxies lock")
         })?;
 
-        for reader_proxy in reader_proxies
-            .iter_mut()
-            .filter(|rp| member_guids.binary_search(&rp.remote_reader_guid()).is_ok())
-        {
+        for reader_proxy in reader_proxies.iter_mut().filter(|rp| {
+            members
+                .binary_search_by_key(&rp.remote_reader_guid(), |&(reader_guid, _, _)| reader_guid)
+                .is_ok()
+        }) {
             if reader_proxy.highest_sent_change_sn() < sent_sn {
                 reader_proxy.set_highest_sent_change_sn(sent_sn);
             }
@@ -1776,7 +1789,7 @@ impl UserLogic {
         // group member records the position it starts from, which the group's common starting
         // point is derived from, and whether it is reliable, so the group send needs no second
         // look at the proxies for it. Nothing is sent while the lock is held.
-        let (multicast_groups, plans) = {
+        let (mut multicast_groups, plans) = {
             let reader_proxies_lock = writer.reader_proxies();
             let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
                 RtpsError::new(
@@ -1785,7 +1798,7 @@ impl UserLogic {
                 )
             })?;
 
-            let mut plans: Vec<(Guid, SendPlan)> = Vec::with_capacity(reader_proxies.len());
+            let mut plans: Vec<(Guid, SendPlan)> = Vec::new();
             let multicast_groups = group_targets_by_multicast(
                 reader_proxies.iter_mut(),
                 |rp| {
@@ -1815,28 +1828,15 @@ impl UserLogic {
         let mut readers_with_sent_data: Vec<Guid> = Vec::new();
 
         // Readers reachable on a group locator: one datagram serves the whole group.
-        for group in &multicast_groups {
-            let mut member_guids: Vec<Guid> =
-                group.reader_list.iter().map(|&(reader_guid, _, _)| reader_guid).collect();
-            member_guids.sort_unstable();
-            let reliable_members: Vec<Guid> = group
-                .reader_list
-                .iter()
-                .filter(|&&(_, _, reliable)| reliable)
-                .map(|&(reader_guid, _, _)| reader_guid)
-                .collect();
-            let group_start = group_start_sequence_number(
-                group.reader_list.iter().map(|&(_, start_sn, _)| start_sn),
-            );
+        for group in &mut multicast_groups {
+            group.reader_list.sort_unstable_by_key(|&(reader_guid, _, _)| reader_guid);
 
             readers_with_sent_data.extend(self.send_unsent_changes_to_reader_proxy_group(
                 writer,
                 history_cache,
                 &participant,
                 &group.locator,
-                &member_guids,
-                reliable_members,
-                group_start,
+                &group.reader_list,
                 piggyback,
                 &mut windows,
                 &mut send_buffer,
