@@ -5715,7 +5715,8 @@ Int2DdsRet int2dds_contentfilteredtopic_set_enabled(struct Int2DdsContentFiltere
  *
  * Extends int2dds_create_topic by also providing all field metadata (name, type)
  * needed for get_field_value() support. This enables ContentFilteredTopic
- * reader-side filtering in the serialized path.
+ * reader-side filtering in the serialized path. Mutable types get no field
+ * descriptors, so filtering is unavailable for them.
  *
  * # Safety
  * - Same as int2dds_create_topic
