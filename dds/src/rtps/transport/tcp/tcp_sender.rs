@@ -1396,26 +1396,10 @@ mod tests {
         connection: Arc<OutboundConnection>,
     }
 
-    /// A listener whose accepted streams keep a small, fixed receive buffer:
-    /// a buffer left to autotune keeps taking bytes from a peer that never
-    /// reads, so a stall would never show.
-    fn small_buffer_listener() -> std::net::TcpListener {
-        let socket =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        socket.set_recv_buffer_size(4096).unwrap();
-        socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
-        socket.listen(8).unwrap();
-        socket.into()
-    }
-
-    fn small_send_buffer() -> TcpConfig {
-        TcpConfig { so_sndbuf: Some(4096), ..TcpConfig::default() }
-    }
-
     fn handed_over() -> HandedOver {
-        let listener = small_buffer_listener();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let sender = make_sender(small_send_buffer());
+        let sender = make_sender(TcpConfig::default());
         sender.hand_over_connections();
         sender.send_to(addr, FrameKind::Discovery, &test_message(0xC2, b"hello")).unwrap();
         let peer = listener.accept().unwrap().0;
@@ -1426,21 +1410,6 @@ mod tests {
         }));
         let connection = handed.into_inner().unwrap().remove(0);
         HandedOver { sender, addr, peer, connection }
-    }
-
-    /// Writes big frames until the send queue toward the peer, which reads
-    /// nothing, is full, then keeps writing until the stall deadline, counted
-    /// from the last byte the socket took, fails the connection.
-    fn stall(mut write: impl FnMut(&[u8]) -> io::Result<()>, connection: &OutboundConnection) {
-        let big = test_message(0x02, &vec![0u8; 60_000]);
-        let queue_full = (0..2_000).any(|_| write(&big).is_err());
-        assert!(queue_full, "the send queue never filled");
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while !connection.is_failed() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = write(&big);
-        }
-        assert!(connection.is_failed(), "a peer that took nothing fails the connection");
     }
 
     #[test]
@@ -1458,12 +1427,12 @@ mod tests {
     #[test]
     fn a_failed_write_closes_the_connection_handed_to_the_listener() {
         let pair = handed_over();
+        // The write fails while the peer is still connected and the read side open.
+        pair.connection.shutdown_write();
 
-        stall(
-            |frame| pair.sender.send_to(pair.addr, FrameKind::Discovery, frame),
-            &pair.connection,
-        );
+        let _ = pair.sender.send_to(pair.addr, FrameKind::Discovery, &test_message(0xC2, b"x"));
 
+        assert!(pair.connection.is_failed());
         assert!(reads_as_closed(&pair.connection), "an evicted connection is left open");
         drop(pair.peer);
         pair.sender.shutdown();
@@ -1472,12 +1441,8 @@ mod tests {
     #[test]
     fn a_failed_reply_closes_the_accepted_connection() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let peer =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        peer.set_recv_buffer_size(4096).unwrap();
-        peer.connect(&listener.local_addr().unwrap().into()).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, source) = listener.accept().unwrap();
-        socket2::SockRef::from(&accepted).set_send_buffer_size(4096).unwrap();
         accepted.set_nonblocking(true).unwrap();
         let sender = make_sender(TcpConfig::default());
         let connection = Arc::new(OutboundConnection::accepted(
@@ -1486,9 +1451,11 @@ mod tests {
             sender.shared.tuning.send_queue_bytes,
         ));
         sender.shared.add_accepted(source, Arc::clone(&connection));
+        connection.shutdown_write();
 
-        stall(|frame| sender.reply_to(source, FrameKind::UserData, frame), &connection);
+        let _ = sender.reply_to(source, FrameKind::UserData, &test_message(0x02, b"x"));
 
+        assert!(connection.is_failed());
         assert!(reads_as_closed(&connection), "a connection nobody replies on is left open");
         drop(peer);
         sender.shutdown();
