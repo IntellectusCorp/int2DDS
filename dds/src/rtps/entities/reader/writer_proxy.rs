@@ -40,7 +40,7 @@ pub(crate) struct WriterProxy {
     last_heartbeat_count: Option<u32>,
     last_heartbeat_at: Option<Instant>,
     last_heartbeat_frag_count: Option<u32>,
-    buffered_change: BTreeSet<CacheChange>, // Changes that reader has not processed yet
+    buffered_change: BTreeSet<Arc<CacheChange>>, // Changes that reader has not processed yet
     // Payload bytes `buffered_change` holds, tracked so the bound below stays O(1) per change.
     buffered_bytes: usize,
     // When the armed NACK_FRAG timer is due, so a heartbeat inside the response delay joins the
@@ -219,7 +219,7 @@ impl WriterProxy {
         self.changes_from_writer.values().filter(|c| Self::is_incomplete_fragmented(c)).count()
     }
 
-    pub(crate) fn add_buffered_change(&mut self, change: CacheChange) {
+    pub(crate) fn add_buffered_change(&mut self, change: Arc<CacheChange>) {
         let payload_len = change.data_value().len();
         if self.buffered_change.insert(change) {
             self.buffered_bytes += payload_len;
@@ -228,7 +228,10 @@ impl WriterProxy {
 
     /// Gives up the oldest hole once the in-order buffer holds `limit_bytes`, returning what it
     /// releases. Held payloads cannot be reused, so every later sample lands on cold memory.
-    pub(crate) fn give_up_oldest_hole_if_full(&mut self, limit_bytes: usize) -> Vec<CacheChange> {
+    pub(crate) fn give_up_oldest_hole_if_full(
+        &mut self,
+        limit_bytes: usize,
+    ) -> Vec<Arc<CacheChange>> {
         if self.buffered_bytes < limit_bytes {
             return Vec::new();
         }
@@ -261,7 +264,7 @@ impl WriterProxy {
         }
     }
 
-    pub(crate) fn flush_buffered_changes(&mut self) -> Vec<CacheChange> {
+    pub(crate) fn flush_buffered_changes(&mut self) -> Vec<Arc<CacheChange>> {
         let mut flushed_changes = Vec::new();
 
         while let Some(change) = self.buffered_change.first() {

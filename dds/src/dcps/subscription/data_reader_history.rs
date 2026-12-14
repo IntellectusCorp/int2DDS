@@ -1121,7 +1121,7 @@ fn deliver_held_sample<Foo: 'static + Clone + Debug>(
         if let Some(change) = pending {
             match rtps_reader.reader_cache().lock() {
                 // Re-deliver without the filter (already decided) so it stores and notifies.
-                Ok(mut reader_cache) => match reader_cache.add_change((*change).clone(), false) {
+                Ok(mut reader_cache) => match reader_cache.add_change(change, false) {
                     Ok(delivered) => {
                         drop(reader_cache);
                         for change in delivered {

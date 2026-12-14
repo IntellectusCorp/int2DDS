@@ -24,6 +24,7 @@ use crate::rtps::common::types::DomainId;
 use crate::rtps::entities::endpoint::Endpoint;
 use crate::rtps::entities::entity::Entity;
 use crate::rtps::entities::history::cache_change::{CacheChange, PresentationInfo};
+use crate::rtps::entities::history::cache_change_pool::acquired_mut;
 use crate::rtps::entities::history::history_cache::HistoryCache;
 use crate::rtps::entities::history::reader_history::CoherentSetCloseResult;
 use crate::rtps::entities::history::subscriber_history::SubscriberHistoryCache;
@@ -2357,7 +2358,7 @@ impl UserLogic {
 impl UserLogic {
     fn deliver_change_to_reader(
         &self,
-        change: CacheChange,
+        change: Arc<CacheChange>,
         reader: &dyn Reader,
         sequence_number: SequenceNumber,
         remote_guid: Guid,
@@ -2379,7 +2380,7 @@ impl UserLogic {
         // discovery, the sending task, `liveliness_monitor`, the NACK_FRAG timer, and any user
         // thread calling `get_matched_publications`. None of them delivers samples, so releasing
         // before delivery costs no ordering.
-        let mut change_to_add: Vec<CacheChange> = Vec::new();
+        let mut change_to_add: Vec<Arc<CacheChange>> = Vec::new();
 
         // Update WriterProxy state - mark as Received if data was received
         if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
@@ -2467,7 +2468,7 @@ impl UserLogic {
     pub(crate) fn add_change_to_reader_cache_and_notify(
         &self,
         reader: &dyn Reader,
-        changes: Vec<CacheChange>,
+        changes: Vec<Arc<CacheChange>>,
     ) -> RtpsResult<()> {
         for change in changes.into_iter() {
             if let Err(error) = self.deliver_change(reader, change) {
@@ -2480,7 +2481,7 @@ impl UserLogic {
 
     // Add a change to the reader cache and notify every change it makes available:
     // none when held (TIME_BASED_FILTER) or buffered, several when a coherent set closes.
-    fn deliver_change(&self, reader: &dyn Reader, change: CacheChange) -> RtpsResult<()> {
+    fn deliver_change(&self, reader: &dyn Reader, change: Arc<CacheChange>) -> RtpsResult<()> {
         if change.is_end_coherent_set() {
             if let Some(group_coherent_set) = change.presentation_info().group_coherent_set {
                 return self.deliver_end_coherent_set(reader, change, group_coherent_set);
@@ -2547,7 +2548,7 @@ impl UserLogic {
     fn deliver_end_coherent_set(
         &self,
         reader: &dyn Reader,
-        marker: CacheChange,
+        marker: Arc<CacheChange>,
         group_coherent_set: SequenceNumber,
     ) -> RtpsResult<()> {
         // A marker without a group sequence number closes the set as under TOPIC access scope.
@@ -3312,7 +3313,9 @@ impl UnicastMessageProcessor for UserLogic {
                     ));
                 }
             };
-            change.reset(
+            //SAFETY: just acquired from the pool above and not cloned since!
+            let change_mut = unsafe { acquired_mut(&mut change) };
+            change_mut.reset(
                 ChangeKind::Alive,
                 remote_writer_guid,
                 InstanceHandle::NIL,
@@ -3321,16 +3324,12 @@ impl UnicastMessageProcessor for UserLogic {
             );
             // Every matched reader shares the one detached copy made above, so
             // fanning out costs a refcount bump per reader, not a payload copy.
-            change.set_shared_payload(detached_payload.clone());
+            change_mut.set_shared_payload(detached_payload.clone());
 
-            self.apply_writer_attributes_to_change(
-                reader.clone(),
-                remote_writer_guid,
-                &mut change,
-            )?;
+            self.apply_writer_attributes_to_change(reader.clone(), remote_writer_guid, change_mut)?;
 
             if let Some(inline_qos) = data.inline_qos() {
-                self.apply_inline_qos_to_change(&inline_qos, &mut change)?;
+                self.apply_inline_qos_to_change(&inline_qos, change_mut)?;
             }
 
             self.deliver_change_to_reader(
@@ -3392,7 +3391,7 @@ impl UnicastMessageProcessor for UserLogic {
 
             // Collected under the guard, delivered after it: delivery reaches the user's
             // listener, which may re-lock this mutex via `get_matched_publications`.
-            let pending_delivery: Vec<CacheChange>;
+            let pending_delivery: Vec<Arc<CacheChange>>;
             let mut acknack_result: RtpsResult<()> = Ok(());
 
             let writer_proxies = stateful_reader.writer_proxies();
@@ -4037,18 +4036,20 @@ impl UnicastMessageProcessor for UserLogic {
                     continue;
                 }
             };
-            assembled_change.reset(
+            // SAFETY: just acquired from the pool above and not cloned since.
+            let change_mut = unsafe { acquired_mut(&mut assembled_change) };
+            change_mut.reset(
                 ChangeKind::Alive,
                 remote_writer_guid,
                 InstanceHandle::NIL,
                 data_frag.writer_sn,
                 assembled_timestamp,
             );
-            assembled_change.set_shared_payload(payload);
-            assembled_change.set_ownership_strength(ownership_strength);
+            change_mut.set_shared_payload(payload);
+            change_mut.set_ownership_strength(ownership_strength);
 
             if let Some(inline_qos) = &assembled_inline_qos {
-                self.apply_inline_qos_to_change(inline_qos, &mut assembled_change)?;
+                self.apply_inline_qos_to_change(inline_qos, change_mut)?;
             }
 
             let _ = self.deliver_change_to_reader(
@@ -4198,7 +4199,7 @@ impl UnicastMessageProcessor for UserLogic {
                 // Same rule as the DATA and HEARTBEAT paths: the batch is decided under the
                 // guard and delivered after it, because delivery ends in the user's listener
                 // and that listener may re-lock this mutex.
-                let mut pending_delivery: Vec<CacheChange> = Vec::new();
+                let mut pending_delivery: Vec<Arc<CacheChange>> = Vec::new();
 
                 let writer_proxies_arc = stateful_reader.writer_proxies();
                 let mut writer_proxies = writer_proxies_arc.lock().map_err(|_| {

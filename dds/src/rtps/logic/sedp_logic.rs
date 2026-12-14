@@ -48,7 +48,10 @@ use crate::{
         },
         entities::{
             entity::Entity,
-            history::{cache_change::CacheChange, history_cache::HistoryCache},
+            history::{
+                cache_change::CacheChange, cache_change_pool::acquired_mut,
+                history_cache::HistoryCache,
+            },
             participant::Participant,
             qos::{check_qos_compatibility, check_qos_compatibility_with_policy_id},
             reader::{Reader, RemoteWriterInfo, StatefulReader, StatelessReader, WriterProxy},
@@ -2884,14 +2887,16 @@ impl UnicastMessageProcessor for SedpLogic {
                 let reader = builtin_endpoint_pair.reader();
                 if let Ok(mut cache_guard) = reader.reader_cache().lock() {
                     let mut cache_change = cache_guard.acquire_change();
-                    cache_change.reset(
+                    // SAFETY: just acquired from the pool above and not cloned since.
+                    let change_mut = unsafe { acquired_mut(&mut cache_change) };
+                    change_mut.reset(
                         change_kind,
                         writer_guid,
                         instance_handle,
                         data.writer_sn,
                         message_receiver.get_source_timestamp(),
                     );
-                    cache_change.set_owned_payload(payload.as_ref().to_vec());
+                    change_mut.set_owned_payload(payload.as_ref().to_vec());
                     let _ = cache_guard.add_change(cache_change, false);
                 }
             };

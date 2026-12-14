@@ -19,7 +19,7 @@ use crate::{
         },
         entities::history::{
             cache_change::CacheChange,
-            cache_change_pool::{CacheChangePool, MAX_POOL_CAP},
+            cache_change_pool::{ArcChangePool, MAX_POOL_CAP},
             history_cache::HistoryCache,
         },
     },
@@ -31,7 +31,7 @@ use crate::{
 #[derive(Debug)]
 struct PendingCoherentSet {
     set_start_sn: SequenceNumber,
-    changes: Vec<CacheChange>,
+    changes: Vec<Arc<CacheChange>>,
 }
 
 // The outcome of closing a remote writer's open coherent set.
@@ -42,12 +42,12 @@ pub(crate) enum CoherentSetCloseResult {
     // A member is missing or out of place, so none of the set is delivered.
     Incomplete,
     // Every member of the set arrived, in order.
-    Complete(Vec<CacheChange>),
+    Complete(Vec<Arc<CacheChange>>),
 }
 
 impl CoherentSetCloseResult {
     // The members of a set that closed complete, and nothing for the other two outcomes.
-    pub(crate) fn into_complete_members(self) -> Vec<CacheChange> {
+    pub(crate) fn into_complete_members(self) -> Vec<Arc<CacheChange>> {
         match self {
             Self::Complete(members) => members,
             Self::NoOpenSet | Self::Incomplete => Vec::new(),
@@ -63,7 +63,7 @@ pub struct ReaderHistoryCache {
     // Builtin endpoints do not have associated DDS entity at the moment, optional for now.
     // Use dyn trait object to erase the type parameter.
     datareader_cache: Option<Weak<Mutex<dyn dcps_history_cache + Send + Sync>>>,
-    pool: CacheChangePool,
+    pool: ArcChangePool,
     // Open coherent sets per remote writer, held back until each set completes.
     coherent_pending: HashMap<Guid, PendingCoherentSet>,
     // Samples buffered for this reader before they reach its history.
@@ -133,13 +133,13 @@ impl ReaderHistoryCache {
             datareader_cache: datareader_cache.map(|arc| Arc::downgrade(&arc)),
             // Pool starts empty; fills up as evictions return changes through try_release.
             // Steady-state size converges to history depth.
-            pool: CacheChangePool::with_capacity(0),
+            pool: ArcChangePool::with_capacity(0),
             coherent_pending: HashMap::new(),
             presentation_buffer_limit: usize::MAX,
         }
     }
 
-    pub(crate) fn acquire_change(&mut self) -> CacheChange {
+    pub(crate) fn acquire_change(&mut self) -> Arc<CacheChange> {
         self.pool.acquire()
     }
 
@@ -199,7 +199,7 @@ impl ReaderHistoryCache {
     /// members committed by a set close); a held or buffered sample yields no changes.
     pub(crate) fn add_change(
         &mut self,
-        a_change: CacheChange,
+        a_change: Arc<CacheChange>,
         apply_filter: bool,
     ) -> RtpsResult<Vec<Arc<CacheChange>>> {
         let changes = self.prepare_changes_to_commit(a_change, apply_filter);
@@ -211,9 +211,9 @@ impl ReaderHistoryCache {
     // coherent set it closes, or nothing while its set is still open. Stores nothing.
     pub(crate) fn prepare_changes_to_commit(
         &mut self,
-        a_change: CacheChange,
+        a_change: Arc<CacheChange>,
         apply_filter: bool,
-    ) -> Vec<(CacheChange, bool)> {
+    ) -> Vec<(Arc<CacheChange>, bool)> {
         let coherent_set = a_change.presentation_info().coherent_set;
         let writer_guid = a_change.writer_guid();
 
@@ -281,7 +281,7 @@ impl ReaderHistoryCache {
                         Vec::new()
                     };
 
-                    let mut batch: Vec<(CacheChange, bool)> =
+                    let mut batch: Vec<(Arc<CacheChange>, bool)> =
                         members.into_iter().map(|c| (c, false)).collect();
                     batch.push((a_change, apply_filter));
                     return batch;
@@ -297,7 +297,7 @@ impl ReaderHistoryCache {
     // Each entry carries its own apply_filter; returns the changes actually stored.
     pub(crate) fn commit_changes_to_datareader_cache(
         &mut self,
-        changes: Vec<(CacheChange, bool)>,
+        changes: Vec<(Arc<CacheChange>, bool)>,
     ) -> RtpsResult<Vec<Arc<CacheChange>>> {
         let mut available = Vec::new();
         if changes.is_empty() {
@@ -348,13 +348,16 @@ impl ReaderHistoryCache {
                     }
 
                     for (mut change, apply_filter) in remaining.drain(..coherent_set_len) {
-                        // Mutate the change before making it immutable
+                        // Mutate the change before sharing it with the DCPS history
+                        let change_mut = Arc::get_mut(&mut change)
+                            .expect("CacheChange must be unique before it is stored");
+
                         datareader_cache
-                            .add_info_to_cache_change(&mut change)
+                            .add_info_to_cache_change(change_mut)
                             .map_err(|e| RtpsError::new(RtpsErrorCode::DdsError, e.to_string()))?;
 
                         // Wrap in Arc once — no deep copy
-                        let shared = Arc::new(change);
+                        let shared = change;
 
                         // Insert into DataReaderHistoryCache (Arc::clone only)
                         let (removed, filtered) = datareader_cache
@@ -392,7 +395,7 @@ impl ReaderHistoryCache {
                     self.pool.try_release(removed);
                 }
 
-                let shared = Arc::new(change);
+                let shared = change;
                 self.changes.push(Arc::clone(&shared));
                 available.push(shared);
             }
@@ -428,7 +431,7 @@ impl ReaderHistoryCache {
         &mut self,
         writer_guid: Guid,
         set_id: SequenceNumber,
-        change: CacheChange,
+        change: Arc<CacheChange>,
     ) {
         let cap = self.presentation_buffer_limit;
         let coherent_pending_change_count = self.coherent_pending_change_count();

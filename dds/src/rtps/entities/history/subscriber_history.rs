@@ -28,7 +28,7 @@ const PUBLISHER_PROXY_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) struct PendingSample {
     pub(crate) reader_id: EntityId,
-    pub(crate) change: CacheChange,
+    pub(crate) change: Arc<CacheChange>,
     pub(crate) apply_filter: bool,
 }
 
@@ -628,7 +628,7 @@ impl SubscriberHistoryCache {
     pub(crate) fn add_change(
         &mut self,
         reader_id: EntityId,
-        change: CacheChange,
+        change: Arc<CacheChange>,
         apply_filter: bool,
     ) -> RtpsResult<()> {
         let writer_guid = change.writer_guid();
