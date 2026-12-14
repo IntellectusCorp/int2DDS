@@ -1377,13 +1377,13 @@ mod tests {
     fn reads_as_closed(connection: &OutboundConnection) -> bool {
         use crate::rtps::transport::framing::{FrameBufferPool, FrameReadState, ReadOutcome};
         let mut frames = Vec::new();
-        !matches!(
+        matches!(
             connection.read_frames(
                 &mut FrameReadState::default(),
                 &FrameBufferPool::new(),
                 &mut frames
             ),
-            Ok(ReadOutcome::WouldBlock)
+            Ok(ReadOutcome::Closed) | Err(_)
         )
     }
 

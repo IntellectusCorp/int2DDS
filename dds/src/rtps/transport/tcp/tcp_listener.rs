@@ -523,7 +523,8 @@ impl TcpListener {
             return Ok(Some(message));
         }
         match read_result {
-            Ok(ReadOutcome::WouldBlock | ReadOutcome::Closed) => Ok(None),
+            // A frame limit is only reached on a frame, which went out above.
+            Ok(ReadOutcome::WouldBlock | ReadOutcome::Closed | ReadOutcome::FrameLimit) => Ok(None),
             Err(error) => Err(error),
         }
     }

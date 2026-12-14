@@ -83,9 +83,9 @@ impl Wire {
         frames: &mut Vec<Frame>,
     ) -> io::Result<ReadOutcome> {
         match self {
-            Wire::Plain(stream) => frame_state.read_available(stream, pool, frames),
-            Wire::Tls(stream) => frame_state.read_available(&mut **stream, pool, frames),
-            Wire::TlsServer(stream) => frame_state.read_available(&mut **stream, pool, frames),
+            Wire::Plain(stream) => frame_state.read_one(stream, pool, frames),
+            Wire::Tls(stream) => frame_state.read_one(&mut **stream, pool, frames),
+            Wire::TlsServer(stream) => frame_state.read_one(&mut **stream, pool, frames),
         }
     }
 
@@ -322,7 +322,8 @@ impl OutboundConnection {
         self.read_by_listener.store(true, Ordering::Release);
     }
 
-    /// Read every complete frame the peer has sent so far.
+    /// Read the next complete frame the peer has sent. One at a time, because a
+    /// send to the same peer waits while the read holds the connection.
     pub(crate) fn read_frames(
         &self,
         frame_state: &mut FrameReadState,
@@ -480,6 +481,42 @@ mod tests {
     use std::io::Read;
     use std::net::SocketAddr;
     use std::time::Instant;
+
+    /// A send to the same peer waits for the read in progress, so a read stops
+    /// after one frame instead of draining whatever the peer has sent.
+    #[test]
+    fn a_read_takes_one_frame_per_hold_of_the_connection() {
+        use crate::rtps::transport::framing::{test_framed, test_message};
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        let connection = OutboundConnection::plain(socket, &TcpSocketTuning::default()).unwrap();
+        connection.read_by_listener();
+        let backlog: Vec<u8> =
+            (0..50u8).flat_map(|i| test_framed(&test_message(0x02, &[i]))).collect();
+        peer.write_all(&backlog).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let pool = FrameBufferPool::new();
+        let mut state = FrameReadState::default();
+        let mut per_hold = Vec::new();
+        loop {
+            let mut frames = Vec::new();
+            let outcome = connection.read_frames(&mut state, &pool, &mut frames).unwrap();
+            per_hold.push(frames.len());
+            if outcome == ReadOutcome::WouldBlock {
+                break;
+            }
+        }
+
+        assert_eq!(per_hold.iter().sum::<usize>(), 50, "every frame still arrives");
+        assert!(
+            per_hold.iter().all(|&taken| taken <= 1),
+            "frames taken per hold of the connection: {per_hold:?}"
+        );
+    }
 
     #[test]
     fn shared_tcp_read_eof_stops_a_send_before_socket_shutdown() {
