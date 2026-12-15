@@ -8207,7 +8207,7 @@ pub(crate) mod tests {
                 },
             );
 
-            change
+            Arc::new(change)
         };
 
         // A set of three members on one instance exceeds the depth of 2. The sample after it

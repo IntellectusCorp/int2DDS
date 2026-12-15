@@ -528,15 +528,15 @@ mod tests {
     }
 
     // A coherent member with the given seq; non-empty payload so it is not read as an end marker.
-    fn coherent_member(seq: i64) -> CacheChange {
-        CacheChange::new(
+    fn coherent_member(seq: i64) -> Arc<CacheChange> {
+        Arc::new(CacheChange::new(
             ChangeKind::Alive,
             writer_guid(),
             InstanceHandle::default(),
             SequenceNumber::from_i64(seq),
             vec![0u8; 4],
             None,
-        )
+        ))
     }
 
     fn reader_cache() -> ReaderHistoryCache {
@@ -546,7 +546,7 @@ mod tests {
 
     // A dispose of a member of the group coherent set named by `group_coherent_set`. It carries
     // the key as its payload.
-    fn disposed_coherent_member(seq: i64, group_coherent_set: i64) -> CacheChange {
+    fn disposed_coherent_member(seq: i64, group_coherent_set: i64) -> Arc<CacheChange> {
         let mut change = CacheChange::new(
             ChangeKind::NotAliveDisposed,
             writer_guid(),
@@ -560,7 +560,7 @@ mod tests {
             ..PresentationInfo::default()
         });
 
-        change
+        Arc::new(change)
     }
 
     // An End Coherent Set marker at the given seq, closing the group coherent set named by
@@ -570,7 +570,7 @@ mod tests {
         seq: i64,
         group_coherent_set: i64,
         coherent_set: Option<i64>,
-    ) -> CacheChange {
+    ) -> Arc<CacheChange> {
         let mut change = CacheChange::new(
             ChangeKind::Alive,
             writer_guid(),
@@ -585,7 +585,7 @@ mod tests {
             ..PresentationInfo::default()
         });
 
-        change
+        Arc::new(change)
     }
 
     // An End Coherent Set from a writer that wrote in the set carries PID_COHERENT_SET, one from a

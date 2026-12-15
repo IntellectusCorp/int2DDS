@@ -7695,7 +7695,13 @@ mod tests {
                 None,
             );
             user_logic
-                .deliver_change_to_reader(change, reader.as_ref(), seq_num, writer_guid, None)
+                .deliver_change_to_reader(
+                    Arc::new(change),
+                    reader.as_ref(),
+                    seq_num,
+                    writer_guid,
+                    None,
+                )
                 .expect("delivery must not error");
         }
 
@@ -7721,7 +7727,13 @@ mod tests {
                 None,
             );
             user_logic
-                .deliver_change_to_reader(change, reader.as_ref(), seq_num, writer_guid, None)
+                .deliver_change_to_reader(
+                    Arc::new(change),
+                    reader.as_ref(),
+                    seq_num,
+                    writer_guid,
+                    None,
+                )
                 .expect("delivery must not error");
         };
         // `sn` (1) never arrives; 2..=20 wait behind it.

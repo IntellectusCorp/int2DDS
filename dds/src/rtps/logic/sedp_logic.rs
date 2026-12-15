@@ -5109,7 +5109,9 @@ mod tests {
             cache
                 .add_matched_writer(reader_entity_id, matched_writer_guid, publisher_guid)
                 .expect("the writer announced a Publisher");
-            cache.add_change(reader_entity_id, change, false).expect("the sample is ordered");
+            cache
+                .add_change(reader_entity_id, Arc::new(change), false)
+                .expect("the sample is ordered");
             cache
                 .record_heartbeat_group_info(
                     matched_writer_guid,

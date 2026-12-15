@@ -1318,17 +1318,17 @@ mod tests {
     }
 
     // Keyed coherent-set member: create_change_with_key_src plus PID_COHERENT_SET.
-    fn create_coherent_member(seq: i64, handle: InstanceHandle, set_id: i64) -> CacheChange {
+    fn create_coherent_member(seq: i64, handle: InstanceHandle, set_id: i64) -> Arc<CacheChange> {
         let mut change = create_change_with_key_src(seq, handle, RtpsTime::now());
         change.set_presentation_info(PresentationInfo {
             coherent_set: Some(SequenceNumber::from_i64(set_id)),
             ..Default::default()
         });
-        change
+        Arc::new(change)
     }
 
     // Coherent set end marker: payload-less Data with PID_COHERENT_SET = UNKNOWN.
-    fn create_coherent_end_marker_with_sn_unknown(seq: i64) -> CacheChange {
+    fn create_coherent_end_marker_with_sn_unknown(seq: i64) -> Arc<CacheChange> {
         let mut change = CacheChange::new(
             ChangeKind::Alive,
             Guid::new([1; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_WRITER_WITH_KEY)),
@@ -1341,19 +1341,19 @@ mod tests {
             coherent_set: Some(SequenceNumber::UNKNOWN),
             ..Default::default()
         });
-        change
+        Arc::new(change)
     }
 
     // End marker without a coherent set id: a payload-less Alive Data.
-    fn create_coherent_end_marker_without_id(seq: i64) -> CacheChange {
-        CacheChange::new(
+    fn create_coherent_end_marker_without_id(seq: i64) -> Arc<CacheChange> {
+        Arc::new(CacheChange::new(
             ChangeKind::Alive,
             Guid::new([1; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_WRITER_WITH_KEY)),
             InstanceHandle::default(),
             SequenceNumber::from_i64(seq),
             Vec::new(),
             Some(RtpsTime::now()),
-        )
+        ))
     }
 
     #[test]
@@ -1811,7 +1811,10 @@ mod tests {
             let mut reader_cache = reader_cache.lock().unwrap();
             for seq in 1..=3 {
                 reader_cache
-                    .add_change(create_change_with_key_src(seq, handle, RtpsTime::ZERO), false)
+                    .add_change(
+                        Arc::new(create_change_with_key_src(seq, handle, RtpsTime::ZERO)),
+                        false,
+                    )
                     .unwrap();
             }
         }

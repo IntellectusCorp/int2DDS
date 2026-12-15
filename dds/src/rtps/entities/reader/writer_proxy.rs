@@ -1373,7 +1373,7 @@ mod tests {
             })
     }
 
-    fn give_up_reference(proxy: &mut WriterProxy, limit: usize) -> Vec<CacheChange> {
+    fn give_up_reference(proxy: &mut WriterProxy, limit: usize) -> Vec<Arc<CacheChange>> {
         if proxy.buffered_bytes < limit {
             return Vec::new();
         }
@@ -1678,16 +1678,16 @@ mod tests {
         assert!(!set.contains(&65) && !set.contains(&200));
     }
 
-    fn buffered_change(seq_num: i64) -> CacheChange {
+    fn buffered_change(seq_num: i64) -> Arc<CacheChange> {
         // 4-byte payload, so the byte bound in these tests is four changes wide.
-        CacheChange::new(
+        Arc::new(CacheChange::new(
             crate::rtps::common::types::ChangeKind::Alive,
             Guid::default(),
             crate::common::instance_handle::InstanceHandle::NIL,
             SequenceNumber::from_i64(seq_num),
             vec![0u8; 4],
             None,
-        )
+        ))
     }
 
     /// A hole the writer never fills would otherwise make the reader hold every later sample.
