@@ -208,7 +208,8 @@ pub struct DataReader<Foo> {
     pub(crate) self_ref: Arc<Mutex<Option<Weak<DataReader<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
-    instance_infos: Arc<Mutex<HashMap<InstanceHandle, InstanceInfo>>>,
+    // Copy-on-write: readers share the map, writers go through `Arc::make_mut`.
+    instance_infos: Arc<Mutex<Arc<HashMap<InstanceHandle, InstanceInfo>>>>,
     read_samples: Arc<Mutex<HashMap<Guid, BTreeSet<SequenceNumber>>>>,
     topic: Option<Weak<Topic>>,
     content_filtered_topic: Option<Weak<ContentFilteredTopic>>,
@@ -955,7 +956,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
-    pub(crate) fn get_instance_infos(&self) -> DdsResult<HashMap<InstanceHandle, InstanceInfo>> {
+    pub(crate) fn get_instance_infos(
+        &self,
+    ) -> DdsResult<Arc<HashMap<InstanceHandle, InstanceInfo>>> {
         match self.instance_infos.lock() {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1072,11 +1075,13 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
 
     fn mark_instance_as_viewed(&self, handle: InstanceHandle) {
         if let Ok(mut instance_infos) = self.instance_infos.lock() {
-            if let Some(info) = instance_infos.get_mut(&handle) {
-                // If instance was NEW, mark it as NOT_NEW after being viewed
-                if info.view_state == ViewStateKind::NEW_VIEW_STATE {
-                    info.view_state = ViewStateKind::NOT_NEW_VIEW_STATE;
-                }
+            // If instance was NEW, mark it as NOT_NEW after being viewed
+            let is_new = |info: &InstanceInfo| info.view_state == ViewStateKind::NEW_VIEW_STATE;
+            if !instance_infos.get(&handle).is_some_and(is_new) {
+                return;
+            }
+            if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&handle) {
+                info.view_state = ViewStateKind::NOT_NEW_VIEW_STATE;
             }
         }
     }
@@ -1672,7 +1677,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     // Remove the SampleInfo bookkeeping for an instance.
     pub(crate) fn remove_instance_info(&self, instance_handle: InstanceHandle) {
         if let Ok(mut instance_infos) = self.instance_infos.lock() {
-            instance_infos.remove(&instance_handle);
+            Arc::make_mut(&mut instance_infos).remove(&instance_handle);
         }
     }
 
@@ -1718,7 +1723,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
 
     pub(crate) fn fallback_instance_handle(
         &self,
-        change: &CacheChange,
+        change: &mut CacheChange,
     ) -> DdsResult<InstanceHandle> {
         let instance_handle = change.instance_handle();
 
@@ -1730,7 +1735,12 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         // (and AliveFiltered) samples carry the full data record.
         if matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
             let data = self.type_support.deserialize(change.data_value(), None)?;
-            Ok(self.type_support.compute_key(&*data))
+            let handle = self.type_support.compute_key(&*data);
+            // A new instance also needs its key: take it from this decode.
+            if !self.instance_key(handle)?.is_some_and(|key| !key.is_empty()) {
+                change.set_instance_key(self.type_support.serialize_key(&*data).ok());
+            }
+            Ok(handle)
         } else {
             // Dispose/unregister carry a wire serializedKey (with encapsulation header).
             let key_any = self.type_support.deserialize_key_payload(change.data_value())?;
@@ -1745,7 +1755,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     ) -> DdsResult<()> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        if let Some(info) = instance_infos.get_mut(&instance_handle) {
+        if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&instance_handle) {
             info.pending_notification = true;
         }
         Ok(())
@@ -1758,7 +1768,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     ) -> DdsResult<()> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        if let Some(info) = instance_infos.get_mut(&instance_handle) {
+        if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&instance_handle) {
             info.pending_notification = false;
         }
         Ok(())
@@ -1839,6 +1849,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
+        let instance_infos = Arc::make_mut(&mut instance_infos);
         let info = instance_infos.entry(instance_handle).or_insert_with(|| InstanceInfo {
             key: Arc::new([]),
             view_state: ViewStateKind::NEW_VIEW_STATE,
@@ -1887,6 +1898,10 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                 if info.key.is_empty() && instance_handle.is_nil() {
                     // Non-keyed Type: Save NIL handle
                     info.key = Arc::from(instance_handle.value().as_slice());
+                } else if let (true, Some(key)) =
+                    (info.key.is_empty(), cache_change.and_then(CacheChange::instance_key))
+                {
+                    info.key = key.clone();
                 } else if info.key.is_empty() && cache_change.is_some() {
                     log::debug!("Extracting and serializing key from data");
                     let data = self.type_support.deserialize(
@@ -2100,7 +2115,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             read_conditions: Arc::new(Mutex::new(Vec::new())),
             self_ref: Arc::new(Mutex::new(None)),
             type_support: type_support.clone(),
-            instance_infos: Arc::new(Mutex::new(HashMap::new())),
+            instance_infos: Arc::new(Mutex::new(Arc::new(HashMap::new()))),
             read_samples: Arc::new(Mutex::new(HashMap::new())),
             topic: topic_weak,
             content_filtered_topic: cft_weak,
@@ -3124,6 +3139,8 @@ impl<Foo: DdsType> DataReader<Foo> {
         )? {
             result.push((Bytes::new(), sample_info));
         }
+        // Release the shared map so the updates below do not copy it.
+        drop(instance_infos);
 
         for (_, sample_info) in &result {
             self.mark_instance_as_viewed(sample_info.instance_handle);
@@ -3286,7 +3303,7 @@ impl<Foo: DdsType> DataReader<Foo> {
 
         log::debug!("Processing {} changes, need {} samples", changes.len(), remaining_samples);
 
-        // Get instance_infos once outside the loop to avoid repeated lock acquisition and cloning
+        // Get instance_infos once outside the loop to avoid repeated lock acquisition
         let instance_infos = self.get_instance_infos()?;
 
         for (idx, change) in changes.iter().enumerate() {
@@ -3379,6 +3396,8 @@ impl<Foo: DdsType> DataReader<Foo> {
         )? {
             result_samples.push(shape(None, sample_info));
         }
+        // Release the shared map so the updates below do not copy it.
+        drop(instance_infos);
 
         // 2.2.2.5.1.8 Interpretation of the SampleInfo view_state
         for sample in &mut result_samples {
