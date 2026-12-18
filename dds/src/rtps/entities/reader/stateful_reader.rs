@@ -351,6 +351,10 @@ impl Debug for StatefulReader {
 }
 
 impl Reader for StatefulReader {
+    fn multicast_locators(&self) -> &[Locator] {
+        &self.multicast_locator_list
+    }
+
     fn enter_callback(&self) {
         self.in_flight_callbacks.fetch_add(1, Ordering::SeqCst);
     }
