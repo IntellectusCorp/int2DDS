@@ -1101,11 +1101,21 @@ impl PropertyQosPolicy {
         self.add_property(PROP_MULTICAST_INTERFACE, ip, false);
     }
 
-    /// Convenience setter for the TCP listen (server bind) port. Pin a distinct
-    /// value per participant when running several in one process.
-    /// Equivalent to `add_property(PROP_TCP_BIND_PORT, port.to_string(), false)`.
-    pub fn set_tcp_bind_port(&mut self, port: u16) {
-        self.add_property(PROP_TCP_BIND_PORT, port.to_string(), false);
+    /// Convenience setter for the TCP listen (server bind) port: `-1` runs no
+    /// listener, `0` lets the OS pick the port, and `1`-`65535` pins it. Pin a
+    /// distinct value per participant when running several in one process.
+    pub fn set_tcp_bind_port(&mut self, port: impl Into<i32>) {
+        self.add_property(PROP_TCP_BIND_PORT, port.into().to_string(), false);
+    }
+
+    /// Convenience setter for the QUIC bind port, read by the same rule as
+    /// [`Self::set_tcp_bind_port`].
+    pub fn set_quic_bind_port(&mut self, port: impl Into<i32>) {
+        self.add_property(
+            crate::rtps::transport::quic::quic_properties::PROP_QUIC_BIND_PORT,
+            port.into().to_string(),
+            false,
+        );
     }
 
     /// Converts the `propagate==true` text properties into the RTPS wire-format
