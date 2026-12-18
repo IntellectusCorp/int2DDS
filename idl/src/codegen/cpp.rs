@@ -5,7 +5,7 @@ use super::type_info_rules;
 use crate::naming;
 use crate::types::{
     ConstValue, ExtensibilityKind, IdlModel, ResolvedBitmask, ResolvedBitset, ResolvedEnum,
-    ResolvedMember, ResolvedStruct, ResolvedType,
+    ResolvedMember, ResolvedStruct, ResolvedType, ResolvedUnion,
 };
 
 pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> {
@@ -21,8 +21,8 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     ));
     out.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
     out.push_str(
-        "#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <map>\n\
-         #include <string>\n#include <utility>\n#include <vector>\n",
+        "#include <array>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <map>\n\
+         #include <new>\n#include <string>\n#include <utility>\n#include <vector>\n",
     );
     out.push_str("\n#include \"int2dds-ffi.h\"\n#include \"int2dds_cdr.h\"\n");
     for header in included_headers(model) {
@@ -48,11 +48,19 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     }
     emit_constants(&mut out, &mut open, model)?;
     let mut traits = String::new();
-    for s in &model.structs {
-        emit_struct(&mut out, &mut open, model, s)?;
-        emit_struct_serializers(&mut out, model, s)?;
-        emit_sample_functions(&mut out, s);
-        traits.push_str(&emit_struct_type_info(&mut out, model, s)?);
+    for decl in declaration_order(model) {
+        match decl {
+            Decl::Struct(s) => {
+                emit_struct(&mut out, &mut open, model, s)?;
+                emit_struct_serializers(&mut out, model, s)?;
+                emit_sample_functions(&mut out, &s.name, s.extensibility);
+                traits.push_str(&emit_struct_type_info(&mut out, model, s)?);
+            }
+            Decl::Union(u) => {
+                emit_union(&mut out, &mut open, model, u)?;
+                emit_sample_functions(&mut out, &u.name, u.extensibility);
+            }
+        }
     }
     if traits.is_empty() {
         switch_namespace(&mut out, &mut open, &[]);
@@ -187,6 +195,29 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
     }
     for b in &model.bitsets {
         declare(&b.qualified_name)?;
+    }
+    for u in &model.unions {
+        declare(&u.qualified_name)?;
+        let mut branches: std::collections::HashMap<String, &str> =
+            std::collections::HashMap::new();
+        for cm in u.cases.iter().map(|c| &c.member).chain(u.default_case.iter()) {
+            let accessor = id(&cm.name);
+            // The discriminator accessor and the private state share the class scope.
+            if accessor == id(&u.name)
+                || ["_d", "m_d", "m_u", "m_active"].contains(&accessor.as_str())
+            {
+                return Err(format!(
+                    "union '{}': member '{}' collides with the class or its discriminator state",
+                    u.qualified_name, cm.name
+                ));
+            }
+            if let Some(prev) = branches.insert(accessor.clone(), &cm.name) {
+                return Err(format!(
+                    "union '{}': members '{}' and '{}' both use the C++ name '{}'",
+                    u.qualified_name, prev, cm.name, accessor
+                ));
+            }
+        }
     }
 
     let classes = model
@@ -742,6 +773,362 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
     }
 }
 
+enum Decl<'a> {
+    Struct(&'a ResolvedStruct),
+    Union(&'a ResolvedUnion),
+}
+
+/// Structs and unions ordered so that every type a declaration holds by value, directly or in a
+/// collection, is declared first; a self-reference through a collection is left as is.
+fn declaration_order(model: &IdlModel) -> Vec<Decl<'_>> {
+    fn refs<'t>(ty: &'t ResolvedType, out: &mut Vec<&'t str>) {
+        match ty {
+            ResolvedType::Struct(n) => out.push(n.rsplit("::").next().unwrap_or(n)),
+            ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
+                refs(element, out)
+            }
+            ResolvedType::Map { key, value, .. } => {
+                refs(key, out);
+                refs(value, out);
+            }
+            _ => {}
+        }
+    }
+    let mut decls: Vec<(&str, Decl<'_>, Vec<&str>)> = Vec::new();
+    for s in &model.structs {
+        let mut deps = Vec::new();
+        if let Some(b) = &s.base_type {
+            deps.push(b.rsplit("::").next().unwrap_or(b));
+        }
+        s.members.iter().for_each(|m| refs(&m.resolved_type, &mut deps));
+        decls.push((s.name.as_str(), Decl::Struct(s), deps));
+    }
+    for u in &model.unions {
+        let mut deps = Vec::new();
+        u.cases
+            .iter()
+            .map(|c| &c.member)
+            .chain(u.default_case.iter())
+            .for_each(|m| refs(&m.resolved_type, &mut deps));
+        decls.push((u.name.as_str(), Decl::Union(u), deps));
+    }
+    fn visit<'a>(
+        i: usize,
+        decls: &[(&'a str, Decl<'a>, Vec<&'a str>)],
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) {
+        if state[i] != 0 {
+            return;
+        }
+        state[i] = 1;
+        for dep in &decls[i].2 {
+            if let Some(j) = decls.iter().position(|d| d.0 == *dep) {
+                visit(j, decls, state, order);
+            }
+        }
+        state[i] = 2;
+        order.push(i);
+    }
+    let mut state = vec![0u8; decls.len()];
+    let mut order = Vec::new();
+    for i in 0..decls.len() {
+        visit(i, &decls, &mut state, &mut order);
+    }
+    let mut slots: Vec<Option<Decl<'_>>> = decls.into_iter().map(|d| Some(d.1)).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+fn emit_union(
+    out: &mut String,
+    open: &mut Vec<String>,
+    model: &IdlModel,
+    u: &ResolvedUnion,
+) -> Result<(), String> {
+    if u.extensibility == ExtensibilityKind::Mutable {
+        return Err(format!(
+            "union '{}': MUTABLE extensibility is not supported by the C++ backend yet",
+            u.qualified_name
+        ));
+    }
+    let unmangled = naming::ros2_unmangle(&u.qualified_name);
+    let segments: Vec<&str> = unmangled.split("::").collect();
+    let (scope, _) = segments.split_at(segments.len() - 1);
+    switch_namespace(out, open, scope);
+    let name = id(&u.name);
+    let context = |e: String| format!("union '{}': {}", u.qualified_name, e);
+    let disc = cpp_type(model, &u.discriminant_type, scope).map_err(context)?;
+    let disc_of = |v: i64| format!("static_cast<{disc}>({v})");
+
+    // Branch k: (member, C++ type, labels); the default branch has no labels of its own.
+    struct Branch<'b> {
+        name: String,
+        idl: &'b crate::types::ResolvedUnionCaseMember,
+        ty: String,
+        labels: Vec<i64>,
+    }
+    let mut branches: Vec<Branch> = Vec::new();
+    for c in &u.cases {
+        let labels = c
+            .labels
+            .iter()
+            .map(|l| {
+                super::union_label_value(model, l)
+                    .ok_or_else(|| context(format!("unresolved label {:?}", l)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let ty = cpp_type(model, &c.member.resolved_type, scope).map_err(context)?;
+        branches.push(Branch { name: id(&c.member.name), idl: &c.member, ty, labels });
+    }
+    let default_index = u.default_case.as_ref().map(|d| -> Result<usize, String> {
+        let ty = cpp_type(model, &d.resolved_type, scope).map_err(context)?;
+        branches.push(Branch { name: id(&d.name), idl: d, ty, labels: Vec::new() });
+        Ok(branches.len() - 1)
+    });
+    let default_index = default_index.transpose()?;
+    let default_label = super::union_default_label(u);
+    let first_label = |k: usize| branches[k].labels.first().copied().unwrap_or(default_label);
+    let initial = default_index.unwrap_or(0);
+
+    let mut accessors = String::new();
+    let mut storage = String::new();
+    let mut destroy = String::new();
+    let mut copy = String::new();
+    let mut moves = String::new();
+    let mut branch_of = String::new();
+    for (k, b) in branches.iter().enumerate() {
+        let (n, t, d) = (&b.name, &b.ty, disc_of(first_label(k)));
+        let by_value = matches!(
+            b.idl.resolved_type,
+            ResolvedType::Bool
+                | ResolvedType::Char
+                | ResolvedType::I8
+                | ResolvedType::U8
+                | ResolvedType::UInt8
+                | ResolvedType::I16
+                | ResolvedType::U16
+                | ResolvedType::I32
+                | ResolvedType::U32
+                | ResolvedType::I64
+                | ResolvedType::U64
+                | ResolvedType::F32
+                | ResolvedType::F64
+                | ResolvedType::Enum(_)
+                | ResolvedType::Bitmask(_)
+        );
+        let set = |arg: &str| {
+            format!(
+                "        i2d_reset();\n\
+                 \x20       new (&m_u.{n}) {t}({arg});\n\
+                 \x20       m_active = {k};\n\
+                 \x20       m_d = {d};\n"
+            )
+        };
+        if by_value {
+            accessors.push_str(&format!(
+                "    {t} {n}() const {{\n        assert(m_active == {k});\n        return m_u.{n};\n    }}\n\
+                 \x20   {t}& {n}() {{\n        assert(m_active == {k});\n        return m_u.{n};\n    }}\n\
+                 \x20   void {n}({t} value) {{\n{}    }}\n\n",
+                set("value")
+            ));
+        } else {
+            accessors.push_str(&format!(
+                "    const {t}& {n}() const {{\n        assert(m_active == {k});\n        return m_u.{n};\n    }}\n\
+                 \x20   {t}& {n}() {{\n        assert(m_active == {k});\n        return m_u.{n};\n    }}\n\
+                 \x20   void {n}(const {t}& value) {{\n{}    }}\n\
+                 \x20   void {n}({t}&& value) {{\n{}    }}\n\n",
+                set("value"),
+                set("std::move(value)")
+            ));
+        }
+        storage.push_str(&format!("        {t} {n};\n"));
+        destroy.push_str(&format!(
+            "        case {k}:\n            i2d_destroy(m_u.{n});\n            break;\n"
+        ));
+        copy.push_str(&format!("        case {k}:\n            new (&m_u.{n}) {t}(other.m_u.{n});\n            break;\n"));
+        moves.push_str(&format!(
+            "        case {k}:\n            new (&m_u.{n}) {t}(std::move(other.m_u.{n}));\n            break;\n"
+        ));
+        for l in &b.labels {
+            branch_of.push_str(&format!("        case {l}:\n"));
+        }
+        if !b.labels.is_empty() {
+            branch_of.push_str(&format!("            return {k};\n"));
+        }
+    }
+    let unmatched = match default_index {
+        Some(k) => format!("{k}"),
+        None => "-1".to_string(),
+    };
+    let ib = &branches[initial];
+
+    // The discriminator and the active member are tracked separately: m_active is cleared before
+    // a new member is constructed, so an exception there never leaves a member to destroy that
+    // does not exist.
+    out.push_str(&format!(
+        "class {name} {{\n\
+         public:\n\
+         \x20   {name}() : m_d({init_d}), m_active(-1) {{\n\
+         \x20       new (&m_u.{init_n}) {init_t}();\n\
+         \x20       m_active = {initial};\n\
+         \x20   }}\n\
+         \x20   {name}(const {name}& other) : m_d(other.m_d), m_active(-1) {{ i2d_copy(other); }}\n\
+         \x20   {name}({name}&& other) : m_d(other.m_d), m_active(-1) {{ i2d_move(other); }}\n\
+         \x20   ~{name}() {{ i2d_reset(); }}\n\
+         \x20   {name}& operator=(const {name}& other) {{\n\
+         \x20       if (this != &other) {{\n\
+         \x20           i2d_reset();\n\
+         \x20           i2d_copy(other);\n\
+         \x20           m_d = other.m_d;\n\
+         \x20       }}\n\
+         \x20       return *this;\n\
+         \x20   }}\n\
+         \x20   {name}& operator=({name}&& other) {{\n\
+         \x20       if (this != &other) {{\n\
+         \x20           i2d_reset();\n\
+         \x20           i2d_move(other);\n\
+         \x20           m_d = other.m_d;\n\
+         \x20       }}\n\
+         \x20       return *this;\n\
+         \x20   }}\n\n\
+         \x20   {disc} _d() const {{ return m_d; }}\n\
+         \x20   // Only labels of the active member are accepted, so the exact label read is kept.\n\
+         \x20   void _d({disc} value) {{\n\
+         \x20       assert(i2d_branch_of(value) == m_active);\n\
+         \x20       m_d = value;\n\
+         \x20   }}\n\n\
+         {accessors}\
+         private:\n\
+         \x20   static int i2d_branch_of({disc} d) {{\n\
+         \x20       switch (static_cast<int64_t>(d)) {{\n\
+         {branch_of}\
+         \x20       default:\n\
+         \x20           return {unmatched};\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   template <class T>\n\
+         \x20   static void i2d_destroy(T& member) {{ member.~T(); }}\n\
+         \x20   void i2d_reset() {{\n\
+         \x20       switch (m_active) {{\n\
+         {destroy}\
+         \x20       default:\n\
+         \x20           break;\n\
+         \x20       }}\n\
+         \x20       m_active = -1;\n\
+         \x20   }}\n\
+         \x20   void i2d_copy(const {name}& other) {{\n\
+         \x20       switch (other.m_active) {{\n\
+         {copy}\
+         \x20       default:\n\
+         \x20           break;\n\
+         \x20       }}\n\
+         \x20       m_active = other.m_active;\n\
+         \x20   }}\n\
+         \x20   void i2d_move({name}& other) {{\n\
+         \x20       switch (other.m_active) {{\n\
+         {moves}\
+         \x20       default:\n\
+         \x20           break;\n\
+         \x20       }}\n\
+         \x20       m_active = other.m_active;\n\
+         \x20   }}\n\n\
+         \x20   {disc} m_d;\n\
+         \x20   int m_active;\n\
+         \x20   union Storage {{\n\
+         \x20       Storage() {{}}\n\
+         \x20       ~Storage() {{}}\n\
+         {storage}\
+         \x20   }} m_u;\n\
+         }};\n\n",
+        init_d = disc_of(first_label(initial)),
+        init_n = ib.name,
+        init_t = ib.ty,
+    ));
+
+    // Serializers: the discriminator, then the member it selects; a discriminator that selects
+    // no member is malformed unless a default member exists.
+    let disc_write = write_value(model, &u.discriminant_type, "value._d()", scope, 0, "    ")
+        .map_err(context)?;
+    let disc_read =
+        read_value(model, &u.discriminant_type, "i2d_d", scope, 0, "    ").map_err(context)?;
+    let mut write_cases = String::new();
+    let mut read_cases = String::new();
+    for b in &branches {
+        let n = &b.name;
+        let labels: String = if b.labels.is_empty() {
+            "    default: {\n".to_string()
+        } else {
+            let mut l: String = b.labels.iter().map(|v| format!("    case {v}:\n")).collect();
+            l.push_str("    {\n");
+            l
+        };
+        let w =
+            write_value(model, &b.idl.resolved_type, &format!("value.{n}()"), scope, 1, "        ")
+                .map_err(context)?;
+        let r =
+            read_value(model, &b.idl.resolved_type, &format!("value.{n}()"), scope, 1, "        ")
+                .map_err(context)?;
+        write_cases.push_str(&format!("{labels}{w}        break;\n    }}\n"));
+        read_cases.push_str(&format!(
+            "{labels}        value.{n}({t}());\n        value._d(i2d_d);\n{r}        break;\n    }}\n",
+            t = b.ty
+        ));
+    }
+    if default_index.is_none() {
+        write_cases.push_str("    default:\n        return false;\n");
+        read_cases.push_str("    default:\n        return false;\n");
+    }
+    let delimited = u.extensibility == ExtensibilityKind::Appendable;
+    let (dh_w_open, dh_w_close, dh_r_open, dh_r_close) = if delimited {
+        (
+            "    size_t i2d_dh = 0;\n    if (writer.xcdr2 && !int2dds_cdr_write_dheader_begin(&writer, &i2d_dh)) return false;\n",
+            "    if (writer.xcdr2 && !int2dds_cdr_write_dheader_finalize(&writer, i2d_dh)) return false;\n",
+            "    uint32_t i2d_size = 0;\n    size_t i2d_start = 0;\n    if (reader.xcdr2 && !int2dds_cdr_read_dheader(&reader, &i2d_size, &i2d_start)) return false;\n",
+            "    if (reader.xcdr2 && !int2dds_cdr_read_dheader_end(&reader, i2d_size, i2d_start)) return false;\n",
+        )
+    } else {
+        ("", "", "", "")
+    };
+    out.push_str(&format!(
+        "inline bool serialize(Int2DdsCdrWriter& writer, const {name}& value) {{\n\
+         {dh_w_open}{disc_write}\
+         \x20   switch (static_cast<int64_t>(value._d())) {{\n\
+         {write_cases}\
+         \x20   }}\n\
+         {dh_w_close}\
+         \x20   return true;\n\
+         }}\n\n\
+         inline bool deserialize(Int2DdsCdrReader& reader, {name}& value) {{\n\
+         {dh_r_open}\
+         \x20   {disc} i2d_d{{}};\n\
+         {disc_read}\
+         \x20   switch (static_cast<int64_t>(i2d_d)) {{\n\
+         {read_cases}\
+         \x20   }}\n\
+         {dh_r_close}\
+         \x20   return true;\n\
+         }}\n\n"
+    ));
+
+    let nested = |ty: &ResolvedType| match cpp_type(model, ty, scope) {
+        Ok(path) => format!("make_type_info(static_cast<const {}*>(nullptr))", path),
+        Err(e) => e,
+    };
+    let body = type_info_rules::union_type_info(model, u, &nested);
+    if !body.unsupported.is_empty() {
+        return Err(format!(
+            "union '{}': member(s) {} have no TypeObject builder (a collection directly inside a collection)",
+            u.qualified_name,
+            body.unsupported.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "inline Int2DdsTypeInfo* make_type_info(const {name}*) {{\n{}    return ti;\n}}\n\n",
+        body.text
+    ));
+    Ok(())
+}
+
 /// The struct's members with inherited ones first, ancestors before descendants.
 fn all_members(model: &IdlModel, s: &ResolvedStruct) -> Vec<ResolvedMember> {
     let mut all = Vec::new();
@@ -921,9 +1308,9 @@ fn emit_struct_type_info(
 
 /// Sample-level entry points: they own the encapsulation header, which the member-level
 /// `serialize`/`deserialize` never write.
-fn emit_sample_functions(out: &mut String, s: &ResolvedStruct) {
-    let name = &id(&s.name);
-    let ext = match s.extensibility {
+fn emit_sample_functions(out: &mut String, type_name: &str, extensibility: ExtensibilityKind) {
+    let name = &id(type_name);
+    let ext = match extensibility {
         ExtensibilityKind::Final => "INT2DDS_CDR_FINAL",
         ExtensibilityKind::Appendable => "INT2DDS_CDR_APPENDABLE",
         ExtensibilityKind::Mutable => "INT2DDS_CDR_MUTABLE",
@@ -1051,16 +1438,10 @@ fn write_value(
         ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
             format!("{ind}if (!serialize(writer, {expr})) return false;\n")
         }
-        ResolvedType::Struct(name) => {
-            let simple = name.rsplit("::").next().unwrap_or(name);
-            if model.unions.iter().any(|u| u.name == simple) {
-                return Err(format!("type {:?} is not serializable by the C++ backend yet", ty));
-            }
-            dheader(
-                cdr_rules::struct_needs_member_dheader(model, name),
-                format!("{ind}if (!serialize(writer, {expr})) return false;\n"),
-            )
-        }
+        ResolvedType::Struct(name) => dheader(
+            cdr_rules::struct_needs_member_dheader(model, name),
+            format!("{ind}if (!serialize(writer, {expr})) return false;\n"),
+        ),
         ResolvedType::Sequence { element, bound } => {
             let check = match bound {
                 Some(b) => format!("{ind}if (i2d_v{d}.size() > {b}) return false;\n"),
@@ -1196,10 +1577,6 @@ fn read_value(
             format!("{ind}if (!deserialize(reader, {lv})) return false;\n")
         }
         ResolvedType::Struct(name) => {
-            let simple = name.rsplit("::").next().unwrap_or(name);
-            if model.unions.iter().any(|u| u.name == simple) {
-                return Err(format!("type {:?} is not serializable by the C++ backend yet", ty));
-            }
             let body = format!("{ind}if (!deserialize(reader, {lv})) return false;\n");
             dheader(cdr_rules::struct_needs_member_dheader(model, name), body)
         }

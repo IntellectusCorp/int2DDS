@@ -536,6 +536,8 @@ fn generator_rejects_unsupported() {
             "@extensibility(MUTABLE) struct B { long x; }; @extensibility(MUTABLE) struct S : B { long y; };",
             "MUTABLE struct with a base type",
         ),
+        ("@extensibility(MUTABLE) union U switch (long) { case 1: long a; };", "union 'U': MUTABLE"),
+        ("union U switch (long) { case 1: long m_d; };", "collides with the class or its discriminator state"),
         ("struct S { @optional long x; };", "@optional"),
         ("struct Speed { long Speed; };", "same C++ name as its class"),
         ("struct S { long x; long m_x; };", "members 'x' and 'm_x' both use the C++ name 'm_x'"),
@@ -768,5 +770,181 @@ fn bitmask_bitset_inheritance_match_rust_core() {
             (parts.next(), parts.next(), parts.next().unwrap(), parts.next().unwrap());
         let x = if xcdr == "xcdr2" { "2" } else { "1" };
         assert_eq!(run(&exe, &[x, bytes]).trim(), "ok", "C++ did not round-trip {}", line);
+    }
+}
+
+const UNION_IDL: &str = r#"
+module un {
+    enum Kind { CIRCLE, RECT, LABEL };
+    @extensibility(FINAL) struct Pair { long a; long b; };
+    union Shape switch (long) {
+        case 1:
+        case 3: long radius;
+        case 2: string name;
+        case 4: sequence<long> points;
+        case 5: Pair pair;
+        default: double weight;
+    };
+    union ByKind switch (Kind) {
+        case CIRCLE: double r;
+        case RECT: Pair wh;
+    };
+    @extensibility(APPENDABLE) struct Holder { @key long id; Shape s; ByKind k; sequence<Shape> many; };
+};
+"#;
+
+const UNION_HARNESS: &str = r#"
+#define INT2DDS_CDR_IMPLEMENTATION
+#include "un.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+using namespace un;
+static std::string hex(const std::vector<uint8_t>& b) {
+    std::string s; char t[4];
+    for (size_t i = 0; i < b.size(); ++i) { snprintf(t, sizeof t, i ? " %02x" : "%02x", b[i]); s += t; }
+    return s;
+}
+static std::vector<uint8_t> unhex(const std::string& x) {
+    std::vector<uint8_t> v; std::istringstream is(x); std::string h;
+    while (is >> h) v.push_back(static_cast<uint8_t>(std::strtoul(h.c_str(), nullptr, 16)));
+    return v;
+}
+static Pair pr(int32_t a, int32_t b) { Pair p; p.a(a); p.b(b); return p; }
+static Holder mk(const std::string& t) {
+    Holder h; h.id(1);
+    if (t == "radius") h.s().radius(7); else if (t == "name") h.s().name("ab"); else if (t == "points") h.s().points({1, 2});
+    else if (t == "pair") h.s().pair(pr(3, 4)); else h.s().weight(0.5);
+    h.k().wh(pr(5, 6));
+    Shape a; a.radius(9); Shape b; b.name("x"); h.many({a, b});
+    return h;
+}
+int main(int argc, char** argv) {
+    std::string mode = argc > 1 ? argv[1] : "emit";
+    if (mode == "emit") {
+        for (const char* t : {"radius", "name", "points", "pair", "weight"})
+            for (int x = 1; x <= 2; ++x) {
+                std::vector<uint8_t> o; serialize_cdr(mk(t), o, x == 2);
+                printf("%s xcdr%d %s\n", t, x, hex(o).c_str());
+            }
+    } else if (mode == "decode") {
+        auto in = unhex(argv[3]); Holder h; bool ok = deserialize_cdr(in.data(), in.size(), h);
+        std::vector<uint8_t> re; serialize_cdr(h, re, std::string(argv[2]) == "2");
+        printf("%s\n", ok && re == in ? "ok" : "bad");
+    } else if (mode == "rules") {
+        Holder h = mk("radius"); std::vector<uint8_t> o; serialize_cdr(h, o, false);
+        o[8] = 3;  // second label of `radius`
+        Holder back; bool ok = deserialize_cdr(o.data(), o.size(), back);
+        std::vector<uint8_t> re; serialize_cdr(back, re, false);
+        printf("second_label %s\n", ok && back.s()._d() == 3 && back.s().radius() == 7 && re == o ? "ok" : "bad");
+        ByKind k; k.r(1.0); std::vector<uint8_t> ko; serialize_cdr(k, ko, false); ko[4] = 2;
+        ByKind kb; printf("no_default_unknown %s\n", deserialize_cdr(ko.data(), ko.size(), kb) ? "bad" : "ok");
+        Shape s; printf("default_ctor %s\n", s._d() == -1 && s.weight() == 0.0 ? "ok" : "bad");
+        for (int i = 0; i < 100; ++i) { s.name(std::string(100, 'x')); s.points(std::vector<int32_t>(50, 1)); s.pair(pr(1, 2)); s.radius(i); }
+        Shape a; a.name(std::string(64, 'a')); Shape b(a); Shape c(std::move(b)); Shape d; d = c; Shape e; e = std::move(d);
+        printf("copy_move %s\n", a.name() == c.name() && e.name().size() == 64 && s.radius() == 99 ? "ok" : "bad");
+    }
+    return 0;
+}
+"#;
+
+mod un {
+    #[allow(unused_imports)]
+    use int2dds::serialize::cdr::*;
+    use int2dds::DdsType;
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "un::Pair", extensibility = "Final")]
+    pub struct Pair {
+        pub a: i32,
+        pub b: i32,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "un::Shape")]
+    #[repr(i32)]
+    pub enum Shape {
+        Radius(i32) = 1,
+        Name(String) = 2,
+        Points(Vec<i32>) = 4,
+        Pair(Pair) = 5,
+        #[dds(default)]
+        Weight(f64) = -1,
+    }
+
+    // Written with the numeric values of CIRCLE and RECT.
+    #[derive(DdsType)]
+    #[dds_type(type_name = "un::ByKind")]
+    #[repr(i32)]
+    pub enum ByKind {
+        R(f64) = 0,
+        Wh(Pair) = 1,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "un::Holder")]
+    pub struct Holder {
+        #[dds(key)]
+        pub id: i32,
+        pub s: Shape,
+        pub k: ByKind,
+        pub many: Vec<Shape>,
+    }
+}
+
+#[test]
+fn unions_match_rust_core() {
+    let mut rust = Vec::new();
+    let shapes: [(&str, fn() -> un::Shape); 5] = [
+        ("radius", || un::Shape::Radius(7)),
+        ("name", || un::Shape::Name("ab".into())),
+        ("points", || un::Shape::Points(vec![1, 2])),
+        ("pair", || un::Shape::Pair(un::Pair { a: 3, b: 4 })),
+        ("weight", || un::Shape::Weight(0.5)),
+    ];
+    for (tag, shape) in shapes {
+        let h = un::Holder {
+            id: 1,
+            s: shape(),
+            k: un::ByKind::Wh(un::Pair { a: 5, b: 6 }),
+            many: vec![un::Shape::Radius(9), un::Shape::Name("x".into())],
+        };
+        for xcdr2 in [false, true] {
+            rust.push(format!(
+                "{} xcdr{} {}",
+                tag,
+                if xcdr2 { 2 } else { 1 },
+                hex(&rust_bytes(&h, xcdr2))
+            ));
+        }
+    }
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let dir = TempDir::new("union");
+    fs::write(dir.0.join("un.hpp"), generate(UNION_IDL).expect("generate un.hpp")).unwrap();
+    fs::write(dir.0.join("un.cpp"), UNION_HARNESS).unwrap();
+    compile(&cxx, &dir.0, "un.cpp", Some("un"), &["-std=c++14"]).expect("union harness builds");
+    let exe = dir.0.join("un");
+    assert_eq!(
+        run(&exe, &[]).lines().collect::<Vec<_>>(),
+        rust.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    for line in &rust {
+        let mut parts = line.splitn(3, ' ');
+        let (_, xcdr, bytes) = (parts.next(), parts.next().unwrap(), parts.next().unwrap());
+        let x = if xcdr == "xcdr2" { "2" } else { "1" };
+        assert_eq!(
+            run(&exe, &["decode", x, bytes]).trim(),
+            "ok",
+            "C++ did not round-trip {}",
+            line
+        );
+    }
+    for line in run(&exe, &["rules"]).lines() {
+        assert!(line.ends_with(" ok"), "union rule broken: {}", line);
     }
 }
