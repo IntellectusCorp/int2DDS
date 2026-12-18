@@ -787,8 +787,7 @@ impl UserLogic {
 
                 let timestamp = Utc::now();
 
-                // Read here, not once per call: most requests carry no fragmented change.
-                let max_message_size = crate::common::env::get_max_message_size();
+                let max_message_size = stateful_writer.max_message_size();
                 let total_fragments = a_change.total_fragments();
                 let frags_per_msg: NonZeroU32 =
                     a_change.fragments_per_submessage(max_message_size).into();
@@ -939,8 +938,8 @@ impl UserLogic {
         let writer = self.find_stateful_writer(writer_entity_id)?;
         let stateful_writer = writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
 
-        // Read before taking any lock below: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        // Bounds how many fragments ride in one DATA_FRAG.
+        let max_message_size = stateful_writer.max_message_size();
 
         // LOCK ORDER: acquires `writer_cache` first, then `reader_proxies`.
         let writer_cache = stateful_writer.writer_cache();
@@ -1106,8 +1105,8 @@ impl UserLogic {
         let first_sn = history_cache.get_seq_num_min();
         let last_sn = history_cache.get_seq_num_max();
 
-        // Read once per call: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        // Bounds how many fragments ride in one DATA_FRAG.
+        let max_message_size = writer.max_message_size();
 
         // Shared by the batched and the per-reader path below, so two readers behind one
         // participant draw on that participant's one receive buffer rather than one each.
@@ -1681,8 +1680,8 @@ impl UserLogic {
 
         let participant = self.get_upgraded_participant()?;
 
-        // Read once per call: bounds how many fragments ride in one DATA_FRAG.
-        let max_message_size = crate::common::env::get_max_message_size();
+        // Bounds how many fragments ride in one DATA_FRAG.
+        let max_message_size = writer.max_message_size();
 
         for (reader_locator, changes) in reader_tasks.iter() {
             for change in changes.iter() {

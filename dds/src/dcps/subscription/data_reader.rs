@@ -208,7 +208,8 @@ pub struct DataReader<Foo> {
     pub(crate) self_ref: Arc<Mutex<Option<Weak<DataReader<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
-    instance_infos: Arc<Mutex<HashMap<InstanceHandle, InstanceInfo>>>,
+    // Copy-on-write: readers share the map, writers go through `Arc::make_mut`.
+    instance_infos: Arc<Mutex<Arc<HashMap<InstanceHandle, InstanceInfo>>>>,
     read_samples: Arc<Mutex<HashMap<Guid, BTreeSet<SequenceNumber>>>>,
     topic: Option<Weak<Topic>>,
     content_filtered_topic: Option<Weak<ContentFilteredTopic>>,
@@ -663,22 +664,16 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let instance_info = self.get_instance_infos()?;
-
-        if let Some(info) = instance_info.get(&handle) {
-            let key = info.key.clone();
-            if key.is_empty() {
-                return Err(DdsError::Error("Unknow Key".to_string()));
-            }
-            let key = self.type_support.deserialize_key(&key)?;
-            let result = key
-                .downcast::<Foo>()
-                .map(|boxed| *boxed)
-                .map_err(|_| DdsError::Error("Type downcast failed".to_string()))?;
-            Ok(result)
-        } else {
-            Err(DdsError::BadParameter)
+        let key = self.instance_key(handle)?.ok_or(DdsError::BadParameter)?;
+        if key.is_empty() {
+            return Err(DdsError::Error("Unknow Key".to_string()));
         }
+        let key = self.type_support.deserialize_key(&key)?;
+        let result = key
+            .downcast::<Foo>()
+            .map(|boxed| *boxed)
+            .map_err(|_| DdsError::Error("Type downcast failed".to_string()))?;
+        Ok(result)
     }
 
     /// Get the raw serialized key bytes for a given instance handle.
@@ -696,15 +691,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let instance_info = self.get_instance_infos()?;
-        if let Some(info) = instance_info.get(&handle) {
-            if info.key.is_empty() {
-                return Err(DdsError::Error("Unknown Key".to_string()));
-            }
-            Ok(info.key.clone())
-        } else {
-            Err(DdsError::BadParameter)
+        let key = self.instance_key(handle)?.ok_or(DdsError::BadParameter)?;
+        if key.is_empty() {
+            return Err(DdsError::Error("Unknown Key".to_string()));
         }
+        Ok(key)
     }
 
     /// Looks up the instance handle corresponding to a data instance.
@@ -965,11 +956,19 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
-    pub(crate) fn get_instance_infos(&self) -> DdsResult<HashMap<InstanceHandle, InstanceInfo>> {
+    pub(crate) fn get_instance_infos(
+        &self,
+    ) -> DdsResult<Arc<HashMap<InstanceHandle, InstanceInfo>>> {
         match self.instance_infos.lock() {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
         }
+    }
+
+    fn instance_key(&self, handle: InstanceHandle) -> DdsResult<Option<Arc<[u8]>>> {
+        let instance_infos =
+            self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        Ok(instance_infos.get(&handle).map(|info| info.key.clone()))
     }
 
     fn is_sample_read(&self, writer_guid: &Guid, seq_num: &SequenceNumber) -> DdsResult<bool> {
@@ -1076,11 +1075,13 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
 
     fn mark_instance_as_viewed(&self, handle: InstanceHandle) {
         if let Ok(mut instance_infos) = self.instance_infos.lock() {
-            if let Some(info) = instance_infos.get_mut(&handle) {
-                // If instance was NEW, mark it as NOT_NEW after being viewed
-                if info.view_state == ViewStateKind::NEW_VIEW_STATE {
-                    info.view_state = ViewStateKind::NOT_NEW_VIEW_STATE;
-                }
+            // If instance was NEW, mark it as NOT_NEW after being viewed
+            let is_new = |info: &InstanceInfo| info.view_state == ViewStateKind::NEW_VIEW_STATE;
+            if !instance_infos.get(&handle).is_some_and(is_new) {
+                return;
+            }
+            if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&handle) {
+                info.view_state = ViewStateKind::NOT_NEW_VIEW_STATE;
             }
         }
     }
@@ -1676,7 +1677,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     // Remove the SampleInfo bookkeeping for an instance.
     pub(crate) fn remove_instance_info(&self, instance_handle: InstanceHandle) {
         if let Ok(mut instance_infos) = self.instance_infos.lock() {
-            instance_infos.remove(&instance_handle);
+            Arc::make_mut(&mut instance_infos).remove(&instance_handle);
         }
     }
 
@@ -1722,7 +1723,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
 
     pub(crate) fn fallback_instance_handle(
         &self,
-        change: &CacheChange,
+        change: &mut CacheChange,
     ) -> DdsResult<InstanceHandle> {
         let instance_handle = change.instance_handle();
 
@@ -1734,7 +1735,12 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         // (and AliveFiltered) samples carry the full data record.
         if matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
             let data = self.type_support.deserialize(change.data_value(), None)?;
-            Ok(self.type_support.compute_key(&*data))
+            let handle = self.type_support.compute_key(&*data);
+            // A new instance also needs its key: take it from this decode.
+            if !self.instance_key(handle)?.is_some_and(|key| !key.is_empty()) {
+                change.set_instance_key(self.type_support.serialize_key(&*data).ok());
+            }
+            Ok(handle)
         } else {
             // Dispose/unregister carry a wire serializedKey (with encapsulation header).
             let key_any = self.type_support.deserialize_key_payload(change.data_value())?;
@@ -1749,7 +1755,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     ) -> DdsResult<()> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        if let Some(info) = instance_infos.get_mut(&instance_handle) {
+        if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&instance_handle) {
             info.pending_notification = true;
         }
         Ok(())
@@ -1762,7 +1768,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     ) -> DdsResult<()> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        if let Some(info) = instance_infos.get_mut(&instance_handle) {
+        if let Some(info) = Arc::make_mut(&mut instance_infos).get_mut(&instance_handle) {
             info.pending_notification = false;
         }
         Ok(())
@@ -1843,6 +1849,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         let mut instance_infos =
             self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
+        let instance_infos = Arc::make_mut(&mut instance_infos);
         let info = instance_infos.entry(instance_handle).or_insert_with(|| InstanceInfo {
             key: Arc::new([]),
             view_state: ViewStateKind::NEW_VIEW_STATE,
@@ -1891,6 +1898,10 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                 if info.key.is_empty() && instance_handle.is_nil() {
                     // Non-keyed Type: Save NIL handle
                     info.key = Arc::from(instance_handle.value().as_slice());
+                } else if let (true, Some(key)) =
+                    (info.key.is_empty(), cache_change.and_then(CacheChange::instance_key))
+                {
+                    info.key = key.clone();
                 } else if info.key.is_empty() && cache_change.is_some() {
                     log::debug!("Extracting and serializing key from data");
                     let data = self.type_support.deserialize(
@@ -2104,7 +2115,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             read_conditions: Arc::new(Mutex::new(Vec::new())),
             self_ref: Arc::new(Mutex::new(None)),
             type_support: type_support.clone(),
-            instance_infos: Arc::new(Mutex::new(HashMap::new())),
+            instance_infos: Arc::new(Mutex::new(Arc::new(HashMap::new()))),
             read_samples: Arc::new(Mutex::new(HashMap::new())),
             topic: topic_weak,
             content_filtered_topic: cft_weak,
@@ -3128,6 +3139,8 @@ impl<Foo: DdsType> DataReader<Foo> {
         )? {
             result.push((Bytes::new(), sample_info));
         }
+        // Release the shared map so the updates below do not copy it.
+        drop(instance_infos);
 
         for (_, sample_info) in &result {
             self.mark_instance_as_viewed(sample_info.instance_handle);
@@ -3290,7 +3303,7 @@ impl<Foo: DdsType> DataReader<Foo> {
 
         log::debug!("Processing {} changes, need {} samples", changes.len(), remaining_samples);
 
-        // Get instance_infos once outside the loop to avoid repeated lock acquisition and cloning
+        // Get instance_infos once outside the loop to avoid repeated lock acquisition
         let instance_infos = self.get_instance_infos()?;
 
         for (idx, change) in changes.iter().enumerate() {
@@ -3383,6 +3396,8 @@ impl<Foo: DdsType> DataReader<Foo> {
         )? {
             result_samples.push(shape(None, sample_info));
         }
+        // Release the shared map so the updates below do not copy it.
+        drop(instance_infos);
 
         // 2.2.2.5.1.8 Interpretation of the SampleInfo view_state
         for sample in &mut result_samples {
@@ -3460,12 +3475,11 @@ impl<Foo: DdsType> DataReader<Foo> {
                         readcondition.as_any().downcast_ref::<QueryCondition>()
                     {
                         log::debug!("Condition[{}] is QueryCondition, evaluating expression", idx);
-                        let data = self.change_to_data_sample(
-                            &change,
-                            change.instance_handle(),
-                            sample_state,
-                        )?;
-                        match query_condition.evaluate_expression(&data.data()?) {
+                        if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
+                            continue;
+                        }
+                        let data: &Foo = decode_once(&change, self.type_support.as_ref())?;
+                        match query_condition.evaluate_expression(data) {
                             Ok(true) => {
                                 log::info!(
                                     "QueryCondition[{}] triggered (expression matched)",
@@ -3494,37 +3508,6 @@ impl<Foo: DdsType> DataReader<Foo> {
         }
         // TODO: In the future, also store DeserializedKey in a map to reduce time
         Ok(())
-    }
-
-    fn change_to_data_sample(
-        &self,
-        change: &Arc<CacheChange>,
-        instance_handle: InstanceHandle,
-        sample_state: SampleStateKind,
-    ) -> DdsResult<DataSample<Foo>> {
-        // Delegate to optimized version, fetching instance_infos internally
-        self.change_to_data_sample_with_infos(change, instance_handle, sample_state, None)
-    }
-
-    /// Optimized version that accepts pre-fetched instance_infos to avoid repeated lock acquisition
-    fn change_to_data_sample_with_infos(
-        &self,
-        change: &Arc<CacheChange>,
-        instance_handle: InstanceHandle,
-        sample_state: SampleStateKind,
-        cached_instance_infos: Option<&HashMap<InstanceHandle, InstanceInfo>>,
-    ) -> DdsResult<DataSample<Foo>> {
-        let owned_instance_infos;
-        let instance_infos = match cached_instance_infos {
-            Some(infos) => infos,
-            None => {
-                owned_instance_infos = self.get_instance_infos()?;
-                &owned_instance_infos
-            }
-        };
-        let sample_info =
-            self.sample_info_with_infos(change, instance_handle, sample_state, instance_infos)?;
-        Ok(self.to_data_sample(Some(change), sample_info))
     }
 
     fn sample_info_with_infos(
@@ -3582,33 +3565,21 @@ impl<Foo: DdsType> DataReader<Foo> {
         changes: &mut [Arc<CacheChange>],
         order_by_fields: &[String],
     ) -> DdsResult<()> {
+        let field_value = |change: &CacheChange, field: &str| {
+            if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
+                return Err(DdsError::NoData);
+            }
+            decode_once::<Foo>(change, self.type_support.as_ref())?.get_field_value(field)
+        };
         changes.sort_by(|a, b| {
             // Compare sequentially for each ORDER BY field
             for field in order_by_fields {
-                // Create data samples from both changes to extract field values
-                let sample_a = match self.change_to_data_sample(
-                    a,
-                    a.instance_handle(),
-                    SampleStateKind::NOT_READ_SAMPLE_STATE,
-                ) {
-                    Ok(sample) => sample,
-                    Err(_) => continue, // Move to next field on conversion failure
-                };
-                let sample_b = match self.change_to_data_sample(
-                    b,
-                    b.instance_handle(),
-                    SampleStateKind::NOT_READ_SAMPLE_STATE,
-                ) {
-                    Ok(sample) => sample,
-                    Err(_) => continue, // Move to next field on conversion failure
-                };
-
                 // Extract field values
-                let value_a = match sample_a.data().and_then(|data| data.get_field_value(field)) {
+                let value_a = match field_value(a, field) {
                     Ok(value) => value,
                     Err(_) => continue, // Move to next field if field missing
                 };
-                let value_b = match sample_b.data().and_then(|data| data.get_field_value(field)) {
+                let value_b = match field_value(b, field) {
                     Ok(value) => value,
                     Err(_) => continue, // Move to next field if field missing
                 };
@@ -3644,9 +3615,13 @@ impl<Foo: DdsType> DataReader<Foo> {
         // pending synthetic NOT_ALIVE_NO_WRITERS notification whose cache is already empty.
         let mut handles: std::collections::HashSet<InstanceHandle> =
             self.get_available_instance_handles()?.into_iter().collect();
-        for (instance_handle, info) in self.get_instance_infos()? {
-            if info.pending_notification {
-                handles.insert(instance_handle);
+        {
+            let instance_infos =
+                self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            for (instance_handle, info) in instance_infos.iter() {
+                if info.pending_notification {
+                    handles.insert(*instance_handle);
+                }
             }
         }
 
@@ -3697,8 +3672,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         }
         let expr = cft.get_parsed_expression()?;
         let parameters = cft.get_expression_parameters()?;
-        let serialized_data = change.data_bytes();
-        let typed = match self.type_support.deserialize(&serialized_data, None) {
+        let typed = match self.type_support.deserialize(change.data_value(), None) {
             Ok(deserialized) => match deserialized.downcast::<Foo>() {
                 Ok(typed) => typed,
                 Err(_) => return Ok(true),
@@ -3772,15 +3746,11 @@ impl<Foo: DdsType> DataReader<Foo> {
             {
                 // Also check expression if QueryCondition
                 if let Some(query_condition) = condition.as_any().downcast_ref::<QueryCondition>() {
-                    let data = self.change_to_data_sample(
-                        &change,
-                        change.instance_handle(),
-                        sample_state,
-                    )?;
-                    if !data.sample_info().valid_data {
+                    if !matches!(change.kind(), ChangeKind::Alive | ChangeKind::AliveFiltered) {
                         continue;
                     }
-                    if query_condition.evaluate_expression(&data.data()?).unwrap_or(false) {
+                    let data: &Foo = decode_once(&change, self.type_support.as_ref())?;
+                    if query_condition.evaluate_expression(data).unwrap_or(false) {
                         return Ok(true);
                     }
                 } else {

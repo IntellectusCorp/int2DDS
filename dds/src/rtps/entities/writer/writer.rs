@@ -71,6 +71,7 @@ pub(crate) trait Writer: Entity + Endpoint + Debug + Any {
     fn nack_suppression_duration(&self) -> RtpsDuration;
     fn last_change_sequence_number(&self) -> SequenceNumber;
     fn data_max_size_serialized(&self) -> i32;
+    fn max_message_size(&self) -> usize;
     fn wait_for_all_acked(&self, max_wait: DcpsDuration) -> bool;
     fn matched_reader_is_matched(&self, reader_guid: Guid) -> bool;
     fn matched_readers_guids(&self) -> Vec<Guid>;
