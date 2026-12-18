@@ -8,6 +8,7 @@ use crate::types::{
 };
 
 pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> {
+    check_cpp_names(model)?;
     let output_name = naming::idl_to_output_name(idl_filename);
     // A distinct guard suffix lets the C and C++ headers of one IDL file share a translation unit.
     let guard = naming::to_include_guard(&format!("{}_idl.hpp", output_name));
@@ -22,7 +23,11 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
         "#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <map>\n\
          #include <string>\n#include <utility>\n#include <vector>\n",
     );
-    out.push_str("\n#include \"int2dds-ffi.h\"\n#include \"int2dds_cdr.h\"\n\n");
+    out.push_str("\n#include \"int2dds-ffi.h\"\n#include \"int2dds_cdr.h\"\n");
+    for header in included_headers(model) {
+        out.push_str(&format!("#include \"{}.hpp\"\n", header));
+    }
+    out.push('\n');
     // Every generated header declares the primary template; the guard keeps it to one declaration.
     out.push_str(
         "#ifndef INT2DDS_TOPIC_TRAITS_DECLARED\n#define INT2DDS_TOPIC_TRAITS_DECLARED\n\
@@ -54,6 +59,158 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     Ok(out)
 }
 
+/// Headers of the `#include`d IDL files whose types this file references; each IDL file has
+/// its own header, named like the generated file for that IDL file.
+fn included_headers(model: &IdlModel) -> std::collections::BTreeSet<String> {
+    fn collect<'t>(ty: &'t ResolvedType, refs: &mut Vec<&'t str>) {
+        match ty {
+            ResolvedType::Struct(n) | ResolvedType::Enum(n) | ResolvedType::Bitmask(n) => {
+                refs.push(n)
+            }
+            ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
+                collect(element, refs)
+            }
+            ResolvedType::Map { key, value, .. } => {
+                collect(key, refs);
+                collect(value, refs);
+            }
+            _ => {}
+        }
+    }
+    let mut refs: Vec<&str> = Vec::new();
+    for s in &model.structs {
+        if let Some(base) = &s.base_type {
+            refs.push(base);
+        }
+        for m in &s.members {
+            collect(&m.resolved_type, &mut refs);
+        }
+    }
+    for c in &model.constants {
+        collect(&c.resolved_type, &mut refs);
+    }
+    let local = |leaf: &str| {
+        model.structs.iter().any(|s| s.name == leaf)
+            || model.enums.iter().any(|e| e.name == leaf)
+            || model.unions.iter().any(|u| u.name == leaf)
+            || model.bitsets.iter().any(|b| b.name == leaf)
+            || model.bitmasks.iter().any(|b| b.name == leaf)
+    };
+    let modules = &model.imported.modules;
+    refs.into_iter()
+        .filter(|name| !local(name.rsplit("::").next().unwrap_or(name)))
+        .filter_map(|name| {
+            modules.get(name).or_else(|| modules.get(name.rsplit("::").next().unwrap_or(name)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Rejects IDL names that would collide once written as C++: within a class, within a namespace,
+/// or with the names the generated code itself relies on.
+fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
+    const GENERATED: &[&str] = &[
+        "serialize",
+        "deserialize",
+        "serialize_cdr",
+        "deserialize_cdr",
+        "serialize_for",
+        "make_type_info",
+    ];
+    // Unqualified names the generated code uses inside the IDL namespaces; SIZE_MAX and UINT32_MAX
+    // are macros, so even a constant of that name breaks the header.
+    const RELIED_ON: &[&str] = &[
+        "size_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "SIZE_MAX",
+        "UINT32_MAX",
+    ];
+    let reserved = |name: &str| {
+        GENERATED.contains(&name)
+            || RELIED_ON.contains(&name)
+            || ["Int2Dds", "int2dds_", "INT2DDS_"].iter().any(|p| name.starts_with(p))
+    };
+
+    // (C++ scope, C++ identifier) -> IDL qualified name, for every namespace-level declaration.
+    let mut declared: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    let mut declare = |qualified: &str| -> Result<(), String> {
+        let unmangled = naming::ros2_unmangle(qualified);
+        let segments: Vec<&str> = unmangled.split("::").collect();
+        let (scope, leaf) = segments.split_at(segments.len() - 1);
+        if let Some(bad) = scope.iter().find(|m| **m == "std" || **m == "int2dds") {
+            return Err(format!(
+                "'{}': module '{}' would hide a namespace the C++ code relies on",
+                qualified, bad
+            ));
+        }
+        if reserved(leaf[0]) {
+            return Err(format!(
+                "'{}': the name '{}' is reserved by the generated C++ code",
+                qualified, leaf[0]
+            ));
+        }
+        let key = (scope.join("::"), id(leaf[0]));
+        if let Some(prev) = declared.insert(key.clone(), qualified.to_string()) {
+            return Err(format!(
+                "'{}' and '{}' both become the C++ name '{}'",
+                prev, qualified, key.1
+            ));
+        }
+        Ok(())
+    };
+    for e in &model.enums {
+        declare(&e.qualified_name)?;
+    }
+    for c in &model.constants {
+        declare(&c.qualified_name)?;
+    }
+    for s in &model.structs {
+        declare(&s.qualified_name)?;
+    }
+
+    for s in &model.structs {
+        let class = id(&s.name);
+        // Accessors are id(name) and storage fields m_<name>; both share the class scope.
+        let mut members: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+        for m in &s.members {
+            let accessor = id(&m.name);
+            if accessor == class {
+                return Err(format!(
+                    "struct '{}': member '{}' has the same C++ name as its class",
+                    s.qualified_name, m.name
+                ));
+            }
+            for name in [accessor, format!("m_{}", m.name)] {
+                if let Some(prev) = members.insert(name.clone(), &m.name) {
+                    return Err(format!(
+                        "struct '{}': members '{}' and '{}' both use the C++ name '{}'",
+                        s.qualified_name, prev, m.name, name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An IDL identifier as a C++ identifier: a C++ keyword gets a trailing underscore.
+fn id(name: &str) -> String {
+    naming::escape_keyword(name, naming::TargetLang::Cpp)
+}
+
+/// A `::`-separated IDL path as a fully qualified C++ path, each segment escaped.
+fn path(qualified: &str) -> String {
+    qualified.split("::").map(|seg| format!("::{}", id(seg))).collect()
+}
+
 /// Close and open namespaces so that the next declaration lands in `target`.
 /// Namespaces shared with the currently open ones stay open, so consecutive
 /// declarations of one module end up in a single block.
@@ -65,7 +222,7 @@ fn switch_namespace(out: &mut String, open: &mut Vec<String>, target: &[&str]) {
         if !out.ends_with("\n\n") {
             out.push('\n');
         }
-        out.push_str(&format!("}} // namespace {}\n", ns));
+        out.push_str(&format!("}} // namespace {}\n", id(&ns)));
     }
     if closing {
         out.push('\n');
@@ -74,7 +231,7 @@ fn switch_namespace(out: &mut String, open: &mut Vec<String>, target: &[&str]) {
         if !out.ends_with("\n\n") {
             out.push('\n');
         }
-        out.push_str(&format!("namespace {} {{\n\n", ns));
+        out.push_str(&format!("namespace {} {{\n\n", id(ns)));
         open.push((*ns).to_string());
     }
 }
@@ -86,14 +243,15 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
     let segments: Vec<&str> = unmangled.split("::").collect();
     let (scope, _) = segments.split_at(segments.len() - 1);
     switch_namespace(out, open, scope);
+    let ename = id(&e.name);
 
     out.push_str(&format!(
         "enum class {} : int32_t {{
 ",
-        e.name
+        ename
     ));
     let variants: Vec<String> =
-        e.variants.iter().map(|v| format!("    {} = {}", v.name, v.value)).collect();
+        e.variants.iter().map(|v| format!("    {} = {}", id(&v.name), v.value)).collect();
     out.push_str(&variants.join(",\n"));
     out.push_str("\n};\n\n");
 
@@ -101,7 +259,7 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
         "inline bool serialize(Int2DdsCdrWriter& writer, {} value) {{\n\
          \x20   return int2dds_cdr_write_enum(&writer, static_cast<int32_t>(value));\n\
          }}\n\n",
-        e.name
+        ename
     ));
 
     // A value outside the declared enumerators is malformed input, so it is rejected.
@@ -115,7 +273,7 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
          \x20       return false;\n\
          \x20   }}\n\
          \x20   switch (i2d_raw) {{\n",
-        e.name
+        ename
     ));
     for v in &values {
         out.push_str(&format!("    case {}:\n", v));
@@ -127,11 +285,11 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
          \x20       return false;\n\
          \x20   }}\n\
          }}\n\n",
-        e.name
+        ename
     ));
     out.push_str(&format!(
         "inline Int2DdsTypeInfo* make_type_info(const {}*) {{\n{}    return ti;\n}}\n\n",
-        e.name,
+        ename,
         type_info_rules::enum_type_info(e)
     ));
 }
@@ -196,11 +354,11 @@ fn emit_constants(
                 lit
             }
             // Enumerators of an enum class are only reachable through the enum's name.
-            (ConstValue::Ident(v), ResolvedType::Enum(_)) => format!("{}::{}", ty, v),
-            (ConstValue::Ident(v), _) => v.clone(),
+            (ConstValue::Ident(v), ResolvedType::Enum(_)) => format!("{}::{}", ty, id(v)),
+            (ConstValue::Ident(v), _) => id(v),
         };
 
-        out.push_str(&format!("constexpr {} {} = {};\n", ty, c.name, value));
+        out.push_str(&format!("constexpr {} {} = {};\n", ty, id(&c.name), value));
     }
     Ok(())
 }
@@ -233,7 +391,8 @@ fn emit_struct(
         }
         let ty = cpp_type(model, &m.resolved_type, scope)
             .map_err(|e| format!("member '{}::{}': {}", s.qualified_name, m.name, e))?;
-        let n = &m.name;
+        let n = &id(&m.name);
+        let f = format!("m_{}", m.name);
         let by_value = matches!(
             m.resolved_type,
             ResolvedType::Bool
@@ -254,16 +413,16 @@ fn emit_struct(
         );
         if by_value {
             accessors.push_str(&format!(
-                "    {ty} {n}() const {{ return {n}_; }}\n\
-                 \x20   {ty}& {n}() {{ return {n}_; }}\n\
-                 \x20   void {n}({ty} value) {{ {n}_ = value; }}\n\n"
+                "    {ty} {n}() const {{ return {f}; }}\n\
+                 \x20   {ty}& {n}() {{ return {f}; }}\n\
+                 \x20   void {n}({ty} value) {{ {f} = value; }}\n\n"
             ));
         } else {
             accessors.push_str(&format!(
-                "    const {ty}& {n}() const {{ return {n}_; }}\n\
-                 \x20   {ty}& {n}() {{ return {n}_; }}\n\
-                 \x20   void {n}(const {ty}& value) {{ {n}_ = value; }}\n\
-                 \x20   void {n}({ty}&& value) {{ {n}_ = std::move(value); }}\n\n"
+                "    const {ty}& {n}() const {{ return {f}; }}\n\
+                 \x20   {ty}& {n}() {{ return {f}; }}\n\
+                 \x20   void {n}(const {ty}& value) {{ {f} = value; }}\n\
+                 \x20   void {n}({ty}&& value) {{ {f} = std::move(value); }}\n\n"
             ));
         }
 
@@ -277,17 +436,17 @@ fn emit_struct(
                     .chain(model.imported.enums.iter())
                     .find(|e| e.name == simple)
                     .and_then(|e| e.variants.first())
-                    .map(|v| format!("{{{}::{}}}", ty, v.name))
+                    .map(|v| format!("{{{}::{}}}", ty, id(&v.name)))
                     .unwrap_or_else(|| "{}".to_string())
             }
             // Value-initialization zeroes primitives and std::array elements, which are
             // otherwise left indeterminate.
             _ => "{}".to_string(),
         };
-        fields.push_str(&format!("    {} {}_{};\n", ty, n, init));
+        fields.push_str(&format!("    {} {}{};\n", ty, f, init));
     }
 
-    out.push_str(&format!("class {} {{\npublic:\n", s.name));
+    out.push_str(&format!("class {} {{\npublic:\n", id(&s.name)));
     out.push_str(&accessors);
     out.push_str("private:\n");
     out.push_str(&fields);
@@ -310,7 +469,7 @@ fn emit_struct_serializers(
     let mut write = String::new();
     let mut read = String::new();
     for m in &s.members {
-        let expr = format!("value.{}()", m.name);
+        let expr = format!("value.{}()", id(&m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         write.push_str(
             &write_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?,
@@ -320,7 +479,7 @@ fn emit_struct_serializers(
         );
     }
 
-    let name = &s.name;
+    let name = &id(&s.name);
     out.push_str(&format!(
         "inline bool serialize(Int2DdsCdrWriter& writer, const {name}& value) {{\n"
     ));
@@ -374,9 +533,9 @@ fn emit_mutable_serializers(
     let mut write = String::new();
     let mut cases = String::new();
     for (k, m) in s.members.iter().enumerate() {
-        let id = ids[k];
+        let mid = ids[k];
         let mu = m.must_understand;
-        let expr = format!("value.{}()", m.name);
+        let expr = format!("value.{}()", id(&m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         let value_write =
             write_value(model, &m.resolved_type, &expr, scope, 1, "        ").map_err(context)?;
@@ -386,50 +545,50 @@ fn emit_mutable_serializers(
         let mu_bit = if mu { "0x80000000u | " } else { "" };
         let (open2, close2) = match mutable_member_size(&m.resolved_type, &expr) {
             Some((size, None)) => (
-                format!("            if (!int2dds_cdr_write_emheader(&writer, {id}u, static_cast<uint32_t>({size}), {mu})) return false;\n"),
+                format!("            if (!int2dds_cdr_write_emheader(&writer, {mid}u, static_cast<uint32_t>({size}), {mu})) return false;\n"),
                 String::new(),
             ),
             Some((size, Some(lc))) => (
                 format!(
                     "            const size_t i2d_ms = {size};\n\
                      \x20           if (i2d_ms == 4u || i2d_ms == 8u) {{\n\
-                     \x20               if (!int2dds_cdr_write_emheader(&writer, {id}u, static_cast<uint32_t>(i2d_ms), {mu})) return false;\n\
-                     \x20           }} else if (!int2dds_cdr_write_u32(&writer, {mu_bit}({lc}u << 28) | {id}u)) {{\n\
+                     \x20               if (!int2dds_cdr_write_emheader(&writer, {mid}u, static_cast<uint32_t>(i2d_ms), {mu})) return false;\n\
+                     \x20           }} else if (!int2dds_cdr_write_u32(&writer, {mu_bit}({lc}u << 28) | {mid}u)) {{\n\
                      \x20               return false;\n\
                      \x20           }}\n"
                 ),
                 String::new(),
             ),
             None => (
-                format!("            if (!int2dds_cdr_write_emheader_begin(&writer, {id}u, {mu}, &i2d_em)) return false;\n"),
+                format!("            if (!int2dds_cdr_write_emheader_begin(&writer, {mid}u, {mu}, &i2d_em)) return false;\n"),
                 "            if (!int2dds_cdr_write_emheader_finalize_compact(&writer, i2d_em)) return false;\n".to_string(),
             ),
         };
         write.push_str(&format!(
             "    {{\n\
              \x20       size_t i2d_em = 0;\n\
-             \x20       if (writer.xcdr2) {{\n{open2}        }} else if (!int2dds_cdr_write_pid_begin(&writer, {id}u, &i2d_em)) {{\n\
+             \x20       if (writer.xcdr2) {{\n{open2}        }} else if (!int2dds_cdr_write_pid_begin(&writer, {mid}u, &i2d_em)) {{\n\
              \x20           return false;\n\
              \x20       }}\n\
              {value_write}"
         ));
         if close2.is_empty() {
             write.push_str(&format!(
-                "        if (!writer.xcdr2 && !int2dds_cdr_write_pid_finalize(&writer, {id}u, {mu}, i2d_em)) return false;\n    }}\n"
+                "        if (!writer.xcdr2 && !int2dds_cdr_write_pid_finalize(&writer, {mid}u, {mu}, i2d_em)) return false;\n    }}\n"
             ));
         } else {
             write.push_str(&format!(
-                "        if (writer.xcdr2) {{\n{close2}        }} else if (!int2dds_cdr_write_pid_finalize(&writer, {id}u, {mu}, i2d_em)) {{\n\
+                "        if (writer.xcdr2) {{\n{close2}        }} else if (!int2dds_cdr_write_pid_finalize(&writer, {mid}u, {mu}, i2d_em)) {{\n\
                  \x20           return false;\n\
                  \x20       }}\n    }}\n"
             ));
         }
         cases.push_str(&format!(
-            "        case {id}u: {{\n{value_read}            i2d_seen[{k}] = true;\n            break;\n        }}\n"
+            "        case {mid}u: {{\n{value_read}            i2d_seen[{k}] = true;\n            break;\n        }}\n"
         ));
     }
 
-    let name = &s.name;
+    let name = &id(&s.name);
     let n = s.members.len();
     out.push_str(&format!(
         "inline bool serialize(Int2DdsCdrWriter& writer, const {name}& value) {{\n"
@@ -573,7 +732,7 @@ fn emit_struct_type_info(
             body.unsupported.join(", ")
         ));
     }
-    let name = &s.name;
+    let name = &id(&s.name);
     out.push_str(&format!(
         "inline Int2DdsTypeInfo* make_type_info(const {name}*) {{\n{}    return ti;\n}}\n\n",
         body.text
@@ -602,7 +761,7 @@ fn emit_struct_type_info(
 /// Sample-level entry points: they own the encapsulation header, which the member-level
 /// `serialize`/`deserialize` never write.
 fn emit_sample_functions(out: &mut String, s: &ResolvedStruct) {
-    let name = &s.name;
+    let name = &id(&s.name);
     let ext = match s.extensibility {
         ExtensibilityKind::Final => "INT2DDS_CDR_FINAL",
         ExtensibilityKind::Appendable => "INT2DDS_CDR_APPENDABLE",
@@ -1040,12 +1199,12 @@ fn cpp_type(model: &IdlModel, ty: &ResolvedType, scope: &[&str]) -> Result<Strin
                 parts.extend(name.split("::"));
                 let candidate = parts.join("::");
                 if candidates.iter().any(|(_, q)| naming::ros2_unmangle(q) == candidate) {
-                    return Ok(format!("::{}", candidate));
+                    return Ok(path(&candidate));
                 }
             }
             let simple = name.rsplit("::").next().unwrap_or(name);
             match candidates.iter().find(|(n, _)| *n == simple) {
-                Some((_, q)) => format!("::{}", naming::ros2_unmangle(q)),
+                Some((_, q)) => path(&naming::ros2_unmangle(q)),
                 None => name.clone(),
             }
         }

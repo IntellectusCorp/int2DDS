@@ -14,7 +14,7 @@ use int2dds::serialize::xcdr::ExtensibilityKind;
 use int2dds::serialize::DeserializerReader;
 use int2dds::topic::type_support::{SerializationFormat, TypeSupport};
 use int2dds::DdsType;
-use int2dds_idl::{codegen, parser, resolver};
+use int2dds_idl::{codegen, parser, preprocess, resolver};
 
 const WIRE_IDL: &str = r#"
 module wire {
@@ -534,9 +534,106 @@ fn generator_rejects_unsupported() {
         ("struct S { sequence<sequence<long> > v; };", "no TypeObject builder"),
         ("struct B { long x; }; struct S : B { long y; };", "inheritance"),
         ("struct S { @optional long x; };", "@optional"),
+        ("struct Speed { long Speed; };", "same C++ name as its class"),
+        ("struct S { long x; long m_x; };", "members 'x' and 'm_x' both use the C++ name 'm_x'"),
+        (
+            "struct S { long new; long new_; };",
+            "members 'new' and 'new_' both use the C++ name 'new_'",
+        ),
+        ("struct new { long a; }; struct new_ { long b; };", "both become the C++ name 'new_'"),
+        ("struct serialize { long a; };", "reserved by the generated C++ code"),
+        ("const long SIZE_MAX = 3;", "reserved by the generated C++ code"),
+        ("struct size_t { long a; };", "reserved by the generated C++ code"),
+        ("module std { struct S { long a; }; };", "module 'std'"),
+        ("module a { module int2dds { struct S { long a; }; }; };", "module 'int2dds'"),
     ];
     for (idl, expected) in cases {
         let err = generate(idl).expect_err(idl);
         assert!(err.contains(expected), "{} -> {}", idl, err);
+    }
+}
+
+#[test]
+fn included_idl_headers_are_included() {
+    let dir = TempDir::new("include");
+    fs::write(
+        dir.0.join("common.idl"),
+        "module geo { enum Frame { WORLD, @value(5) BODY }; struct Point { double x; double y; }; };\n",
+    )
+    .unwrap();
+    let robot = dir.0.join("robot.idl");
+    fs::write(
+        &robot,
+        "#include \"common.idl\"\nmodule robot { struct Pose { @key long id; geo::Point pos; geo::Frame frame; \
+         sequence<geo::Point> path; }; };\n",
+    )
+    .unwrap();
+
+    // Each IDL file is generated on its own, with its #included types resolved but not emitted.
+    let header_of = |file: &Path| {
+        let (all_src, missing) = preprocess::load_with_includes(file, &[]).unwrap();
+        assert!(missing.is_empty(), "unresolved includes: {:?}", missing);
+        let all = parser::parse_idl(&all_src).unwrap();
+        let root = parser::parse_idl(&fs::read_to_string(file).unwrap()).unwrap();
+        let mut model = resolver::resolve_scoped(&root, all).unwrap();
+        for name in ["geo::Point", "Point", "geo::Frame", "Frame"] {
+            model.imported.modules.insert(name.to_string(), "common".to_string());
+        }
+        codegen::cpp::generate(&model, file.file_name().unwrap().to_str().unwrap()).unwrap()
+    };
+    let common = header_of(&dir.0.join("common.idl"));
+    let pose = header_of(&robot);
+    assert!(!common.contains("#include \"common.hpp\""));
+    assert_eq!(pose.matches("#include \"common.hpp\"").count(), 1, "{}", pose);
+    assert!(pose.contains("::geo::Point m_pos{}"));
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped compiling: no C++ compiler found");
+        return;
+    };
+    fs::write(dir.0.join("common.hpp"), common).unwrap();
+    fs::write(dir.0.join("robot.hpp"), pose).unwrap();
+    fs::write(dir.0.join("robot.cpp"), "#include \"robot.hpp\"\n").unwrap();
+    compile(&cxx, &dir.0, "robot.cpp", None, &["-std=c++14"]).expect("robot.hpp compiles");
+}
+
+#[test]
+fn cpp_keywords_are_escaped() {
+    let idl = r#"
+module namespace {
+    enum template { this, new, delete };
+    const long int = 3;
+    const template mode = delete;
+    struct class { @key long new; string delete; template this; };
+    @extensibility(MUTABLE) struct operator { long virtual; sequence<class> friend; };
+};
+"#;
+    let header = generate(idl).unwrap();
+    for escaped in [
+        "namespace namespace_ {",
+        "enum class template_ : int32_t {",
+        "constexpr int32_t int_ = 3;",
+        "constexpr ::namespace_::template_ mode = ::namespace_::template_::delete_;",
+        "class class_ {",
+        "int32_t new_() const { return m_new; }",
+        "std::vector<::namespace_::class_> m_friend{};",
+    ] {
+        assert!(header.contains(escaped), "missing `{}`", escaped);
+    }
+    // Registered names stay as written in IDL so other bindings still match.
+    assert!(header.contains("int2dds_type_info_create(\"namespace::class\""));
+    assert!(header.contains(
+        "int2dds_type_info_add_field(ti, \"new\", INT2DDS_FIELD_INT32, INT2DDS_MEMBER_KEY);"
+    ));
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped compiling: no C++ compiler found");
+        return;
+    };
+    let dir = TempDir::new("keywords");
+    fs::write(dir.0.join("kw.hpp"), header).unwrap();
+    fs::write(dir.0.join("kw.cpp"), "#include \"kw.hpp\"\n").unwrap();
+    for std in ["-std=c++14", "-std=c++20"] {
+        compile(&cxx, &dir.0, "kw.cpp", None, &[std]).unwrap_or_else(|e| panic!("{}: {}", std, e));
     }
 }

@@ -208,6 +208,7 @@ pub enum TargetLang {
     CSharp,
     Python,
     Java,
+    Cpp,
 }
 
 /// Escape an identifier if it collides with a reserved keyword in the target language.
@@ -219,6 +220,7 @@ pub fn escape_keyword(name: &str, lang: TargetLang) -> String {
         TargetLang::CSharp => keywords::CSHARP,
         TargetLang::Python => keywords::PYTHON,
         TargetLang::Java => keywords::JAVA,
+        TargetLang::Cpp => keywords::CPP,
     };
 
     if kw_list.contains(&name) {
@@ -231,6 +233,7 @@ pub fn escape_keyword(name: &str, lang: TargetLang) -> String {
             TargetLang::CSharp => format!("@{}", name),
             TargetLang::Python => format!("{}_", name),
             TargetLang::Java => format!("{}_", name),
+            TargetLang::Cpp => format!("{}_", name),
         }
     } else {
         name.to_string()
