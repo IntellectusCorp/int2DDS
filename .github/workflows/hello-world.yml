@@ -51,8 +51,10 @@ jobs:
         run: |
           cargo build --package int2dds --examples
           cargo build --package int2dds-ffi
+          # The C++ examples generate their header with int2dds-idl at build time.
+          cargo build --package int2dds-idl
 
-      - name: Build C examples
+      - name: Build C and C++ examples
         run: |
           cmake -S ffi/examples -B ffi/examples/build
           cmake --build ffi/examples/build --parallel
@@ -86,6 +88,8 @@ jobs:
             target/debug/examples/hello_world_sub \
             ffi/examples/build/hello_world_pub \
             ffi/examples/build/hello_world_sub \
+            ffi/examples/build/hello_world_cpp_pub \
+            ffi/examples/build/hello_world_cpp_sub \
             "csharp/examples/HelloWorldPub/bin/Release/$HW_DOTNET_TFM" \
             "csharp/examples/HelloWorldSub/bin/Release/$HW_DOTNET_TFM"
 
@@ -104,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        publisher: [rust, c, python, csharp]
+        publisher: [rust, c, cpp, python, csharp]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -149,14 +153,15 @@ jobs:
           case "$PUBLISHER" in
             rust)   pub_index=0 ;;
             c)      pub_index=1 ;;
-            python) pub_index=2 ;;
-            csharp) pub_index=3 ;;
+            cpp)    pub_index=2 ;;
+            python) pub_index=3 ;;
+            csharp) pub_index=4 ;;
           esac
-          subs=(rust c python csharp)
+          subs=(rust c cpp python csharp)
           : > "results/$PUBLISHER.txt"
           for j in "${!subs[@]}"; do
             # A distinct domain per cell keeps sequential pairs from discovering each other.
-            domain=$(( pub_index * 4 + j ))
+            domain=$(( pub_index * ${#subs[@]} + j ))
             if bash .github/scripts/hello_world_pair.sh "$PUBLISHER" "${subs[$j]}" "$domain" logs; then
               echo "${subs[$j]} PASS" >> "results/$PUBLISHER.txt"
             else
@@ -203,8 +208,8 @@ jobs:
           import os
           import pathlib
 
-          LANGS = ["rust", "c", "python", "csharp"]
-          LABEL = {"rust": "Rust", "c": "C", "python": "Python", "csharp": "C#"}
+          LANGS = ["rust", "c", "cpp", "python", "csharp"]
+          LABEL = {"rust": "Rust", "c": "C", "cpp": "C++", "python": "Python", "csharp": "C#"}
           MARK = {"PASS": "✅", "FAIL": "❌"}
           NEEDED = os.environ.get("HW_PAIR_SAMPLES", "10")
 

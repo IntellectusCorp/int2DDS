@@ -64,10 +64,42 @@ target_link_libraries(hello_world_sub ${INT2DDS_FFI_LIB})
 set_target_properties(hello_world_pub hello_world_sub PROPERTIES
     BUILD_RPATH "${INT2DDS_FFI_LIB_DIR}")
 
+# C++ Hello World: the header is generated at build time from the same IDL by int2dds-idl --cpp,
+# so the examples are skipped when no C++ compiler or no built int2dds-idl is available.
+set(HELLO_WORLD_TARGETS hello_world_pub hello_world_sub)
+include(CheckLanguage)
+check_language(CXX)
+get_filename_component(INT2DDS_IDL_BIN_DIR "${INT2DDS_FFI_LIB_DIR}" ABSOLUTE)
+find_program(INT2DDS_IDL int2dds-idl PATHS "${INT2DDS_IDL_BIN_DIR}" NO_DEFAULT_PATH)
+if(CMAKE_CXX_COMPILER AND INT2DDS_IDL)
+    enable_language(CXX)
+    set(CMAKE_CXX_STANDARD 14)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(HELLO_WORLD_IDL "${CMAKE_CURRENT_SOURCE_DIR}/../../idl/input/HelloWorld.idl")
+    set(HELLO_WORLD_HPP "${CMAKE_CURRENT_BINARY_DIR}/generated/hello_world.hpp")
+    add_custom_command(
+        OUTPUT "${HELLO_WORLD_HPP}"
+        COMMAND "${INT2DDS_IDL}" "${HELLO_WORLD_IDL}" --cpp "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        DEPENDS "${HELLO_WORLD_IDL}" "${INT2DDS_IDL}"
+        COMMENT "Generating hello_world.hpp with int2dds-idl --cpp")
+    # One target owns the generation so that parallel builds never run it twice at once.
+    add_custom_target(hello_world_hpp DEPENDS "${HELLO_WORLD_HPP}")
+    foreach(role pub sub)
+        add_executable(hello_world_cpp_${role} hello_world/hello_world_${role}.cpp)
+        add_dependencies(hello_world_cpp_${role} hello_world_hpp)
+        target_include_directories(hello_world_cpp_${role} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        target_link_libraries(hello_world_cpp_${role} ${INT2DDS_FFI_LIB})
+        set_target_properties(hello_world_cpp_${role} PROPERTIES BUILD_RPATH "${INT2DDS_FFI_LIB_DIR}")
+        list(APPEND HELLO_WORLD_TARGETS hello_world_cpp_${role})
+    endforeach()
+else()
+    message(STATUS "C++ Hello World skipped: needs a C++ compiler and int2dds-idl in ${INT2DDS_IDL_BIN_DIR}")
+endif()
+
 # Copy DLL next to the executables on Windows.
 # Quoted because INT2DDS_FFI_DLL is only set on Windows/macOS.
 if(WIN32 AND EXISTS "${INT2DDS_FFI_DLL}")
-    foreach(target hello_world_pub hello_world_sub)
+    foreach(target ${HELLO_WORLD_TARGETS})
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${INT2DDS_FFI_DLL}
@@ -78,6 +110,7 @@ endif()
 message(STATUS "")
 message(STATUS "=== int2DDS FFI Hello World examples ===")
 message(STATUS "  1. Build int2dds-ffi: cargo build --package int2dds-ffi")
+message(STATUS "     (C++ examples also need: cargo build --package int2dds-idl)")
 message(STATUS "  2. mkdir build && cd build && cmake .. && cmake --build .")
-message(STATUS "  Run: ./hello_world_pub / ./hello_world_sub")
+message(STATUS "  Run: ./hello_world_pub / ./hello_world_sub (C++: ./hello_world_cpp_pub / ./hello_world_cpp_sub)")
 message(STATUS "")

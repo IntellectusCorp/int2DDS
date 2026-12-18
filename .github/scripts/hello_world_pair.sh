@@ -5,7 +5,7 @@
 #
 #   hello_world_pair.sh <pub-lang> <sub-lang> <domain-id> <log-dir>
 #
-# Languages: rust | c | python | csharp. Exits 0 once HW_PAIR_SAMPLES samples have
+# Languages: rust | c | cpp | python | csharp. Exits 0 once HW_PAIR_SAMPLES samples have
 # arrived, 1 otherwise.
 
 set -uo pipefail
@@ -46,6 +46,7 @@ lang_tag() {
     case "$1" in
         rust)   printf 'Rust' ;;
         c)      printf 'C' ;;
+        cpp)    printf 'C++' ;;
         python) printf 'Python' ;;
         csharp) printf 'C#' ;;
         *)      return 1 ;;
@@ -61,6 +62,9 @@ build_cmd() {
             ;;
         c)
             CMD=("$ROOT/ffi/examples/build/hello_world_$role")
+            ;;
+        cpp)
+            CMD=("$ROOT/ffi/examples/build/hello_world_cpp_$role")
             ;;
         python)
             # INT2DDS_FFI_PATH is a file for Python, and is set explicitly because the
