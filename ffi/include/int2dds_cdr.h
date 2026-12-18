@@ -166,6 +166,10 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_dheader_finalize(Int2DdsCdrWriter *w, siz
 INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader(Int2DdsCdrWriter *w, uint32_t member_id, uint32_t data_length, bool must_understand);
 INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader_begin(Int2DdsCdrWriter *w, uint32_t member_id, bool must_understand, size_t *token_out);
 INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader_finalize(Int2DdsCdrWriter *w, size_t token);
+/* Like int2dds_cdr_write_emheader_finalize, but a member of 1, 2, 4 or 8 bytes gets LC 0-3: the
+ * reserved length slot is removed and the member moved back over it. XCDR2 only, whose maximum
+ * alignment of 4 keeps the moved member aligned. */
+INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader_finalize_compact(Int2DdsCdrWriter *w, size_t token);
 INT2DDS_CDR_DEF bool int2dds_cdr_write_sentinel(Int2DdsCdrWriter *w);
 
 /* PL_CDR1 (XCDR1 mutable) parameter headers */
@@ -646,6 +650,27 @@ INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader_finalize(Int2DdsCdrWriter *w, si
     if (!_int2dds_cdr_w_ok(w)) return false;
     uint32_t data_length = (uint32_t)(w->pos - token - 4);
     _int2dds_put_u32(w->buf + token, data_length, w->little_endian);
+    return true;
+}
+
+INT2DDS_CDR_DEF bool int2dds_cdr_write_emheader_finalize_compact(Int2DdsCdrWriter *w, size_t token) {
+    if (!_int2dds_cdr_w_ok(w)) return false;
+    size_t data_length = w->pos - token - 4;
+    uint32_t lc;
+    switch (data_length) {
+        case 1: lc = 0; break;
+        case 2: lc = 1; break;
+        case 4: lc = 2; break;
+        case 8: lc = 3; break;
+        default:
+            _int2dds_put_u32(w->buf + token, (uint32_t)data_length, w->little_endian);
+            return true;
+    }
+    uint32_t header = _int2dds_get_u32(w->buf + token - 4, w->little_endian);
+    header = (header & ~(7u << 28)) | (lc << 28);
+    _int2dds_put_u32(w->buf + token - 4, header, w->little_endian);
+    memmove(w->buf + token, w->buf + token + 4, data_length);
+    w->pos -= 4;
     return true;
 }
 

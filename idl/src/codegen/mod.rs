@@ -1,5 +1,6 @@
 pub mod c;
 pub(crate) mod cdr_rules;
+pub mod cpp;
 pub mod csharp;
 pub mod java;
 pub mod python;

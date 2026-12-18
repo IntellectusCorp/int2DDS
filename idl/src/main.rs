@@ -29,9 +29,10 @@ struct Args {
     include_dirs: Vec<PathBuf>,
     java_output: Option<String>,
     java_package: Option<String>,
-    // Restrict auto-naming to these languages (rust, c, python, csharp, xml, rpc, java).
+    cpp_output: Option<String>,
+    // Restrict auto-naming to these languages (rust, c, python, csharp, xml, rpc, java, cpp).
     // None = unrestricted (batch -o emits every language).
-    langs: Option<[bool; 7]>,
+    langs: Option<[bool; 8]>,
 }
 
 fn parse_args() -> Args {
@@ -57,6 +58,7 @@ fn parse_args() -> Args {
     let mut include_dirs = Vec::new();
     let mut java_output = None;
     let mut java_package: Option<String> = None;
+    let mut cpp_output = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -84,6 +86,10 @@ fn parse_args() -> Args {
             "--java-package" => {
                 i += 1;
                 java_package = args.get(i).cloned();
+            }
+            "--cpp" => {
+                i += 1;
+                cpp_output = Some(args.get(i).cloned().unwrap_or_default());
             }
             "-x" | "--xml" => {
                 i += 1;
@@ -186,6 +192,7 @@ fn parse_args() -> Args {
         include_dirs,
         java_output,
         java_package,
+        cpp_output,
         langs: None,
     }
 }
@@ -194,11 +201,12 @@ fn print_usage() {
     eprintln!(
         "Usage: int2dds-idl [OPTIONS] <INPUT.idl>...
 
-Generates Rust, C, Python, C#, and Java code from OMG IDL files.
+Generates Rust, C, C++, Python, C#, and Java code from OMG IDL files.
 
 OPTIONS:
     -r, --rust <PATH>         Generate Rust output to PATH
     -c, --c-header <PATH>     Generate C header output to PATH
+    --cpp <DIR>               Generate C++14 headers under DIR (one <name>.hpp per IDL file)
     -p, --python <PATH>       Generate Python output to PATH
     -s, --csharp <PATH>       Generate C# output to PATH
     -j, --java <DIR>          Generate Java output under DIR (a directory: one
@@ -401,8 +409,8 @@ fn run_wizard() -> Args {
     };
 
     // 2) Target languages (checkbox multi-select)
-    let lang_items = ["Rust", "C", "Python", "C#", "XML", "RPC", "Java"];
-    let lang_defaults = [true, false, false, false, false, false, false];
+    let lang_items = ["Rust", "C", "Python", "C#", "XML", "RPC", "Java", "C++"];
+    let lang_defaults = [true, false, false, false, false, false, false, false];
     let chosen = MultiSelect::with_theme(&theme)
         .with_prompt("Languages to generate (↑↓ move, space to toggle, enter to confirm)")
         .items(&lang_items)
@@ -414,8 +422,8 @@ fn run_wizard() -> Args {
         process::exit(1);
     }
     let want = |i: usize| chosen.contains(&i);
-    let (gen_rust, gen_c, gen_python, gen_csharp, gen_xml, gen_rpc, gen_java) =
-        (want(0), want(1), want(2), want(3), want(4), want(5), want(6));
+    let (gen_rust, gen_c, gen_python, gen_csharp, gen_xml, gen_rpc, gen_java, gen_cpp) =
+        (want(0), want(1), want(2), want(3), want(4), want(5), want(6), want(7));
 
     // 3) Output directory
     let output_dir: String = Input::with_theme(&theme)
@@ -555,7 +563,8 @@ fn run_wizard() -> Args {
         include_dirs,
         java_output: None,
         java_package,
-        langs: Some([gen_rust, gen_c, gen_python, gen_csharp, gen_xml, gen_rpc, gen_java]),
+        cpp_output: None,
+        langs: Some([gen_rust, gen_c, gen_python, gen_csharp, gen_xml, gen_rpc, gen_java, gen_cpp]),
     }
 }
 
@@ -598,6 +607,7 @@ fn wants_default_rust_c(
     csharp: &Option<String>,
     xml: &Option<String>,
     java: &Option<String>,
+    cpp: &Option<String>,
 ) -> bool {
     rust.is_none()
         && c.is_none()
@@ -606,13 +616,20 @@ fn wants_default_rust_c(
         && csharp.is_none()
         && xml.is_none()
         && java.is_none()
+        && cpp.is_none()
 }
 
 /// True when the user asked for Java by name: `-j`, or the wizard's Java
 /// checkbox (which sets `langs`). `-o` alone only implies Java, so a backend
 /// refusal there is a warning, not a failed run.
-fn java_requested_explicitly(java_output: &Option<String>, langs: &Option<[bool; 7]>) -> bool {
+fn java_requested_explicitly(java_output: &Option<String>, langs: &Option<[bool; 8]>) -> bool {
     java_output.is_some() || langs.is_some_and(|l| l[6])
+}
+
+/// True when the user asked for C++ by name: `--cpp`, or the wizard's C++ checkbox.
+/// `-o` alone only implies C++, so a backend refusal there is a warning.
+fn cpp_requested_explicitly(cpp_output: &Option<String>, langs: &Option<[bool; 8]>) -> bool {
+    cpp_output.is_some() || langs.is_some_and(|l| l[7])
 }
 
 /// Records `path` as written by `input_file`, returning the earlier input file
@@ -728,6 +745,11 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
         .java_output
         .clone()
         .or_else(|| args.output_dir.as_ref().filter(|_| allowed(6)).cloned());
+    let cpp_path = args
+        .cpp_output
+        .as_ref()
+        .or_else(|| args.output_dir.as_ref().filter(|_| allowed(7)))
+        .map(|dir| format!("{}/{}.hpp", dir.trim_end_matches(['/', '\\']), base_name));
 
     // If no output flag and no -o are given, default to generating Rust and C.
     let (rust_path, c_path, python_path, rpc_path, csharp_path, xml_path) = if wants_default_rust_c(
@@ -738,6 +760,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
         &csharp_path,
         &xml_path,
         &java_dir,
+        &cpp_path,
     ) {
         (
             Some(format!("{}.rs", base_name)),
@@ -858,6 +881,27 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
                 process::exit(1);
             }
             eprintln!("generated: {}", path);
+        }
+    }
+
+    // Generate C++
+    if let Some(path) = &cpp_path {
+        match codegen::cpp::generate(&model, idl_filename) {
+            Ok(code) => {
+                if let Err(e) = write_file(path, &code) {
+                    eprintln!("error: cannot write '{}': {}", path, e);
+                    process::exit(1);
+                }
+                eprintln!("generated: {}", path);
+            }
+            // A -o batch only implies C++, so one unsupported construct must not lose the other languages.
+            Err(e) if !cpp_requested_explicitly(&args.cpp_output, &args.langs) => {
+                eprintln!("warning: skipping C++ for {}: {}", input_file, e);
+            }
+            Err(e) => {
+                eprintln!("{}: {}", input_file, e);
+                process::exit(1);
+            }
         }
     }
 
@@ -1025,14 +1069,14 @@ mod tests {
         // Picking Java in the wizard is just as explicit.
         assert!(java_requested_explicitly(
             &None,
-            &Some([true, false, false, false, false, false, true])
+            &Some([true, false, false, false, false, false, true, false])
         ));
         // A -o batch only implies Java: warn, then emit the other languages.
         assert!(!java_requested_explicitly(&None, &None));
         // Not picking Java in the wizard is not explicit.
         assert!(!java_requested_explicitly(
             &None,
-            &Some([true, false, false, false, false, false, false])
+            &Some([true, false, false, false, false, false, false, false])
         ));
     }
 
@@ -1041,6 +1085,7 @@ mod tests {
         let none = || None::<String>;
         // Nothing requested -> the Rust+C default fires.
         assert!(wants_default_rust_c(
+            &none(),
             &none(),
             &none(),
             &none(),
@@ -1057,7 +1102,8 @@ mod tests {
             &none(),
             &none(),
             &none(),
-            &Some("out".to_string())
+            &Some("out".to_string()),
+            &none()
         ));
         // A non-Java flag suppresses it too, as it always has.
         assert!(!wants_default_rust_c(
@@ -1066,6 +1112,7 @@ mod tests {
             &none(),
             &none(),
             &Some("out.cs".to_string()),
+            &none(),
             &none(),
             &none()
         ));

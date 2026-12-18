@@ -1,0 +1,542 @@
+//! Regression tests for the C++ backend: generated headers are compiled with the host C++
+//! compiler and their bytes are checked against the Rust core. Tests that need a compiler skip
+//! with a message when none is found.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[allow(unused_imports)]
+use int2dds::serialize::cdr::*;
+use int2dds::serialize::xcdr::ExtensibilityKind;
+#[allow(unused_imports)]
+use int2dds::serialize::DeserializerReader;
+use int2dds::topic::type_support::{SerializationFormat, TypeSupport};
+use int2dds::DdsType;
+use int2dds_idl::{codegen, parser, resolver};
+
+const WIRE_IDL: &str = r#"
+module wire {
+    enum Color { RED, GREEN, @value(7) BLUE };
+    @extensibility(FINAL) struct Pair { long a; long b; };
+    @extensibility(APPENDABLE) struct Plain {
+        @key long id;
+        boolean b; octet o; int8 i8v; uint8 u8v; char c;
+        short s; unsigned short us; unsigned long ul; long long ll; unsigned long long ull;
+        float f; double d;
+        string str; string<8> bstr;
+        Color color; Pair pair;
+        sequence<float> fseq; sequence<boolean> bseq; sequence<octet, 4> oseq;
+        sequence<string> sseq; sequence<Color> cseq; sequence<Pair> pseq;
+        long arr[3]; boolean barr[2]; string sarr[2]; Pair parr[2];
+        map<string, long> m1; map<long, Pair> m2;
+    };
+    @extensibility(MUTABLE) struct Inner { @id(10) long x; string y; };
+    @extensibility(MUTABLE) struct Mut {
+        @key long id; @must_understand string name;
+        sequence<long> seq; sequence<double> dseq; sequence<short> sseq; sequence<string> names;
+        Inner inner; Pair pair; Color c; boolean flag; octet o; short sh; double d;
+        long arr[2]; string<8> abc; map<long, long> m;
+    };
+    @extensibility(FINAL) struct Strs { sequence<string> v; };
+    @extensibility(FINAL) struct E1 { Color c; };
+    @extensibility(FINAL) struct B8 { string<8> s; };
+    @extensibility(MUTABLE) struct Small { long a; string b; };
+    @extensibility(FINAL) struct Leaf { long a; string s; };
+    @extensibility(APPENDABLE) struct OuterA { long id; Leaf inner; };
+};
+"#;
+
+const HARNESS: &str = r#"
+#define INT2DDS_CDR_IMPLEMENTATION
+#include "wire.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <new>
+#include <sstream>
+#include <string>
+using namespace wire;
+
+// Records the largest single allocation so that a test can tell a rejected sample that was
+// refused up front from one that was refused only after a large allocation.
+static size_t g_largest_alloc = 0;
+void* operator new(size_t n) {
+    if (n > g_largest_alloc) g_largest_alloc = n;
+    void* p = std::malloc(n ? n : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+
+static std::string hex(const std::vector<uint8_t>& b) {
+    std::string s; char t[4];
+    for (size_t i = 0; i < b.size(); ++i) { snprintf(t, sizeof t, i ? " %02x" : "%02x", b[i]); s += t; }
+    return s;
+}
+static std::vector<uint8_t> unhex(const std::string& text) {
+    std::vector<uint8_t> v; std::istringstream in(text); std::string h;
+    while (in >> h) v.push_back(static_cast<uint8_t>(std::strtoul(h.c_str(), nullptr, 16)));
+    return v;
+}
+static Pair pair(int32_t a, int32_t b) { Pair p; p.a(a); p.b(b); return p; }
+static Plain plain(int n) {
+    Plain v; v.id(42); v.b(true); v.o(0xAB); v.i8v(-5); v.u8v(200); v.c('Z'); v.s(-1234); v.us(65000);
+    v.ul(4000000000u); v.ll(-9000000000LL); v.ull(18000000000000000000ULL); v.f(1.5f); v.d(-2.25);
+    v.str("hello"); v.bstr("12345678"); v.color(Color::BLUE); v.pair(pair(1, 2));
+    for (int i = 0; i < n; ++i) {
+        v.fseq().push_back(i + 0.5f); v.bseq().push_back(i % 2 == 0); v.sseq().push_back("s" + std::to_string(i));
+        v.cseq().push_back(i % 2 ? Color::RED : Color::BLUE); v.pseq().push_back(pair(i, -i));
+        if (i < 4) v.oseq().push_back(static_cast<uint8_t>(i));
+    }
+    v.arr({{1, 2, 3}}); v.barr({{true, false}}); v.sarr({{"x", "yy"}}); v.parr({{pair(5, 6), pair(5, 6)}});
+    if (n > 0) { v.m1()["k"] = 5; v.m2()[3] = pair(9, 8); }
+    return v;
+}
+static Mut mutv(int n) {
+    Mut v; v.id(42); v.name("nm");
+    for (int i = 0; i < n; ++i) {
+        v.seq().push_back(i + 1); v.dseq().push_back(i + 0.5); v.sseq().push_back(static_cast<int16_t>(i));
+        v.names().push_back("n" + std::to_string(i));
+    }
+    v.inner().x(3); v.inner().y("in"); v.pair(pair(1, 2)); v.c(Color::GREEN); v.flag(true); v.o(9); v.sh(-2);
+    v.d(1.25); v.arr({{5, 6}}); v.abc("abc");
+    if (n > 0) v.m()[1] = 10;
+    return v;
+}
+template <class T> static std::vector<uint8_t> enc(const T& v, bool xcdr2) {
+    std::vector<uint8_t> out;
+    if (!serialize_cdr(v, out, xcdr2)) out.clear();
+    return out;
+}
+template <class T> static bool rejects(const std::vector<uint8_t>& b) {
+    T v; return !deserialize_cdr(b.data(), b.size(), v);
+}
+template <class T> static void truncations(const char* name, const std::vector<uint8_t>& b) {
+    int accepted = 0;
+    for (size_t n = 0; n < b.size(); ++n) { T v; accepted += deserialize_cdr(b.data(), n, v) ? 1 : 0; }
+    printf("%s %s\n", name, accepted ? "accepted" : "rejected");
+}
+template <class T> static const char* roundtrip(const std::vector<uint8_t>& b, bool xcdr2) {
+    T v; if (!deserialize_cdr(b.data(), b.size(), v)) return "undecodable";
+    return enc(v, xcdr2) == b ? "ok" : "changed";
+}
+
+int main(int argc, char** argv) {
+    std::string mode = argc > 1 ? argv[1] : "emit";
+    if (mode == "emit") {
+        for (int n = 0; n <= 2; ++n)
+            for (int x = 1; x <= 2; ++x) {
+                printf("Plain n%d xcdr%d %s\n", n, x, hex(enc(plain(n), x == 2)).c_str());
+                printf("Mut n%d xcdr%d %s\n", n, x, hex(enc(mutv(n), x == 2)).c_str());
+            }
+    } else if (mode == "decode") {
+        std::ifstream in(argv[2]); std::string type, tag, xcdr, rest;
+        while (in >> type >> tag >> xcdr && std::getline(in, rest)) {
+            bool x2 = xcdr == "xcdr2"; auto b = unhex(rest);
+            const char* r = type == "Plain" ? roundtrip<Plain>(b, x2) : roundtrip<Mut>(b, x2);
+            printf("%s %s %s %s\n", type.c_str(), tag.c_str(), xcdr.c_str(), r);
+        }
+    } else if (mode == "hostile") {
+        truncations<Plain>("plain_xcdr1_truncated", enc(plain(2), false));
+        truncations<Plain>("plain_xcdr2_truncated", enc(plain(2), true));
+        truncations<Mut>("mut_xcdr1_truncated", enc(mutv(2), false));
+        truncations<Mut>("mut_xcdr2_truncated", enc(mutv(2), true));
+        std::vector<uint8_t> huge(4 + 4 + (1u << 20), 0); huge[1] = 0x01; huge[4 + 2] = 0x10;
+        g_largest_alloc = 0;
+        bool refused = rejects<Strs>(huge);
+        printf("huge_count %s\n", refused && g_largest_alloc < (2u << 20) ? "rejected" : "accepted");
+        printf("unknown_enum %s\n", rejects<E1>(unhex("00 01 00 00 05 00 00 00")) ? "rejected" : "accepted");
+        printf("string_over_bound %s\n", rejects<B8>(unhex("00 01 00 00 0a 00 00 00 31 32 33 34 35 36 37 38 39 00")) ? "rejected" : "accepted");
+        printf("mutable_member_missing %s\n", rejects<Small>(unhex("00 0b 00 00 08 00 00 00 00 00 00 20 01 00 00 00")) ? "rejected" : "accepted");
+        printf("mutable_member_overrun %s\n", rejects<Small>(unhex("00 0b 00 00 16 00 00 00 00 00 00 10 01 00 00 00 01 00 00 40 06 00 00 00 02 00 00 00 62 00")) ? "rejected" : "accepted");
+        B8 over; over.s("123456789");
+        printf("serialize_over_bound %s\n", enc(over, false).empty() ? "rejected" : "accepted");
+    } else if (mode == "crule") {
+        OuterA o; o.id(1); o.inner().a(7); o.inner().s("hi");
+        printf("xcdr1 %s\nxcdr2 %s\n", hex(enc(o, false)).c_str(), hex(enc(o, true)).c_str());
+    }
+    return 0;
+}
+"#;
+
+// Rust mirrors of the IDL above; the Rust core is the byte reference.
+#[derive(DdsType)]
+#[dds_type(type_name = "wire::Color")]
+#[repr(i32)]
+pub enum Color {
+    Red = 0,
+    Green = 1,
+    Blue = 7,
+}
+
+#[derive(DdsType)]
+#[dds_type(type_name = "wire::Pair", extensibility = "Final")]
+pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+#[derive(DdsType)]
+#[dds_type(type_name = "wire::Plain")]
+pub struct Plain {
+    #[dds(key)]
+    pub id: i32,
+    pub b: bool,
+    pub o: u8,
+    pub i8v: i8,
+    #[dds(uint8)]
+    pub u8v: u8,
+    #[dds(char)]
+    pub c: u8,
+    pub s: i16,
+    pub us: u16,
+    pub ul: u32,
+    pub ll: i64,
+    pub ull: u64,
+    pub f: f32,
+    pub d: f64,
+    pub str: String,
+    #[dds(bound = 8)]
+    pub bstr: String,
+    pub color: Color,
+    pub pair: Pair,
+    pub fseq: Vec<f32>,
+    pub bseq: Vec<bool>,
+    #[dds(bound = 4)]
+    pub oseq: Vec<u8>,
+    pub sseq: Vec<String>,
+    pub cseq: Vec<Color>,
+    pub pseq: Vec<Pair>,
+    pub arr: [i32; 3],
+    pub barr: [bool; 2],
+    pub sarr: [String; 2],
+    pub parr: [Pair; 2],
+    pub m1: HashMap<String, i32>,
+    pub m2: HashMap<i32, Pair>,
+}
+
+#[derive(DdsType)]
+#[dds_type(type_name = "wire::Inner", extensibility = "Mutable")]
+pub struct Inner {
+    #[dds(id = 10)]
+    pub x: i32,
+    pub y: String,
+}
+
+#[derive(DdsType)]
+#[dds_type(type_name = "wire::Mut", extensibility = "Mutable")]
+pub struct Mut {
+    #[dds(key)]
+    pub id: i32,
+    #[dds(must_understand)]
+    pub name: String,
+    pub seq: Vec<i32>,
+    pub dseq: Vec<f64>,
+    pub sseq: Vec<i16>,
+    pub names: Vec<String>,
+    pub inner: Inner,
+    pub pair: Pair,
+    pub c: Color,
+    pub flag: bool,
+    pub o: u8,
+    pub sh: i16,
+    pub d: f64,
+    pub arr: [i32; 2],
+    #[dds(bound = 8)]
+    pub abc: String,
+    pub m: HashMap<i32, i32>,
+}
+
+fn plain(n: usize) -> Plain {
+    let mut m1 = HashMap::new();
+    let mut m2 = HashMap::new();
+    if n > 0 {
+        m1.insert("k".to_string(), 5);
+        m2.insert(3, Pair { a: 9, b: 8 });
+    }
+    Plain {
+        id: 42,
+        b: true,
+        o: 0xAB,
+        i8v: -5,
+        u8v: 200,
+        c: b'Z',
+        s: -1234,
+        us: 65000,
+        ul: 4_000_000_000,
+        ll: -9_000_000_000,
+        ull: 18_000_000_000_000_000_000,
+        f: 1.5,
+        d: -2.25,
+        str: "hello".into(),
+        bstr: "12345678".into(),
+        color: Color::Blue,
+        pair: Pair { a: 1, b: 2 },
+        fseq: (0..n).map(|i| i as f32 + 0.5).collect(),
+        bseq: (0..n).map(|i| i % 2 == 0).collect(),
+        oseq: (0..n.min(4)).map(|i| i as u8).collect(),
+        sseq: (0..n).map(|i| format!("s{}", i)).collect(),
+        cseq: (0..n).map(|i| if i % 2 == 1 { Color::Red } else { Color::Blue }).collect(),
+        pseq: (0..n as i32).map(|i| Pair { a: i, b: -i }).collect(),
+        arr: [1, 2, 3],
+        barr: [true, false],
+        sarr: ["x".into(), "yy".into()],
+        parr: [Pair { a: 5, b: 6 }, Pair { a: 5, b: 6 }],
+        m1,
+        m2,
+    }
+}
+
+fn mutv(n: usize) -> Mut {
+    let mut m = HashMap::new();
+    if n > 0 {
+        m.insert(1, 10);
+    }
+    Mut {
+        id: 42,
+        name: "nm".into(),
+        seq: (1..=n as i32).collect(),
+        dseq: (0..n).map(|i| i as f64 + 0.5).collect(),
+        sseq: (0..n as i16).collect(),
+        names: (0..n).map(|i| format!("n{}", i)).collect(),
+        inner: Inner { x: 3, y: "in".into() },
+        pair: Pair { a: 1, b: 2 },
+        c: Color::Green,
+        flag: true,
+        o: 9,
+        sh: -2,
+        d: 1.25,
+        arr: [5, 6],
+        abc: "abc".into(),
+        m,
+    }
+}
+
+fn rust_bytes<T: DdsType>(v: &T, xcdr2: bool) -> Vec<u8> {
+    let format = if xcdr2 {
+        let ext = T::TypeSupport::default().get_extensibility_kind();
+        let use_delimiters =
+            matches!(ext, ExtensibilityKind::Appendable | ExtensibilityKind::Mutable);
+        SerializationFormat::Xcdr { extensibility_kind: ext, use_delimiters }
+    } else {
+        SerializationFormat::Cdr
+    };
+    T::TypeSupport::default().serialize(v as &dyn std::any::Any, Some(&format)).unwrap().to_vec()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect::<Vec<_>>().join(" ")
+}
+
+/// The same lines the harness prints in "emit" mode, computed by the Rust core.
+fn rust_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for n in 0..=2 {
+        for xcdr2 in [false, true] {
+            let x = if xcdr2 { 2 } else { 1 };
+            lines.push(format!("Plain n{} xcdr{} {}", n, x, hex(&rust_bytes(&plain(n), xcdr2))));
+            lines.push(format!("Mut n{} xcdr{} {}", n, x, hex(&rust_bytes(&mutv(n), xcdr2))));
+        }
+    }
+    lines
+}
+
+fn generate(idl: &str) -> Result<String, String> {
+    let defs = parser::parse_idl(idl).map_err(|e| e.to_string())?;
+    let model = resolver::resolve(defs).map_err(|e| e.message)?;
+    codegen::cpp::generate(&model, "wire.idl")
+}
+
+fn find_cxx() -> Option<String> {
+    let candidates =
+        std::env::var("CXX").into_iter().chain(["c++", "g++", "clang++"].map(String::from));
+    candidates
+        .into_iter()
+        .find(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
+fn ffi_include() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffi/include")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("int2dds_idl_cpp_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile(
+    cxx: &str,
+    dir: &Path,
+    source: &str,
+    output: Option<&str>,
+    extra: &[&str],
+) -> Result<(), String> {
+    let mut cmd = Command::new(cxx);
+    cmd.args(["-Wall", "-Wextra", "-Werror", "-pedantic"])
+        .args(extra)
+        .arg("-I")
+        .arg(dir)
+        .arg("-I")
+        .arg(ffi_include())
+        .arg(dir.join(source));
+    match output {
+        Some(out) => cmd.arg("-o").arg(dir.join(out)),
+        None => cmd.arg("-fsyntax-only"),
+    };
+    let result = cmd.output().map_err(|e| e.to_string())?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr).into_owned())
+    }
+}
+
+/// Generates and builds the harness, returning its directory guard and executable path.
+fn build_harness(cxx: &str, tag: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(tag);
+    fs::write(dir.0.join("wire.hpp"), generate(WIRE_IDL).expect("generate wire.hpp")).unwrap();
+    fs::write(dir.0.join("harness.cpp"), HARNESS).unwrap();
+    compile(cxx, &dir.0, "harness.cpp", Some("harness"), &["-std=c++14"]).expect("harness builds");
+    let exe = dir.0.join("harness");
+    (dir, exe)
+}
+
+fn run(exe: &Path, args: &[&str]) -> String {
+    let out = Command::new(exe).args(args).output().expect("run harness");
+    assert!(out.status.success(), "harness failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn corpus_headers_compile() {
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let dir = TempDir::new("corpus");
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("input");
+    let mut files: Vec<PathBuf> = fs::read_dir(&input)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "idl"))
+        .filter(|p| !p.ends_with("CdrGolden.idl"))
+        .collect();
+    files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sensor_data.idl"));
+    files.sort();
+    let variants: [&[&str]; 4] = [
+        &["-std=c++14"],
+        &["-std=c++17"],
+        &["-std=c++20"],
+        &["-std=c++14", "-fno-exceptions", "-fno-rtti"],
+    ];
+    for file in &files {
+        let src = fs::read_to_string(file).unwrap();
+        let name = file.file_stem().unwrap().to_string_lossy().to_string();
+        let header = generate(&src).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        fs::write(dir.0.join(format!("{}.hpp", name)), header).unwrap();
+        let tu = format!("{}.cpp", name);
+        fs::write(dir.0.join(&tu), format!("#include \"{}.hpp\"\n", name)).unwrap();
+        for flags in variants {
+            if let Err(e) = compile(&cxx, &dir.0, &tu, None, flags) {
+                panic!("{} with {:?} failed:\n{}", name, flags, e);
+            }
+        }
+    }
+}
+
+#[test]
+fn wire_bytes_match_rust_core() {
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let (_dir, exe) = build_harness(&cxx, "bytes");
+    let cpp: Vec<String> = run(&exe, &[]).lines().map(str::to_string).collect();
+    let rust = rust_lines();
+    assert_eq!(cpp.len(), rust.len());
+    for (c, r) in cpp.iter().zip(&rust) {
+        assert_eq!(c, r, "C++ bytes differ from the Rust core");
+    }
+}
+
+#[test]
+fn cpp_decodes_rust_samples() {
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let (dir, exe) = build_harness(&cxx, "decode");
+    let input = dir.0.join("rust_samples.txt");
+    fs::write(&input, rust_lines().join("\n") + "\n").unwrap();
+    let report = run(&exe, &["decode", input.to_str().unwrap()]);
+    assert_eq!(report.lines().count(), 12);
+    for line in report.lines() {
+        assert!(line.ends_with(" ok"), "Rust sample not round-tripped by C++: {}", line);
+    }
+}
+
+#[test]
+fn malformed_input_is_rejected() {
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let (_dir, exe) = build_harness(&cxx, "hostile");
+    let report = run(&exe, &["hostile"]);
+    assert_eq!(report.lines().count(), 10);
+    for line in report.lines() {
+        assert!(line.ends_with(" rejected"), "malformed input accepted: {}", line);
+    }
+}
+
+#[test]
+fn c_member_dheader_rule_is_kept() {
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let (_dir, exe) = build_harness(&cxx, "crule");
+    let report = run(&exe, &["crule"]);
+    // XCDR2 carries the extra member DHEADER (0b 00 00 00) before the FINAL struct with a
+    // variable-length member, byte-identical to the C backend; XCDR1 matches the Rust core.
+    assert_eq!(
+        report,
+        "xcdr1 00 01 00 00 01 00 00 00 07 00 00 00 03 00 00 00 68 69 00\n\
+         xcdr2 00 09 00 00 13 00 00 00 01 00 00 00 0b 00 00 00 07 00 00 00 03 00 00 00 68 69 00\n"
+    );
+}
+
+#[test]
+fn generator_rejects_unsupported() {
+    let cases = [
+        (
+            "@extensibility(MUTABLE) struct S { @key long a; @id(2) long b; long c; long d; };",
+            "share member id",
+        ),
+        ("struct S { wstring w; };", "wchar and wstring"),
+        ("struct S { sequence<sequence<long> > v; };", "no TypeObject builder"),
+        ("struct B { long x; }; struct S : B { long y; };", "inheritance"),
+        ("struct S { @optional long x; };", "@optional"),
+    ];
+    for (idl, expected) in cases {
+        let err = generate(idl).expect_err(idl);
+        assert!(err.contains(expected), "{} -> {}", idl, err);
+    }
+}
