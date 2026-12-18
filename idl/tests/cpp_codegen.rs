@@ -532,7 +532,10 @@ fn generator_rejects_unsupported() {
         ),
         ("struct S { wstring w; };", "wchar and wstring"),
         ("struct S { sequence<sequence<long> > v; };", "no TypeObject builder"),
-        ("struct B { long x; }; struct S : B { long y; };", "inheritance"),
+        (
+            "@extensibility(MUTABLE) struct B { long x; }; @extensibility(MUTABLE) struct S : B { long y; };",
+            "MUTABLE struct with a base type",
+        ),
         ("struct S { @optional long x; };", "@optional"),
         ("struct Speed { long Speed; };", "same C++ name as its class"),
         ("struct S { long x; long m_x; };", "members 'x' and 'm_x' both use the C++ name 'm_x'"),
@@ -635,5 +638,135 @@ module namespace {
     fs::write(dir.0.join("kw.cpp"), "#include \"kw.hpp\"\n").unwrap();
     for std in ["-std=c++14", "-std=c++20"] {
         compile(&cxx, &dir.0, "kw.cpp", None, &[std]).unwrap_or_else(|e| panic!("{}: {}", std, e));
+    }
+}
+
+const BB_IDL: &str = r#"
+module bb {
+    @bit_bound(16) bitmask Flags { F0, F1, @position(9) F9 };
+    bitset Bits { bitfield<3> a; bitfield<12> b; bitfield<1> c; };
+    @extensibility(APPENDABLE) struct Base { @key long id; string name; };
+    @extensibility(APPENDABLE) struct Derived : Base { Flags f; Bits bits; sequence<Flags> fs; };
+};
+"#;
+
+const BB_HARNESS: &str = r#"
+#define INT2DDS_CDR_IMPLEMENTATION
+#include "bb.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+using namespace bb;
+static std::string hex(const std::vector<uint8_t>& b) {
+    std::string s; char t[4];
+    for (size_t i = 0; i < b.size(); ++i) { snprintf(t, sizeof t, i ? " %02x" : "%02x", b[i]); s += t; }
+    return s;
+}
+static Derived mk(int n) {
+    Derived d; d.id(42); d.name("nm"); d.f(Flags::F0 | Flags::F9); d.bits().a(5); d.bits().b(0xABC); d.bits().c(1);
+    for (int i = 0; i < n; ++i) d.fs().push_back(i == 0 ? Flags::F1 : (Flags::F0 | Flags::F1 | Flags::F9));
+    return d;
+}
+int main(int argc, char** argv) {
+    if (argc == 1) {
+        for (int n = 0; n <= 2; ++n)
+            for (int x = 1; x <= 2; ++x) {
+                std::vector<uint8_t> o; serialize_cdr(mk(n), o, x == 2);
+                printf("Derived n%d xcdr%d %s\n", n, x, hex(o).c_str());
+            }
+        printf("keyed %d\n", int2dds::TopicTraits<Derived>::is_keyed() ? 1 : 0);
+        return 0;
+    }
+    std::vector<uint8_t> in; std::istringstream is(argv[2]); std::string h;
+    while (is >> h) in.push_back(static_cast<uint8_t>(std::strtoul(h.c_str(), nullptr, 16)));
+    Derived d; bool ok = deserialize_cdr(in.data(), in.size(), d);
+    std::vector<uint8_t> re; serialize_cdr(d, re, std::string(argv[1]) == "2");
+    printf("%s\n", ok && re == in ? "ok" : "bad");
+    return 0;
+}
+"#;
+
+mod bb {
+    #[allow(unused_imports)]
+    use int2dds::serialize::cdr::*;
+    use int2dds::DdsType;
+
+    #[derive(DdsType)]
+    #[dds_type(bitmask, bit_bound = 16, type_name = "bb::Flags")]
+    pub enum Flags {
+        #[dds(position = 0)]
+        F0,
+        #[dds(position = 1)]
+        F1,
+        #[dds(position = 9)]
+        F9,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(bitset, type_name = "bb::Bits")]
+    pub struct Bits {
+        #[dds(bitfield = 3)]
+        pub a: u8,
+        #[dds(bitfield = 12)]
+        pub b: u16,
+        #[dds(bitfield = 1)]
+        pub c: u8,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "bb::Base")]
+    pub struct Base {
+        #[dds(key)]
+        pub id: i32,
+        pub name: String,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "bb::Derived")]
+    pub struct Derived {
+        #[dds(parent)]
+        pub base: Base,
+        pub f: FlagsValue,
+        pub bits: Bits,
+        pub fs: Vec<FlagsValue>,
+    }
+}
+
+#[test]
+fn bitmask_bitset_inheritance_match_rust_core() {
+    let mut rust = Vec::new();
+    for n in 0..=2usize {
+        let d = bb::Derived {
+            base: bb::Base { id: 42, name: "nm".into() },
+            f: bb::FlagsValue(0x0201),
+            bits: bb::Bits { a: 5, b: 0xABC, c: 1 },
+            fs: (0..n).map(|i| bb::FlagsValue(if i == 0 { 0x0002 } else { 0x0203 })).collect(),
+        };
+        for xcdr2 in [false, true] {
+            let x = if xcdr2 { 2 } else { 1 };
+            rust.push(format!("Derived n{} xcdr{} {}", n, x, hex(&rust_bytes(&d, xcdr2))));
+        }
+    }
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let dir = TempDir::new("bb");
+    fs::write(dir.0.join("bb.hpp"), generate(BB_IDL).expect("generate bb.hpp")).unwrap();
+    fs::write(dir.0.join("bb.cpp"), BB_HARNESS).unwrap();
+    compile(&cxx, &dir.0, "bb.cpp", Some("bb"), &["-std=c++14"]).expect("bb harness builds");
+    let exe = dir.0.join("bb");
+    let out = run(&exe, &[]);
+    let mut lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.pop(), Some("keyed 1"), "an inherited @key makes the derived topic keyed");
+    assert_eq!(lines, rust.iter().map(String::as_str).collect::<Vec<_>>());
+    for line in &rust {
+        let mut parts = line.splitn(4, ' ');
+        let (_, _, xcdr, bytes) =
+            (parts.next(), parts.next(), parts.next().unwrap(), parts.next().unwrap());
+        let x = if xcdr == "xcdr2" { "2" } else { "1" };
+        assert_eq!(run(&exe, &[x, bytes]).trim(), "ok", "C++ did not round-trip {}", line);
     }
 }

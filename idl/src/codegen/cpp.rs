@@ -4,7 +4,8 @@ use super::cdr_rules;
 use super::type_info_rules;
 use crate::naming;
 use crate::types::{
-    ConstValue, ExtensibilityKind, IdlModel, ResolvedEnum, ResolvedStruct, ResolvedType,
+    ConstValue, ExtensibilityKind, IdlModel, ResolvedBitmask, ResolvedBitset, ResolvedEnum,
+    ResolvedMember, ResolvedStruct, ResolvedType,
 };
 
 pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> {
@@ -38,6 +39,12 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     // Enums go first because an enum-typed constant names its enumerator.
     for e in &model.enums {
         emit_enum(&mut out, &mut open, e);
+    }
+    for b in &model.bitmasks {
+        emit_bitmask(&mut out, &mut open, b);
+    }
+    for b in &model.bitsets {
+        emit_bitset(&mut out, &mut open, b);
     }
     emit_constants(&mut out, &mut open, model)?;
     let mut traits = String::new();
@@ -175,24 +182,42 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
     for s in &model.structs {
         declare(&s.qualified_name)?;
     }
+    for b in &model.bitmasks {
+        declare(&b.qualified_name)?;
+    }
+    for b in &model.bitsets {
+        declare(&b.qualified_name)?;
+    }
 
-    for s in &model.structs {
-        let class = id(&s.name);
+    let classes = model
+        .structs
+        .iter()
+        .map(|s| {
+            (&s.name, &s.qualified_name, s.members.iter().map(|m| &m.name).collect::<Vec<_>>())
+        })
+        .chain(
+            model
+                .bitsets
+                .iter()
+                .map(|b| (&b.name, &b.qualified_name, b.fields.iter().map(|f| &f.name).collect())),
+        );
+    for (name, qualified, member_names) in classes {
+        let class = id(name);
         // Accessors are id(name) and storage fields m_<name>; both share the class scope.
         let mut members: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
-        for m in &s.members {
-            let accessor = id(&m.name);
+        for m in member_names {
+            let accessor = id(m);
             if accessor == class {
                 return Err(format!(
-                    "struct '{}': member '{}' has the same C++ name as its class",
-                    s.qualified_name, m.name
+                    "'{}': member '{}' has the same C++ name as its class",
+                    qualified, m
                 ));
             }
-            for name in [accessor, format!("m_{}", m.name)] {
-                if let Some(prev) = members.insert(name.clone(), &m.name) {
+            for cpp_name in [accessor, format!("m_{}", m)] {
+                if let Some(prev) = members.insert(cpp_name.clone(), m) {
                     return Err(format!(
-                        "struct '{}': members '{}' and '{}' both use the C++ name '{}'",
-                        s.qualified_name, prev, m.name, name
+                        "'{}': members '{}' and '{}' both use the C++ name '{}'",
+                        qualified, prev, m, cpp_name
                     ));
                 }
             }
@@ -369,10 +394,10 @@ fn emit_struct(
     model: &IdlModel,
     s: &ResolvedStruct,
 ) -> Result<(), String> {
-    if let Some(base) = &s.base_type {
+    if s.base_type.is_some() && s.extensibility == ExtensibilityKind::Mutable {
         return Err(format!(
-            "struct '{}': inheritance from '{}' is not supported by the C++ backend yet",
-            s.qualified_name, base
+            "struct '{}': a MUTABLE struct with a base type is not supported by the C++ backend yet",
+            s.qualified_name
         ));
     }
     let unmangled = naming::ros2_unmangle(&s.qualified_name);
@@ -446,7 +471,13 @@ fn emit_struct(
         fields.push_str(&format!("    {} {}{};\n", ty, f, init));
     }
 
-    out.push_str(&format!("class {} {{\npublic:\n", id(&s.name)));
+    let base = match &s.base_type {
+        Some(b) => {
+            format!(" : public {}", cpp_type(model, &ResolvedType::Struct(b.clone()), scope)?)
+        }
+        None => String::new(),
+    };
+    out.push_str(&format!("class {}{} {{\npublic:\n", id(&s.name), base));
     out.push_str(&accessors);
     out.push_str("private:\n");
     out.push_str(&fields);
@@ -468,7 +499,9 @@ fn emit_struct_serializers(
     let delimited = s.extensibility == ExtensibilityKind::Appendable;
     let mut write = String::new();
     let mut read = String::new();
-    for m in &s.members {
+    // Inherited members come first and share the derived struct's single DHEADER.
+    let members = all_members(model, s);
+    for m in &members {
         let expr = format!("value.{}()", id(&m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         write.push_str(
@@ -491,7 +524,7 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    if (writer.xcdr2 && !int2dds_cdr_write_dheader_finalize(&writer, i2d_dh)) return false;\n");
     }
-    if s.members.is_empty() && !delimited {
+    if members.is_empty() && !delimited {
         out.push_str("    (void)writer;\n    (void)value;\n");
     }
     out.push_str("    return true;\n}\n\n");
@@ -505,7 +538,7 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    if (reader.xcdr2 && !int2dds_cdr_read_dheader_end(&reader, i2d_size, i2d_start)) return false;\n");
     }
-    if s.members.is_empty() && !delimited {
+    if members.is_empty() && !delimited {
         out.push_str("    (void)reader;\n    (void)value;\n");
     }
     out.push_str("    return true;\n}\n\n");
@@ -709,6 +742,134 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
     }
 }
 
+/// The struct's members with inherited ones first, ancestors before descendants.
+fn all_members(model: &IdlModel, s: &ResolvedStruct) -> Vec<ResolvedMember> {
+    let mut all = Vec::new();
+    if let Some(base) = &s.base_type {
+        let simple = base.rsplit("::").next().unwrap_or(base);
+        if let Some(b) =
+            model.structs.iter().chain(model.imported.structs.iter()).find(|b| b.name == simple)
+        {
+            all.extend(all_members(model, b));
+        }
+    }
+    all.extend(s.members.iter().cloned());
+    all
+}
+
+/// Unsigned C++ type and CDR read/write suffix for a value of `bits` bits.
+fn uint_for_bits(bits: u32) -> (&'static str, &'static str) {
+    match bits {
+        0..=8 => ("uint8_t", "u8"),
+        9..=16 => ("uint16_t", "u16"),
+        17..=32 => ("uint32_t", "u32"),
+        _ => ("uint64_t", "u64"),
+    }
+}
+
+fn emit_bitmask(out: &mut String, open: &mut Vec<String>, b: &ResolvedBitmask) {
+    let unmangled = naming::ros2_unmangle(&b.qualified_name);
+    let segments: Vec<&str> = unmangled.split("::").collect();
+    let (scope, _) = segments.split_at(segments.len() - 1);
+    switch_namespace(out, open, scope);
+    let name = id(&b.name);
+    let (u, wire) = uint_for_bits(b.bit_bound);
+
+    let flags: Vec<String> = b
+        .flags
+        .iter()
+        .map(|f| {
+            format!(
+                "    {} = static_cast<{u}>(static_cast<uint64_t>(1) << {})",
+                id(&f.name),
+                f.position
+            )
+        })
+        .collect();
+    out.push_str(&format!("enum class {name} : {u} {{\n{}\n}};\n\n", flags.join(",\n")));
+    for op in ["|", "&", "^"] {
+        out.push_str(&format!(
+            "inline constexpr {name} operator{op}({name} a, {name} b) {{\n\
+             \x20   return static_cast<{name}>(static_cast<{u}>(static_cast<{u}>(a) {op} static_cast<{u}>(b)));\n\
+             }}\n\
+             inline {name}& operator{op}=({name}& a, {name} b) {{\n\
+             \x20   a = a {op} b;\n\
+             \x20   return a;\n\
+             }}\n"
+        ));
+    }
+    out.push_str(&format!(
+        "inline constexpr {name} operator~({name} a) {{\n\
+         \x20   return static_cast<{name}>(static_cast<{u}>(~static_cast<{u}>(a)));\n\
+         }}\n\n"
+    ));
+    // Bits outside the declared flags are kept, not rejected, so a peer with more flags interoperates.
+    out.push_str(&format!(
+        "inline bool serialize(Int2DdsCdrWriter& writer, {name} value) {{\n\
+         \x20   return int2dds_cdr_write_{wire}(&writer, static_cast<{u}>(value));\n\
+         }}\n\n\
+         inline bool deserialize(Int2DdsCdrReader& reader, {name}& value) {{\n\
+         \x20   {u} i2d_raw = 0;\n\
+         \x20   if (!int2dds_cdr_read_{wire}(&reader, &i2d_raw)) return false;\n\
+         \x20   value = static_cast<{name}>(i2d_raw);\n\
+         \x20   return true;\n\
+         }}\n\n\
+         inline Int2DdsTypeInfo* make_type_info(const {name}*) {{\n{}    return ti;\n}}\n\n",
+        type_info_rules::bitmask_type_info(b)
+    ));
+}
+
+fn emit_bitset(out: &mut String, open: &mut Vec<String>, b: &ResolvedBitset) {
+    let unmangled = naming::ros2_unmangle(&b.qualified_name);
+    let segments: Vec<&str> = unmangled.split("::").collect();
+    let (scope, _) = segments.split_at(segments.len() - 1);
+    switch_namespace(out, open, scope);
+    let name = id(&b.name);
+    let (wire_t, wire) = uint_for_bits(b.total_bits);
+
+    let mut accessors = String::new();
+    let mut fields = String::new();
+    let mut pack = String::new();
+    let mut unpack = String::new();
+    let mut offset = 0u32;
+    for f in &b.fields {
+        let (t, _) = uint_for_bits(f.bit_width);
+        let (n, m) = (id(&f.name), format!("m_{}", f.name));
+        accessors.push_str(&format!(
+            "    {t} {n}() const {{ return {m}; }}\n\
+             \x20   {t}& {n}() {{ return {m}; }}\n\
+             \x20   void {n}({t} value) {{ {m} = value; }}\n\n"
+        ));
+        fields.push_str(&format!("    {t} {m}{{}};\n"));
+        let mask = if f.bit_width >= 64 { u64::MAX } else { (1u64 << f.bit_width) - 1 };
+        pack.push_str(&format!(
+            "    i2d_packed = static_cast<{wire_t}>(i2d_packed | ((static_cast<{wire_t}>(value.{n}()) & static_cast<{wire_t}>({mask}ull)) << {offset}));\n"
+        ));
+        unpack.push_str(&format!(
+            "    value.{n}(static_cast<{t}>((i2d_packed >> {offset}) & static_cast<{wire_t}>({mask}ull)));\n"
+        ));
+        offset += f.bit_width;
+    }
+    out.push_str(&format!("class {name} {{\npublic:\n{accessors}private:\n{fields}}};\n\n"));
+    // Fields are packed in declaration order from the least significant bit into one integer of
+    // the bitset's total width.
+    out.push_str(&format!(
+        "inline bool serialize(Int2DdsCdrWriter& writer, const {name}& value) {{\n\
+         \x20   {wire_t} i2d_packed = 0;\n\
+         {pack}\
+         \x20   return int2dds_cdr_write_{wire}(&writer, i2d_packed);\n\
+         }}\n\n\
+         inline bool deserialize(Int2DdsCdrReader& reader, {name}& value) {{\n\
+         \x20   {wire_t} i2d_packed = 0;\n\
+         \x20   if (!int2dds_cdr_read_{wire}(&reader, &i2d_packed)) return false;\n\
+         {unpack}\
+         \x20   return true;\n\
+         }}\n\n\
+         inline Int2DdsTypeInfo* make_type_info(const {name}*) {{\n{}    return ti;\n}}\n\n",
+        type_info_rules::bitset_type_info(b)
+    ));
+}
+
 /// The type's TypeObject builder, `make_type_info(const T*)`, in its own namespace so that
 /// nested builders find each other by argument-dependent lookup; returns the matching
 /// `int2dds::TopicTraits` specialization for the caller to place in that namespace.
@@ -739,7 +900,7 @@ fn emit_struct_type_info(
     ));
 
     let path = cpp_type(model, &ResolvedType::Struct(s.name.clone()), scope)?;
-    let keyed = s.members.iter().any(|m| m.is_key);
+    let keyed = all_members(model, s).iter().any(|m| m.is_key);
     Ok(format!(
         "template <>\n\
          struct TopicTraits<{path}> {{\n\
@@ -887,12 +1048,12 @@ fn write_value(
                 .unwrap_or_default();
             format!("{check}{ind}if (!int2dds_cdr_write_string(&writer, {expr}.c_str())) return false;\n")
         }
-        ResolvedType::Enum(_) => format!("{ind}if (!serialize(writer, {expr})) return false;\n"),
+        ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
+            format!("{ind}if (!serialize(writer, {expr})) return false;\n")
+        }
         ResolvedType::Struct(name) => {
             let simple = name.rsplit("::").next().unwrap_or(name);
-            if model.unions.iter().any(|u| u.name == simple)
-                || model.bitsets.iter().any(|b| b.name == simple)
-            {
+            if model.unions.iter().any(|u| u.name == simple) {
                 return Err(format!("type {:?} is not serializable by the C++ backend yet", ty));
             }
             dheader(
@@ -1031,12 +1192,12 @@ fn read_value(
                  {ind}}}\n"
             )
         }
-        ResolvedType::Enum(_) => format!("{ind}if (!deserialize(reader, {lv})) return false;\n"),
+        ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
+            format!("{ind}if (!deserialize(reader, {lv})) return false;\n")
+        }
         ResolvedType::Struct(name) => {
             let simple = name.rsplit("::").next().unwrap_or(name);
-            if model.unions.iter().any(|u| u.name == simple)
-                || model.bitsets.iter().any(|b| b.name == simple)
-            {
+            if model.unions.iter().any(|u| u.name == simple) {
                 return Err(format!("type {:?} is not serializable by the C++ backend yet", ty));
             }
             let body = format!("{ind}if (!deserialize(reader, {lv})) return false;\n");
