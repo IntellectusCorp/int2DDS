@@ -1,9 +1,11 @@
 pub mod c;
+pub(crate) mod cdr_rules;
 pub mod csharp;
 pub mod java;
 pub mod python;
 pub mod rpc;
 pub mod rust;
+pub(crate) mod type_info_rules;
 pub mod xml;
 
 use crate::naming;
