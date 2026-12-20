@@ -101,6 +101,12 @@ fn included_headers(model: &IdlModel) -> std::collections::BTreeSet<String> {
             collect(&m.resolved_type, &mut refs);
         }
     }
+    for u in &model.unions {
+        collect(&u.discriminant_type, &mut refs);
+        for m in u.cases.iter().map(|c| &c.member).chain(u.default_case.iter()) {
+            collect(&m.resolved_type, &mut refs);
+        }
+    }
     for c in &model.constants {
         collect(&c.resolved_type, &mut refs);
     }

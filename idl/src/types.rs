@@ -237,6 +237,7 @@ pub struct ImportedTypes {
     pub structs: Vec<ResolvedStruct>,
     pub enums: Vec<ResolvedEnum>,
     pub bitmasks: Vec<ResolvedBitmask>,
+    pub constants: Vec<ResolvedConst>,
     pub modules: HashMap<String, String>,
 }
 

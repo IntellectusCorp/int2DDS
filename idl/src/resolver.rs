@@ -74,6 +74,8 @@ pub fn resolve_scoped(root: &[Definition], all: Vec<Definition>) -> Result<IdlMo
         model.enums.iter().filter(|e| !keep.contains(&e.qualified_name)).cloned().collect();
     model.imported.bitmasks =
         model.bitmasks.iter().filter(|b| !keep.contains(&b.qualified_name)).cloned().collect();
+    model.imported.constants =
+        model.constants.iter().filter(|c| !keep.contains(&c.qualified_name)).cloned().collect();
     model.retain_qualified(&keep);
     Ok(model)
 }

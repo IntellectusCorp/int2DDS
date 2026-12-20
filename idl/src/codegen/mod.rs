@@ -174,11 +174,16 @@ pub(crate) fn union_label_value(model: &IdlModel, label: &ResolvedUnionLabel) ->
                 .find(|v| v.name == simple)
                 .map(|v| i64::from(v.value));
             literal.or_else(|| {
-                model.constants.iter().find(|c| c.name == simple).and_then(|c| match c.value {
-                    ConstValue::Int(v) => Some(v),
-                    ConstValue::Bool(b) => Some(i64::from(b)),
-                    _ => None,
-                })
+                model
+                    .constants
+                    .iter()
+                    .chain(model.imported.constants.iter())
+                    .find(|c| c.name == simple)
+                    .and_then(|c| match c.value {
+                        ConstValue::Int(v) => Some(v),
+                        ConstValue::Bool(b) => Some(i64::from(b)),
+                        _ => None,
+                    })
             })
         }
     }

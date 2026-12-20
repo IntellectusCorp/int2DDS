@@ -603,6 +603,48 @@ fn included_idl_headers_are_included() {
 }
 
 #[test]
+fn union_uses_included_constants_and_types() {
+    let dir = TempDir::new("union_include");
+    fs::write(
+        dir.0.join("common.idl"),
+        "const long KIND_A = 7;\nmodule geo { struct Point { double x; double y; }; };\n",
+    )
+    .unwrap();
+    let shape = dir.0.join("shape.idl");
+    fs::write(
+        &shape,
+        "#include \"common.idl\"\nmodule app { union Shape switch (long) { case KIND_A: long a; \
+         case 2: geo::Point p; }; };\n",
+    )
+    .unwrap();
+
+    let header_of = |file: &Path| {
+        let (all_src, missing) = preprocess::load_with_includes(file, &[]).unwrap();
+        assert!(missing.is_empty(), "unresolved includes: {:?}", missing);
+        let all = parser::parse_idl(&all_src).unwrap();
+        let root = parser::parse_idl(&fs::read_to_string(file).unwrap()).unwrap();
+        let mut model = resolver::resolve_scoped(&root, all).unwrap();
+        for name in ["geo::Point", "Point", "KIND_A"] {
+            model.imported.modules.insert(name.to_string(), "common".to_string());
+        }
+        codegen::cpp::generate(&model, file.file_name().unwrap().to_str().unwrap())
+    };
+    let common = header_of(&dir.0.join("common.idl")).unwrap();
+    let header = header_of(&shape).expect("label from an included constant resolves");
+    assert_eq!(header.matches("#include \"common.hpp\"").count(), 1, "{}", header);
+    assert!(header.contains("int2dds_type_info_add_union_label(ti, \"A\", 7);"), "{}", header);
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped compiling: no C++ compiler found");
+        return;
+    };
+    fs::write(dir.0.join("common.hpp"), common).unwrap();
+    fs::write(dir.0.join("shape.hpp"), header).unwrap();
+    fs::write(dir.0.join("shape.cpp"), "#include \"shape.hpp\"\n").unwrap();
+    compile(&cxx, &dir.0, "shape.cpp", None, &["-std=c++14"]).expect("shape.hpp compiles");
+}
+
+#[test]
 fn cpp_keywords_are_escaped() {
     let idl = r#"
 module namespace {
