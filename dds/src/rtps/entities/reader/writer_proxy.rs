@@ -265,6 +265,9 @@ impl WriterProxy {
     }
 
     pub(crate) fn flush_buffered_changes(&mut self) -> Vec<Arc<CacheChange>> {
+        // DATA or the first heartbeat can close a hole before a previously recorded GAP.
+        // Walk only the settled prefix, then release its buffered samples in order.
+        self.advance_expected_sn_over_settled();
         let mut flushed_changes = Vec::new();
 
         while let Some(change) = self.buffered_change.first() {
@@ -343,6 +346,9 @@ impl WriterProxy {
         now: Instant,
         interval: std::time::Duration,
     ) -> bool {
+        if !change.is_relevant {
+            return false;
+        }
         let Some(info) = change.fragment_info.as_ref().filter(|info| !info.is_complete) else {
             return false;
         };
@@ -422,6 +428,9 @@ impl WriterProxy {
     /// Records how far the writer says it has fragmented `seq_num`, which is all the reader has
     /// when every DATA_FRAG of the sample was lost. A total the DATA_FRAGs settled wins.
     pub(crate) fn seed_fragment_total(&mut self, seq_num: SequenceNumber, last_fragment_num: u32) {
+        if self.is_closed(seq_num) {
+            return;
+        }
         let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
             sequence_number: seq_num,
             status: ChangeFromWriterStatusKind::Received,
@@ -534,6 +543,15 @@ impl WriterProxy {
             .unwrap_or(SequenceNumber::UNKNOWN)
     }
 
+    pub(crate) fn process_gap(&mut self, changes: Vec<SequenceNumber>) -> Vec<Arc<CacheChange>> {
+        for sn in changes {
+            if sn >= self.expected_sn {
+                self.irrelevant_change_set(sn);
+            }
+        }
+        self.flush_buffered_changes()
+    }
+
     pub(crate) fn irrelevant_change_set(&mut self, a_seq_num: SequenceNumber) {
         let change = self.changes_from_writer.entry(a_seq_num).or_insert(ChangeFromWriter {
             sequence_number: a_seq_num,
@@ -543,8 +561,14 @@ impl WriterProxy {
             last_acknack: None,
         });
 
+        let was_incomplete = Self::is_incomplete_fragmented(change);
+
         change.status = ChangeFromWriterStatusKind::Received;
         change.is_relevant = false;
+        // The writer owes nothing for this sample, so fragments that had arrived are not owed
+        // the rest: no NACK_FRAG for it and nothing left to hold the cursor or the base.
+        change.fragment_info = None;
+        self.incomplete_fragmented -= was_incomplete as usize;
     }
 
     pub(crate) fn lost_changes_update(&mut self, first_available_seq_num: SequenceNumber) {
@@ -660,14 +684,21 @@ impl WriterProxy {
         missing
     }
 
-    /// Update change state to Received when Data submessage is received
+    /// Update change state to Received when Data submessage is received. Returns `false`, and
+    /// changes nothing, when a GAP has closed `seq_num`.
     pub(crate) fn mark_change_received(
         &mut self,
         seq_num: SequenceNumber,
         fragment_info: Option<FragmentInfo>,
-    ) {
+    ) -> bool {
         match self.changes_from_writer.entry(seq_num) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
+                // A GAP closed this number: new input changes nothing while the entry exists.
+                // The entry was fetched for the mark anyway, so the in-order path pays no
+                // second lookup.
+                if !entry.get().is_relevant {
+                    return false;
+                }
                 entry.get_mut().status = ChangeFromWriterStatusKind::Received;
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -681,6 +712,14 @@ impl WriterProxy {
                 self.incomplete_fragmented += Self::is_incomplete_fragmented(change) as usize;
             }
         }
+        true
+    }
+
+    /// Whether a GAP has declared `seq_num` irrelevant and its ledger entry still exists. Such a
+    /// number takes no new input from this writer: DATA, fragments and fragment announcements
+    /// for it are ignored.
+    pub(crate) fn is_closed(&self, seq_num: SequenceNumber) -> bool {
+        self.changes_from_writer.get(&seq_num).is_some_and(|change| !change.is_relevant)
     }
 
     pub(crate) fn remove_change_from_writer_by_sn(&mut self, seq_num: SequenceNumber) {
@@ -692,7 +731,7 @@ impl WriterProxy {
     /// The `readerSNState.base` an ACKNACK for this writer must carry: the lowest sequence
     /// number the reader has neither received nor been told is irrelevant.
     ///
-    /// RTPS 2.5 8.3.7.1.1 reads `base - 1` as a positive acknowledgement of everything below it,
+    /// RTPS 2.5 8.3.8.1.2 reads `base - 1` as a positive acknowledgement of everything below it,
     /// and a writer acts on that by dropping those changes. So this is derived from the receive
     /// ledger and nothing else -- never from `expected_sn`, which is a delivery cursor that
     /// several paths advance for reasons unrelated to what arrived.
@@ -728,13 +767,14 @@ impl WriterProxy {
         self.first_unsettled_from(*first_seq_num)
     }
 
-    /// Whether the writer owes nothing more for `change`: it arrived whole, or the writer declared
-    /// it removed. A change stamped `Received` on its first fragment is not settled until the rest
-    /// arrive.
+    /// Whether the writer owes nothing more for `change`: it arrived whole, it was declared
+    /// irrelevant by a GAP, or the writer declared it removed. A change stamped `Received` on its
+    /// first fragment is not settled until the rest arrive.
     fn is_settled(change: &ChangeFromWriter) -> bool {
         match change.status {
             ChangeFromWriterStatusKind::Received => {
-                change.fragment_info.as_ref().map(|info| info.is_complete).unwrap_or(true)
+                !change.is_relevant
+                    || change.fragment_info.as_ref().map(|info| info.is_complete).unwrap_or(true)
             }
             ChangeFromWriterStatusKind::NotAvailable(NotAvailable::Removed) => true,
             _ => false,
@@ -760,6 +800,9 @@ impl WriterProxy {
         total_fragments: u32,
         received: impl IntoIterator<Item = u32>,
     ) {
+        if self.is_closed(seq_num) {
+            return;
+        }
         let was_incomplete =
             self.changes_from_writer.get(&seq_num).is_some_and(Self::is_incomplete_fragmented);
         let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
@@ -1028,6 +1071,144 @@ mod tests {
             SequenceNumber::new(0, 1),
             "the sample is short of fragments, so it has not been received"
         );
+    }
+
+    /// A GAP says the writer owes nothing for a sequence number, whatever fragments of it had
+    /// already arrived. The cursor and the ACKNACK base must pass it, and the sample buffered
+    /// behind it must come out.
+    #[test]
+    fn a_gap_for_a_partly_received_fragmented_sample_settles_it() {
+        let mut proxy = empty_writer_proxy();
+        let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        proxy.set_expected_sn(one);
+        proxy.mark_frag_received(one, 4, [1]);
+        // DATA 2 arrives out of order: the ledger records it and the change waits in the buffer.
+        proxy.mark_change_received(SequenceNumber::from_i64(2), None);
+        proxy.add_buffered_change(buffered_change(2));
+
+        let released = proxy.process_gap(vec![one]);
+
+        assert_eq!(
+            released.iter().map(|c| c.sequence_number().to_i64()).collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(proxy.expected_sn(), three);
+        assert_eq!(proxy.calculate_bitmap_base(), three);
+        assert!(!proxy.still_missing_fragments(one), "nothing is owed for a gapped sample");
+        assert!(proxy.get_ascending_missing_fn_list(one).is_empty());
+    }
+
+    /// A retained GAP entry refuses a late HEARTBEAT_FRAG and keeps the ACKNACK base
+    /// past the closed sample. The case after the entry has been pruned is separate; see the ignored tests below.
+    #[test]
+    fn a_fragment_total_seeded_after_a_gap_does_not_unsettle_the_sample() {
+        let mut proxy = empty_writer_proxy();
+        let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        proxy.set_expected_sn(one);
+        proxy.process_gap(vec![one]);
+
+        proxy.seed_fragment_total(one, 4);
+
+        assert_eq!(proxy.calculate_bitmap_base(), two);
+    }
+
+    /// A number a GAP closed takes no new input while its ledger entry exists. Whole DATA is
+    /// refused before it is marked, so it can neither be queued nor change the entry.
+    #[test]
+    fn data_for_a_closed_sequence_number_is_refused() {
+        let mut proxy = empty_writer_proxy();
+        let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        proxy.set_expected_sn(one);
+        proxy.process_heartbeat(one, two);
+        proxy.process_gap(vec![two]);
+
+        assert!(!proxy.mark_change_received(two, None), "2 is closed");
+        assert!(proxy.mark_change_received(one, None), "1 is still open");
+        assert_eq!(proxy.received_change_is_relevant(two), Some(false));
+    }
+
+    /// Fragments of a closed number are not recorded, whatever announced or carried them.
+    #[test]
+    fn fragments_of_a_closed_sequence_number_are_not_recorded() {
+        let mut proxy = empty_writer_proxy();
+        let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        proxy.set_expected_sn(one);
+        proxy.process_heartbeat(one, two);
+        proxy.process_gap(vec![two]);
+
+        proxy.mark_frag_received(two, 4, [1, 2]);
+        proxy.seed_fragment_total(two, 4);
+
+        assert!(!proxy.still_missing_fragments(two));
+        assert!(proxy.get_ascending_missing_fn_list(two).is_empty());
+        let now = Instant::now();
+        assert!(proxy.take_nackfrag_due(two, now, std::time::Duration::ZERO).is_empty());
+    }
+
+    /// A nonempty HEARTBEAT covering 1 records the hole before computing the base.
+    /// An empty range such as 1..0 leaves the hole unrecorded.
+    #[test]
+    fn a_heartbeat_naming_the_hole_below_a_gapped_number_keeps_the_base_at_the_hole() {
+        let mut proxy = empty_writer_proxy();
+        let (one, two, three) =
+            (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2), SequenceNumber::from_i64(3));
+        proxy.set_expected_sn(one);
+        proxy.process_gap(vec![two]);
+
+        let (base, missing) = proxy.process_heartbeat(one, three);
+
+        assert_eq!(base, one);
+        assert_eq!(missing, vec![one, three]);
+    }
+
+    /// A delayed empty-history announcement says nothing about receipt of sample 1.
+    #[test]
+    #[ignore = "known difference from DDSI-RTPS 2.5 8.3.8.6: an empty HEARTBEAT is accepted and its ACKNACK can acknowledge a hole below a GAP"]
+    fn empty_heartbeat_keeps_the_ack_base_below_a_later_gap() {
+        let mut proxy = empty_writer_proxy();
+        let one = SequenceNumber::INIT;
+        proxy.set_expected_sn(one);
+        proxy.process_gap(vec![one.next()]);
+
+        let (base, _) = proxy.process_heartbeat(one, SequenceNumber::ZERO);
+
+        assert_eq!(proxy.expected_sn(), one);
+        assert_eq!(base, one);
+    }
+
+    /// Once a closed entry is pruned nothing remembers the GAP, so a
+    /// late HEARTBEAT_FRAG creates a relevant entry again and the base moves backwards.
+    #[test]
+    #[ignore = "known difference from DDSI-RTPS 2.5 8.3.8.1: after a gapped entry is pruned, a late HEARTBEAT_FRAG creates an entry for a sample below the cursor again"]
+    fn a_late_heartbeat_frag_does_not_move_the_base_back_after_pruning() {
+        let mut proxy = empty_writer_proxy();
+        let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        proxy.set_expected_sn(one);
+        proxy.mark_frag_received(one, 4, [1]);
+        proxy.process_gap(vec![one]);
+        proxy.process_heartbeat(three, three);
+        assert_eq!(proxy.calculate_bitmap_base(), three);
+
+        proxy.seed_fragment_total(one, 4);
+
+        assert_eq!(proxy.calculate_bitmap_base(), three, "1 was acknowledged and must stay so");
+    }
+
+    /// The same late announcement makes the reader ask for the
+    /// fragments of a sample that was gapped and then pruned.
+    #[test]
+    #[ignore = "known difference from DDSI-RTPS 2.5 8.3.8.1: fragments are requested for a sample that was gapped and then pruned"]
+    fn no_fragments_are_requested_for_a_gapped_and_pruned_sample() {
+        let mut proxy = empty_writer_proxy();
+        let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        proxy.set_expected_sn(one);
+        proxy.mark_frag_received(one, 4, [1]);
+        proxy.process_gap(vec![one]);
+        proxy.process_heartbeat(three, three);
+
+        proxy.seed_fragment_total(one, 4);
+
+        assert!(!proxy.still_missing_fragments(one));
     }
 
     /// Once the last fragment lands the sample really is received and must stop holding the base.

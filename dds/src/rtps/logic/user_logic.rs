@@ -2402,8 +2402,11 @@ impl UserLogic {
                     }
                 };
 
-                // Mark the corresponding sequence number as Received
-                writer_proxy.mark_change_received(sequence_number, fragment_info);
+                // Mark the corresponding sequence number as Received. A number a GAP closed
+                // takes no new input: the sample is neither queued nor delivered.
+                if !writer_proxy.mark_change_received(sequence_number, fragment_info) {
+                    return Ok(());
+                }
 
                 // Deliver change if sequence number is in order
                 if change.sequence_number() == writer_proxy.expected_sn() {
@@ -3254,6 +3257,27 @@ impl UserLogic {
         Ok(())
     }
 
+    /// Whether a GAP has closed `seq_num` for this reader and writer: the reader's ledger holds
+    /// an irrelevant entry for it. Takes the matched-writers guard, so no fragment buffer is held
+    /// by the caller.
+    fn reader_closed(
+        reader: &Arc<dyn Reader + Send + Sync>,
+        remote_writer_guid: Guid,
+        seq_num: SequenceNumber,
+    ) -> bool {
+        let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() else {
+            return false;
+        };
+        let writer_proxies = stateful_reader.writer_proxies();
+        let Ok(matched_writers) = writer_proxies.lock() else {
+            return false;
+        };
+        matched_writers
+            .iter()
+            .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
+            .is_some_and(|proxy| proxy.is_closed(seq_num))
+    }
+
     /// Undo this reader's fragment arrival record for one sample. Used wherever
     /// `handle_datafrag_message` bails between `mark_frag_received` reporting a sample whole and
     /// actually delivering it, so the ledger does not outlive the buffer that would have done so.
@@ -3882,6 +3906,10 @@ impl UnicastMessageProcessor for UserLogic {
                 let mut buffer = match self.fragment_buffers.get_mut(&key) {
                     Some(buffer) => buffer,
                     None => {
+                        // A number a GAP closed takes no fragments: no buffer is opened for it.
+                        if Self::reader_closed(reader, remote_writer_guid, data_frag.writer_sn) {
+                            continue;
+                        }
                         let footprint = self.fragment_sample_footprint(
                             remote_writer_guid,
                             data_frag.reader_id,
@@ -4188,8 +4216,6 @@ impl UnicastMessageProcessor for UserLogic {
                 // Same rule as the DATA and HEARTBEAT paths: the batch is decided under the
                 // guard and delivered after it, because delivery ends in the user's listener
                 // and that listener may re-lock this mutex.
-                let mut pending_delivery: Vec<Arc<CacheChange>> = Vec::new();
-
                 let writer_proxies_arc = stateful_reader.writer_proxies();
                 let mut writer_proxies = writer_proxies_arc.lock().map_err(|_| {
                     RtpsError::new(
@@ -4214,19 +4240,35 @@ impl UnicastMessageProcessor for UserLogic {
 
                 irrelevant_changes.extend(gap.gap_list.extract_numbers().iter());
 
-                // Flush buffered changes if expected_sn is affected.
-                if let Some(last) = irrelevant_changes.last() {
-                    if last >= &writer_proxy.expected_sn() {
-                        writer_proxy.set_expected_sn(SequenceNumber::from_i64(last.to_i64() + 1));
-                        pending_delivery = writer_proxy.flush_buffered_changes();
-                    }
-                }
-
-                for seq_num in irrelevant_changes {
-                    writer_proxy.irrelevant_change_set(seq_num);
-                }
+                let pending_delivery = writer_proxy.process_gap(irrelevant_changes);
 
                 drop(writer_proxies);
+
+                // A sample this GAP closed owes nothing more, so its partly assembled copy goes
+                // too instead of waiting for the eviction limit or the writer's unmatch. Only
+                // numbers that are closed now qualify: one the cursor had already passed, with
+                // no irrelevant entry, keeps its buffer, and repeating a GAP changes nothing.
+                if !self.fragment_buffers.is_empty() {
+                    let reader_id = reader.guid().entity_id();
+                    let (start, base) = (gap.gap_start, gap.gap_list.bitmap_base());
+                    let listed = gap.gap_list.extract_numbers();
+                    let in_gap =
+                        |sn: SequenceNumber| (start <= sn && sn < base) || listed.contains(&sn);
+                    let candidates: Vec<SequenceNumber> = self
+                        .fragment_buffers
+                        .iter()
+                        .filter(|entry| {
+                            let key = entry.key();
+                            key.0 == remote_writer_guid && key.1 == reader_id && in_gap(key.2)
+                        })
+                        .map(|entry| entry.key().2)
+                        .collect();
+                    for sn in candidates {
+                        if Self::reader_closed(&reader, remote_writer_guid, sn) {
+                            self.remove_fragment_buffer(&(remote_writer_guid, reader_id, sn));
+                        }
+                    }
+                }
                 if !pending_delivery.is_empty() {
                     self.add_change_to_reader_cache_and_notify(stateful_reader, pending_delivery)?;
                 }
@@ -7888,10 +7930,22 @@ mod tests {
             }])
             .expect("the preemptive ACKNACK is sent");
 
+        let acknacks = recorded_acknacks(&payloads, participant.guid().prefix());
+        assert_eq!(acknacks.len(), 1, "exactly one preemptive ACKNACK goes out");
+        let (bitmap_base, num_bits, final_flag) = acknacks[0];
+        assert!(bitmap_base >= 1, "bitmapBase {bitmap_base} is not a valid sequence number set");
+        assert_eq!(num_bits, 0, "a preemptive ACKNACK asks for nothing");
+        assert!(!final_flag, "the missing final flag is what marks it preemptive");
+    }
+
+    fn recorded_acknacks(
+        payloads: &Mutex<Vec<Vec<u8>>>,
+        local_prefix: GuidPrefix,
+    ) -> Vec<(i64, u32, bool)> {
         let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
         let mut acknacks = Vec::new();
         for payload in payloads.lock().unwrap().iter() {
-            let mut receiver = MessageReceiver::new(participant.guid().prefix(), &from_addr);
+            let mut receiver = MessageReceiver::new(local_prefix, &from_addr);
             let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
             for submessage in &message.submessages {
                 if let crate::rtps::messages::submessage_body::SubmessageBody::AckNack(acknack) =
@@ -7906,11 +7960,7 @@ mod tests {
             }
         }
 
-        assert_eq!(acknacks.len(), 1, "exactly one preemptive ACKNACK goes out");
-        let (bitmap_base, num_bits, final_flag) = acknacks[0];
-        assert!(bitmap_base >= 1, "bitmapBase {bitmap_base} is not a valid sequence number set");
-        assert_eq!(num_bits, 0, "a preemptive ACKNACK asks for nothing");
-        assert!(!final_flag, "the missing final flag is what marks it preemptive");
+        acknacks
     }
 
     /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.
@@ -7952,6 +8002,283 @@ mod tests {
         user_logic
             .handle_heartbeat_message(&rtps_header, &submessage_header, &heartbeat)
             .expect("heartbeat handling must not error");
+    }
+
+    fn gap_for(logic: &mut UserLogic, writer: Guid, sn: SequenceNumber) {
+        let gap = Gap::new(
+            EntityId::UNKNOWN,
+            writer.entity_id(),
+            sn,
+            SequenceNumberSet::new_empty_with_base(sn.next()),
+            None,
+            None,
+        );
+        logic.handle_gap_message(&Header::new(writer.prefix()), &gap).unwrap();
+    }
+
+    fn delivery_cursor(reader: &StatefulReader) -> SequenceNumber {
+        reader.writer_proxies().lock().unwrap()[0].expected_sn()
+    }
+
+    #[test]
+    fn gap_cursor_waits_for_an_earlier_missing_change() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        heartbeat_for(&mut logic, writer, reader.guid().entity_id(), 1, 2, 1);
+        gap_for(&mut logic, writer, one.next());
+        assert_eq!(delivery_cursor(&reader), one);
+
+        feed_data(&mut logic, participant.guid().prefix(), writer, 1, ParameterList::default());
+        assert!(held_sample(&reader, writer, one).is_some());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+    }
+
+    #[test]
+    fn gap_cursor_releases_the_buffered_successor() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        feed_data(&mut logic, participant.guid().prefix(), writer, 2, ParameterList::default());
+        assert!(held_sample(&reader, writer, one.next()).is_none());
+
+        gap_for(&mut logic, writer, one);
+        assert!(held_sample(&reader, writer, one.next()).is_some());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+    }
+
+    #[test]
+    fn gap_cursor_ignores_a_gap_below_the_cursor() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        feed_data(&mut logic, participant.guid().prefix(), writer, 1, ParameterList::default());
+        gap_for(&mut logic, writer, one);
+        assert_eq!(delivery_cursor(&reader), one.next());
+        assert!(held_sample(&reader, writer, one).is_some());
+        assert_eq!(
+            reader.writer_proxies().lock().unwrap()[0].received_change_is_relevant(one),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn gap_cursor_waits_for_the_first_heartbeat_before_releasing_data() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        reader.writer_proxies().lock().unwrap()[0].set_expected_sn(SequenceNumber::UNKNOWN);
+        gap_for(&mut logic, writer, one);
+        feed_data(&mut logic, participant.guid().prefix(), writer, 2, ParameterList::default());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::UNKNOWN);
+        assert!(held_sample(&reader, writer, one.next()).is_none());
+
+        heartbeat_for(&mut logic, writer, reader.guid().entity_id(), 1, 2, 1);
+        assert!(held_sample(&reader, writer, one.next()).is_some());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+    }
+
+    #[test]
+    fn gap_cursor_stops_at_an_incomplete_fragmented_change() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        feed_fragment(
+            &mut logic,
+            participant.guid().prefix(),
+            writer,
+            one,
+            reader.guid().entity_id(),
+            1,
+            1,
+            vec![1; 4],
+        );
+        assert_eq!(ledger_missing(&reader, writer, one), vec![2, 3, 4]);
+        gap_for(&mut logic, writer, one.next());
+        assert_eq!(delivery_cursor(&reader), one);
+        assert!(held_sample(&reader, writer, one).is_none());
+    }
+
+    #[test]
+    fn gap_cursor_passes_a_partly_received_fragmented_change() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let reader_id = reader.guid().entity_id();
+        feed_fragment(
+            &mut logic,
+            participant.guid().prefix(),
+            writer,
+            one,
+            reader_id,
+            1,
+            1,
+            vec![1; 4],
+        );
+        feed_data(&mut logic, participant.guid().prefix(), writer, 2, ParameterList::default());
+        assert!(held_sample(&reader, writer, one.next()).is_none());
+        assert!(logic.fragment_buffers.contains_key(&(writer, reader_id, one)));
+
+        gap_for(&mut logic, writer, one);
+
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+        assert!(held_sample(&reader, writer, one.next()).is_some());
+        assert_eq!(
+            reader.writer_proxies().lock().unwrap()[0].calculate_bitmap_base(),
+            SequenceNumber::from_i64(3)
+        );
+        assert!(ledger_missing(&reader, writer, one).is_empty());
+        assert!(
+            !logic.fragment_buffers.contains_key(&(writer, reader_id, one)),
+            "the partial reassembly buffer of a gapped sample is released"
+        );
+        assert_eq!(logic.fragment_buffer_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    fn heartbeat_frag_for(
+        logic: &mut UserLogic,
+        writer: Guid,
+        reader_id: EntityId,
+        sn: SequenceNumber,
+        last_fragment: u32,
+        count: u32,
+    ) {
+        let heartbeat_frag = HeartbeatFrag {
+            reader_id,
+            writer_id: writer.entity_id(),
+            writer_sn: sn,
+            last_fragment_num: last_fragment,
+            count,
+        };
+        logic
+            .handle_heartbeatfrag_message(&Header::new(writer.prefix()), &heartbeat_frag)
+            .expect("heartbeat_frag handling must not error");
+    }
+
+    fn ack_base(reader: &StatefulReader) -> SequenceNumber {
+        reader.writer_proxies().lock().unwrap()[0].calculate_bitmap_base()
+    }
+
+    // A number a GAP has declared irrelevant is closed while its ledger entry exists. Fragments
+    // 1 of 4 of both 1 and 2 arrive, a GAP closes 2, and all four fragments of 2 are replayed
+    // behind the hole at 1. Completing 1 must not bring 2 along.
+    #[test]
+    fn late_fragments_of_a_gapped_number_behind_a_hole_are_ignored() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let (prefix, reader_id, two) =
+            (participant.guid().prefix(), reader.guid().entity_id(), one.next());
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 1, 1, vec![1; 4]);
+        feed_fragment(&mut logic, prefix, writer, two, reader_id, 1, 1, vec![2; 4]);
+        gap_for(&mut logic, writer, two);
+        assert!(!logic.fragment_buffers.contains_key(&(writer, reader_id, two)));
+
+        feed_fragment(&mut logic, prefix, writer, two, reader_id, 1, 4, vec![2; 16]);
+
+        assert!(!logic.fragment_buffers.contains_key(&(writer, reader_id, two)));
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 2, 3, vec![1; 12]);
+        assert!(held_sample(&reader, writer, one).is_some());
+        assert!(held_sample(&reader, writer, two).is_none());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+        assert_eq!(ack_base(&reader), SequenceNumber::from_i64(3));
+        assert_eq!(logic.fragment_buffer_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    // Whole DATA for a closed number behind a hole is dropped before it is queued.
+    #[test]
+    fn late_data_for_a_gapped_number_behind_a_hole_is_dropped() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let (prefix, two) = (participant.guid().prefix(), one.next());
+        heartbeat_for(&mut logic, writer, reader.guid().entity_id(), 1, 2, 1);
+        gap_for(&mut logic, writer, two);
+
+        feed_data(&mut logic, prefix, writer, 2, ParameterList::default());
+        assert!(held_sample(&reader, writer, two).is_none());
+        assert_eq!(delivery_cursor(&reader), one);
+
+        feed_data(&mut logic, prefix, writer, 1, ParameterList::default());
+        assert!(held_sample(&reader, writer, one).is_some());
+        assert!(held_sample(&reader, writer, two).is_none());
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+    }
+
+    // After fragment 1 of 4 and a GAP, neither a further fragment nor a HEARTBEAT_FRAG reopens
+    // the sample: no buffer, no fragment receipt, nothing left to request.
+    #[test]
+    fn a_late_fragment_or_heartbeat_frag_for_a_gapped_number_reopens_nothing() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let (prefix, reader_id) = (participant.guid().prefix(), reader.guid().entity_id());
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 1, 1, vec![1; 4]);
+        gap_for(&mut logic, writer, one);
+
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 2, 1, vec![1; 4]);
+        heartbeat_frag_for(&mut logic, writer, reader_id, one, 4, 1);
+
+        assert!(!logic.fragment_buffers.contains_key(&(writer, reader_id, one)));
+        assert_eq!(logic.fragment_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert!(ledger_missing(&reader, writer, one).is_empty());
+        assert!(!reader.writer_proxies().lock().unwrap()[0].still_missing_fragments(one));
+    }
+
+    // A GAP clears the buffer and the receipts of a number together, so repeating it, with a
+    // fragment in between, leaves the ledger and the buffers agreeing.
+    #[test]
+    fn a_repeated_gap_leaves_the_buffer_and_the_receipts_in_step() {
+        let (participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let (prefix, reader_id) = (participant.guid().prefix(), reader.guid().entity_id());
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 1, 1, vec![1; 4]);
+        feed_data(&mut logic, prefix, writer, 2, ParameterList::default());
+        gap_for(&mut logic, writer, one);
+        feed_fragment(&mut logic, prefix, writer, one, reader_id, 2, 1, vec![1; 4]);
+
+        gap_for(&mut logic, writer, one);
+
+        assert!(ledger_missing(&reader, writer, one).is_empty());
+        assert!(!logic.fragment_buffers.contains_key(&(writer, reader_id, one)));
+        assert_eq!(logic.fragment_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(3));
+        assert_eq!(ack_base(&reader), SequenceNumber::from_i64(3));
+    }
+
+    // The nonempty HEARTBEAT records 1 as missing before the reply is prepared.
+    // An empty HEARTBEAT leaves 1 absent from the ledger.
+    #[test]
+    fn the_acknack_after_a_gap_above_the_cursor_acknowledges_nothing_unreceived() {
+        let (_participant, mut logic, reader, _, writer, one) =
+            two_readers_matched_to_one_fragmented_writer();
+        let reader_id = reader.guid().entity_id();
+        gap_for(&mut logic, writer, one.next());
+        heartbeat_for(&mut logic, writer, reader_id, 1, 2, 1);
+
+        let (request, _) = logic
+            .prepare_acknack(&PendingAckNack {
+                reader_id,
+                remote_writer_guid: writer,
+                final_flag: false,
+                is_preemptive: false,
+            })
+            .expect("the reply is prepared")
+            .expect("sample 1 is owed, so a reply is due");
+
+        assert_eq!(request.bitmap_base, one);
+        assert_eq!(request.missing_changes, vec![one]);
+    }
+
+    /// The writer sent HEARTBEAT(1,0) before writing 1 and 2. GAP(2) overtakes it.
+    #[test]
+    #[ignore = "known difference from DDSI-RTPS 2.5 8.3.8.6: an empty HEARTBEAT can put base 3 on the wire while 1 is owed"]
+    fn empty_heartbeat_does_not_acknowledge_a_hole_below_a_gap_on_the_wire() {
+        let qos = ReaderReliabilityExtensionQosPolicy {
+            heartbeat_response_delay: DcpsDuration::from_millis(0),
+            ..ReaderReliabilityExtensionQosPolicy::DEFAULT
+        };
+        let (participant, mut logic, reader, writer, one, _, payloads) =
+            reader_recording_nack_frags(qos);
+        reader.writer_proxies().lock().unwrap()[0].set_expected_sn(SequenceNumber::UNKNOWN);
+        gap_for(&mut logic, writer, one.next());
+        heartbeat_for(&mut logic, writer, reader.guid().entity_id(), 1, 0, 1);
+
+        let replies = recorded_acknacks(&payloads, participant.guid().prefix());
+        assert_eq!(delivery_cursor(&reader), one);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, one.to_i64());
     }
 
     fn wait_for_nack_frags(payloads: &Mutex<Vec<Vec<u8>>>, prefix: GuidPrefix, n: usize) {
