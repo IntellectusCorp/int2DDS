@@ -459,6 +459,7 @@ fn emit_struct(
             m.resolved_type,
             ResolvedType::Bool
                 | ResolvedType::Char
+                | ResolvedType::WChar
                 | ResolvedType::I8
                 | ResolvedType::U8
                 | ResolvedType::UInt8
@@ -751,7 +752,7 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
             | ResolvedType::UInt8
             | ResolvedType::I8
             | ResolvedType::Char => Some(1),
-            ResolvedType::I16 | ResolvedType::U16 => Some(2),
+            ResolvedType::I16 | ResolvedType::U16 | ResolvedType::WChar => Some(2),
             ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 | ResolvedType::Enum(_) => {
                 Some(4)
             }
@@ -766,6 +767,7 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
     }
     match ty {
         ResolvedType::String { .. } => Some((format!("4u + {expr}.size() + 1u"), None)),
+        ResolvedType::WString { .. } => Some((format!("4u + {expr}.size() * 2u"), None)),
         ResolvedType::Sequence { element, .. } => {
             let e = fixed(element)?;
             let lc = match **element {
@@ -908,6 +910,7 @@ fn emit_union(
             b.idl.resolved_type,
             ResolvedType::Bool
                 | ResolvedType::Char
+                | ResolvedType::WChar
                 | ResolvedType::I8
                 | ResolvedType::U8
                 | ResolvedType::UInt8
@@ -1441,6 +1444,18 @@ fn write_value(
                 .unwrap_or_default();
             format!("{check}{ind}if (!int2dds_cdr_write_string(&writer, {expr}.c_str())) return false;\n")
         }
+        ResolvedType::WChar => format!(
+            "{ind}if (!int2dds_cdr_write_u16(&writer, static_cast<uint16_t>({expr}))) return false;\n"
+        ),
+        // The length counts bytes and no terminator follows.
+        ResolvedType::WString { bound } => {
+            let limit = bound.map_or("UINT32_MAX / 2".to_string(), |b| b.to_string());
+            format!(
+                "{ind}if ({expr}.size() > {limit}) return false;\n\
+                 {ind}if (!int2dds_cdr_write_u32(&writer, static_cast<uint32_t>({expr}.size() * 2))) return false;\n\
+                 {ind}if (!int2dds_cdr_write_prim_array(&writer, {expr}.data(), {expr}.size(), 2)) return false;\n"
+            )
+        }
         ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
             format!("{ind}if (!serialize(writer, {expr})) return false;\n")
         }
@@ -1514,7 +1529,6 @@ fn write_value(
             };
             format!("{ind}{{\n{inner}const auto& i2d_v{d} = {expr};\n{check}{framed}{ind}}}\n")
         }
-        _ => return Err(format!("type {:?} is not serializable by the C++ backend yet", ty)),
     })
 }
 
@@ -1576,6 +1590,28 @@ fn read_value(
                  {inner}if (!int2dds_cdr_read_string(&reader, &i2d_str{d}, &i2d_len{d})) return false;\n\
                  {check}\
                  {inner}{lv}.assign(i2d_str{d}, i2d_len{d});\n\
+                 {ind}}}\n"
+            )
+        }
+        ResolvedType::WChar => format!(
+            "{ind}{{\n\
+             {inner}uint16_t i2d_wc{d} = 0;\n\
+             {inner}if (!int2dds_cdr_read_u16(&reader, &i2d_wc{d})) return false;\n\
+             {inner}{lv} = static_cast<char16_t>(i2d_wc{d});\n\
+             {ind}}}\n"
+        ),
+        ResolvedType::WString { bound } => {
+            let check = bound
+                .map(|b| format!("{inner}if (i2d_wb{d} / 2 > {b}) return false;\n"))
+                .unwrap_or_default();
+            format!(
+                "{ind}{{\n\
+                 {inner}uint32_t i2d_wb{d} = 0;\n\
+                 {inner}if (!int2dds_cdr_read_u32(&reader, &i2d_wb{d})) return false;\n\
+                 {inner}if (i2d_wb{d} % 2 != 0 || i2d_wb{d} > int2dds_cdr_reader_remaining(&reader)) return false;\n\
+                 {check}\
+                 {inner}{lv}.resize(i2d_wb{d} / 2);\n\
+                 {inner}if (!int2dds_cdr_read_prim_array(&reader, &{lv}[0], {lv}.size(), 2)) return false;\n\
                  {ind}}}\n"
             )
         }
@@ -1667,7 +1703,6 @@ fn read_value(
                 indent_lines(&dheader(needed, body), "    ")
             )
         }
-        _ => return Err(format!("type {:?} is not serializable by the C++ backend yet", ty)),
     })
 }
 
@@ -1694,9 +1729,8 @@ fn cpp_type(model: &IdlModel, ty: &ResolvedType, scope: &[&str]) -> Result<Strin
         ResolvedType::F64 => "double".to_string(),
         ResolvedType::F128 => "Int2DdsFloat128".to_string(),
         ResolvedType::String { .. } => "std::string".to_string(),
-        ResolvedType::WChar | ResolvedType::WString { .. } => {
-            return Err("wchar and wstring are not supported by the C++ backend".to_string())
-        }
+        ResolvedType::WChar => "char16_t".to_string(),
+        ResolvedType::WString { .. } => "std::u16string".to_string(),
         ResolvedType::Sequence { element, .. } => {
             format!("std::vector<{}>", cpp_type(model, element, scope)?)
         }

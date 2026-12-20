@@ -12,6 +12,7 @@ use int2dds::serialize::cdr::*;
 use int2dds::serialize::xcdr::ExtensibilityKind;
 #[allow(unused_imports)]
 use int2dds::serialize::DeserializerReader;
+use int2dds::serialize::WChar;
 use int2dds::topic::type_support::{SerializationFormat, TypeSupport};
 use int2dds::DdsType;
 use int2dds_idl::{codegen, parser, preprocess, resolver};
@@ -45,6 +46,7 @@ module wire {
     @extensibility(MUTABLE) struct Small { long a; string b; };
     @extensibility(FINAL) struct Leaf { long a; string s; };
     @extensibility(APPENDABLE) struct OuterA { long id; Leaf inner; };
+    struct WTail { wstring s; };
 };
 "#;
 
@@ -149,6 +151,9 @@ int main(int argc, char** argv) {
         g_largest_alloc = 0;
         bool refused = rejects<Strs>(huge);
         printf("huge_count %s\n", refused && g_largest_alloc < (2u << 20) ? "rejected" : "accepted");
+        g_largest_alloc = 0;
+        refused = rejects<WTail>(unhex("00 01 00 00 fe ff ff 7f 61 00 62 00"));
+        printf("huge_wstring %s\n", refused && g_largest_alloc < (1u << 20) ? "rejected" : "accepted");
         printf("unknown_enum %s\n", rejects<E1>(unhex("00 01 00 00 05 00 00 00")) ? "rejected" : "accepted");
         printf("string_over_bound %s\n", rejects<B8>(unhex("00 01 00 00 0a 00 00 00 31 32 33 34 35 36 37 38 39 00")) ? "rejected" : "accepted");
         printf("mutable_member_missing %s\n", rejects<Small>(unhex("00 0b 00 00 08 00 00 00 00 00 00 20 01 00 00 00")) ? "rejected" : "accepted");
@@ -436,7 +441,6 @@ fn corpus_headers_compile() {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "idl"))
-        .filter(|p| !p.ends_with("CdrGolden.idl"))
         .collect();
     files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sensor_data.idl"));
     files.sort();
@@ -500,7 +504,7 @@ fn malformed_input_is_rejected() {
     };
     let (_dir, exe) = build_harness(&cxx, "hostile");
     let report = run(&exe, &["hostile"]);
-    assert_eq!(report.lines().count(), 10);
+    assert_eq!(report.lines().count(), 11);
     for line in report.lines() {
         assert!(line.ends_with(" rejected"), "malformed input accepted: {}", line);
     }
@@ -530,7 +534,6 @@ fn generator_rejects_unsupported() {
             "@extensibility(MUTABLE) struct S { @key long a; @id(2) long b; long c; long d; };",
             "share member id",
         ),
-        ("struct S { wstring w; };", "wchar and wstring"),
         ("struct S { sequence<sequence<long> > v; };", "no TypeObject builder"),
         (
             "@extensibility(MUTABLE) struct B { long x; }; @extensibility(MUTABLE) struct S : B { long y; };",
@@ -834,6 +837,159 @@ module un {
     @extensibility(APPENDABLE) struct Holder { @key long id; Shape s; ByKind k; sequence<Shape> many; };
 };
 "#;
+
+const WIDE_IDL: &str = r#"
+module wd {
+    struct Wide { wchar c; wstring s; wstring<4> b; sequence<wstring> list; sequence<wchar> cs; };
+    @extensibility(MUTABLE) struct WideM { wchar c; wstring s; };
+    struct Tail { wstring s; };
+    struct BoundedTail { wstring<2> s; };
+};
+"#;
+
+const WIDE_HARNESS: &str = r#"
+#define INT2DDS_CDR_IMPLEMENTATION
+#include "wd.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <sstream>
+#include <string>
+using namespace wd;
+static std::string hex(const std::vector<uint8_t>& b) {
+    std::string s; char t[4];
+    for (size_t i = 0; i < b.size(); ++i) { snprintf(t, sizeof t, i ? " %02x" : "%02x", b[i]); s += t; }
+    return s;
+}
+static std::vector<uint8_t> unhex(const std::string& x) {
+    std::vector<uint8_t> v; std::istringstream is(x); std::string h;
+    while (is >> h) v.push_back(static_cast<uint8_t>(std::strtoul(h.c_str(), nullptr, 16)));
+    return v;
+}
+static Wide wide() {
+    Wide w; w.c(u'한'); w.s(u"안녕 \U0001F600"); w.b(u"abcd");
+    w.list({u"x", u"가나"}); w.cs({u'a', u'é'});
+    return w;
+}
+static WideM wide_m() { WideM w; w.c(u'한'); w.s(u"안녕"); return w; }
+template <class T> static bool round_trip(const std::vector<uint8_t>& in, bool xcdr2) {
+    T v; bool ok = deserialize_cdr(in.data(), in.size(), v);
+    std::vector<uint8_t> re; serialize_cdr(v, re, xcdr2);
+    return ok && re == in;
+}
+int main(int argc, char** argv) {
+    std::string mode = argc > 1 ? argv[1] : "emit";
+    if (mode == "emit") {
+        for (int x = 1; x <= 2; ++x) {
+            std::vector<uint8_t> o; serialize_cdr(wide(), o, x == 2);
+            printf("wide xcdr%d %s\n", x, hex(o).c_str());
+        }
+        for (int x = 1; x <= 2; ++x) {
+            std::vector<uint8_t> o; serialize_cdr(wide_m(), o, x == 2);
+            printf("wide_m xcdr%d %s\n", x, hex(o).c_str());
+        }
+    } else if (mode == "decode") {
+        auto in = unhex(argv[4]); bool x2 = std::string(argv[3]) == "2";
+        bool ok = std::string(argv[2]) == "wide" ? round_trip<Wide>(in, x2) : round_trip<WideM>(in, x2);
+        printf("%s\n", ok ? "ok" : "bad");
+    } else if (mode == "rules") {
+        Wide w = wide(); w.b(u"abcde"); std::vector<uint8_t> o;
+        printf("bound_on_write %s\n", serialize_cdr(w, o, false) ? "bad" : "ok");
+        // XCDR1 layout of a Tail: header(4) | length(4) at 4 | code units at 8, nothing after them.
+        Tail t; t.s(u"abc"); std::vector<uint8_t> to; serialize_cdr(t, to, false);
+        Tail back;
+        std::vector<uint8_t> odd = to; odd[4] = 5;
+        printf("odd_length %s\n", deserialize_cdr(odd.data(), odd.size(), back) ? "bad" : "ok");
+        BoundedTail bt;
+        printf("bound_on_read %s\n", deserialize_cdr(to.data(), to.size(), bt) ? "bad" : "ok");
+        t.s(u"ab"); to.clear(); serialize_cdr(t, to, false);
+        printf("within_bound %s\n", deserialize_cdr(to.data(), to.size(), bt) && bt.s() == u"ab" ? "ok" : "bad");
+    }
+    return 0;
+}
+"#;
+
+mod wd {
+    #[allow(unused_imports)]
+    use int2dds::serialize::cdr::*;
+    #[allow(unused_imports)]
+    use int2dds::serialize::DeserializerReader;
+    use int2dds::serialize::{WChar, WString};
+    use int2dds::DdsType;
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "wd::Wide")]
+    pub struct Wide {
+        pub c: WChar,
+        pub s: WString,
+        #[dds(bound = 4)]
+        pub b: WString,
+        pub list: Vec<WString>,
+        pub cs: Vec<WChar>,
+    }
+
+    #[derive(DdsType)]
+    #[dds_type(type_name = "wd::WideM", extensibility = "Mutable")]
+    pub struct WideM {
+        pub c: WChar,
+        pub s: WString,
+    }
+}
+
+#[test]
+fn wide_strings_match_rust_core() {
+    let wide = wd::Wide {
+        c: WChar::new('\u{D55C}'),
+        s: "\u{C548}\u{B155} \u{1F600}".into(),
+        b: "abcd".into(),
+        list: vec!["x".into(), "\u{AC00}\u{B098}".into()],
+        cs: vec![WChar::new('a'), WChar::new('\u{E9}')],
+    };
+    let wide_m = wd::WideM { c: WChar::new('\u{D55C}'), s: "\u{C548}\u{B155}".into() };
+    let mut rust = Vec::new();
+    for xcdr2 in [false, true] {
+        rust.push(format!(
+            "wide xcdr{} {}",
+            if xcdr2 { 2 } else { 1 },
+            hex(&rust_bytes(&wide, xcdr2))
+        ));
+    }
+    for xcdr2 in [false, true] {
+        rust.push(format!(
+            "wide_m xcdr{} {}",
+            if xcdr2 { 2 } else { 1 },
+            hex(&rust_bytes(&wide_m, xcdr2))
+        ));
+    }
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped: no C++ compiler found");
+        return;
+    };
+    let dir = TempDir::new("wide");
+    fs::write(dir.0.join("wd.hpp"), generate(WIDE_IDL).expect("generate wd.hpp")).unwrap();
+    fs::write(dir.0.join("wd.cpp"), WIDE_HARNESS).unwrap();
+    compile(&cxx, &dir.0, "wd.cpp", Some("wd"), &["-std=c++14"]).expect("wide harness builds");
+    let exe = dir.0.join("wd");
+    assert_eq!(
+        run(&exe, &[]).lines().collect::<Vec<_>>(),
+        rust.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    for line in &rust {
+        let mut parts = line.splitn(3, ' ');
+        let (tag, xcdr, bytes) =
+            (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let x = if xcdr == "xcdr2" { "2" } else { "1" };
+        assert_eq!(
+            run(&exe, &["decode", tag, x, bytes]).trim(),
+            "ok",
+            "C++ did not round-trip {}",
+            line
+        );
+    }
+    for line in run(&exe, &["rules"]).lines() {
+        assert!(line.ends_with(" ok"), "wide string rule broken: {}", line);
+    }
+}
 
 const UNION_HARNESS: &str = r#"
 #define INT2DDS_CDR_IMPLEMENTATION
