@@ -648,6 +648,45 @@ fn union_uses_included_constants_and_types() {
 }
 
 #[test]
+fn included_idl_keeps_its_directory() {
+    let dir = TempDir::new("include_dir");
+    let idl = dir.0.join("idl");
+    fs::create_dir_all(idl.join("dds")).unwrap();
+    fs::write(
+        idl.join("dds/dds_rpc.idl"),
+        "module dds { module rpc { struct Header { long seq; }; }; };\n",
+    )
+    .unwrap();
+    fs::write(
+        idl.join("robot.idl"),
+        "#include \"dds/dds_rpc.idl\"\nmodule app { struct Pose { dds::rpc::Header h; }; };\n",
+    )
+    .unwrap();
+
+    let out = dir.0.join("out");
+    let idl_gen = |input: &str, cpp_dir: &Path| {
+        let result = Command::new(env!("CARGO_BIN_EXE_int2dds-idl"))
+            .arg(idl.join(input))
+            .arg("--cpp")
+            .arg(cpp_dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    idl_gen("dds/dds_rpc.idl", &out.join("dds"));
+    idl_gen("robot.idl", &out);
+    let robot = fs::read_to_string(out.join("robot.hpp")).unwrap();
+    assert!(robot.contains("#include \"dds/dds_rpc.hpp\""), "{}", robot);
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped compiling: no C++ compiler found");
+        return;
+    };
+    fs::write(out.join("robot.cpp"), "#include \"robot.hpp\"\n").unwrap();
+    compile(&cxx, &out, "robot.cpp", None, &["-std=c++14"]).expect("robot.hpp compiles");
+}
+
+#[test]
 fn cpp_keywords_are_escaped() {
     let idl = r#"
 module namespace {

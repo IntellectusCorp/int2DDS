@@ -117,13 +117,15 @@ fn included_headers(model: &IdlModel) -> std::collections::BTreeSet<String> {
             || model.bitsets.iter().any(|b| b.name == leaf)
             || model.bitmasks.iter().any(|b| b.name == leaf)
     };
-    let modules = &model.imported.modules;
+    let find = |map: &std::collections::HashMap<String, String>, name: &str| {
+        map.get(name).or_else(|| map.get(name.rsplit("::").next().unwrap_or(name))).cloned()
+    };
     refs.into_iter()
         .filter(|name| !local(name.rsplit("::").next().unwrap_or(name)))
         .filter_map(|name| {
-            modules.get(name).or_else(|| modules.get(name.rsplit("::").next().unwrap_or(name)))
+            find(&model.imported.include_paths, name)
+                .or_else(|| find(&model.imported.modules, name))
         })
-        .cloned()
         .collect()
 }
 

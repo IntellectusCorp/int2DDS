@@ -689,7 +689,8 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
     // so codegen can emit a cross-file import (`from <module> import <Leaf>`).
     // Naming mirrors the per-file auto-naming below (idl_to_output_name); this
     // assumes every included file is also generated as a sibling module.
-    model.imported.modules = build_import_modules(input_file, &loaded, &args.include_dirs);
+    (model.imported.modules, model.imported.include_paths) =
+        build_import_modules(input_file, &loaded, &args.include_dirs);
 
     // Apply ROS2-compatible type naming : rewrite
     // every registered DDS type name to scope::dds_::Name_. Generated struct/field
@@ -938,14 +939,17 @@ fn warn_comments(model: &int2dds_idl::types::IdlModel, target: codegen::CommentT
 /// declared in an `#include`d (non-root) file. Both the qualified and the leaf
 /// name are inserted so codegen can look up a reference written either way; on a
 /// leaf collision across included files the first one wins (an accepted limit).
+/// The second map holds the same keys with the module under the directory the
+/// `#include` directive spelled.
 fn build_import_modules(
     root_file: &str,
-    loaded: &[PathBuf],
+    loaded: &[(PathBuf, Option<String>)],
     _include_dirs: &[PathBuf],
-) -> HashMap<String, String> {
+) -> (HashMap<String, String>, HashMap<String, String>) {
     let root_canon = std::fs::canonicalize(root_file).ok();
     let mut map: HashMap<String, String> = HashMap::new();
-    for file in loaded {
+    let mut paths: HashMap<String, String> = HashMap::new();
+    for (file, spelled) in loaded {
         // Skip the root file itself; only its includes are imported.
         if root_canon.is_some() && std::fs::canonicalize(file).ok() == root_canon {
             continue;
@@ -964,13 +968,26 @@ fn build_import_modules(
         };
         let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
         let module = naming::idl_to_output_name(fname);
+        let path = spelled.as_deref().map_or_else(|| module.clone(), include_module_path);
         for q in names {
             let leaf = q.rsplit("::").next().unwrap_or(&q).to_string();
-            map.entry(leaf).or_insert_with(|| module.clone());
-            map.insert(q, module.clone());
+            map.entry(leaf.clone()).or_insert_with(|| module.clone());
+            paths.entry(leaf).or_insert_with(|| path.clone());
+            map.insert(q.clone(), module.clone());
+            paths.insert(q, path.clone());
         }
     }
-    map
+    (map, paths)
+}
+
+/// The output module of an `#include`d IDL file, under the directory the directive spelled:
+/// `dds/dds_rpc.idl` -> `dds/dds_rpc`.
+fn include_module_path(spelled: &str) -> String {
+    let module = naming::idl_to_output_name(spelled);
+    match spelled.rsplit_once(['/', '\\']) {
+        Some((dir, _)) => format!("{}/{}", dir.replace('\\', "/"), module),
+        None => module,
+    }
 }
 
 /// Join a backend-relative path under the Java output directory.
