@@ -74,7 +74,7 @@ fn load_recursive(
 }
 
 /// Extract the path from an `#include "path"` or `#include <path>` line.
-fn parse_include(line: &str) -> Option<&str> {
+pub fn parse_include(line: &str) -> Option<&str> {
     let rest = line.trim_start().strip_prefix("#include")?.trim_start();
     let close = match rest.chars().next()? {
         '"' => '"',

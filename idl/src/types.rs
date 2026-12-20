@@ -233,7 +233,8 @@ pub struct ResolvedException {
 /// type's qualified and leaf name to the output module basename it lives in
 /// (populated by the CLI, which knows each included file's origin). `include_paths`
 /// maps the same names to that module prefixed with the directory its `#include`
-/// spelled, e.g. `dds/dds_rpc`.
+/// spelled, e.g. `dds/dds_rpc`. `direct_includes` lists, in source order, that same
+/// form for every `#include` written in this file itself.
 #[derive(Debug, Clone, Default)]
 pub struct ImportedTypes {
     pub structs: Vec<ResolvedStruct>,
@@ -242,6 +243,7 @@ pub struct ImportedTypes {
     pub constants: Vec<ResolvedConst>,
     pub modules: HashMap<String, String>,
     pub include_paths: HashMap<String, String>,
+    pub direct_includes: Vec<String>,
 }
 
 /// Complete resolved IDL model.

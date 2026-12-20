@@ -691,6 +691,8 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
     // assumes every included file is also generated as a sibling module.
     (model.imported.modules, model.imported.include_paths) =
         build_import_modules(input_file, &loaded, &args.include_dirs);
+    model.imported.direct_includes =
+        root_src.lines().filter_map(preprocess::parse_include).map(include_module_path).collect();
 
     // Apply ROS2-compatible type naming : rewrite
     // every registered DDS type name to scope::dds_::Name_. Generated struct/field

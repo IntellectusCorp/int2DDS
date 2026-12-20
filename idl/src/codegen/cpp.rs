@@ -25,7 +25,10 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
          #include <new>\n#include <string>\n#include <utility>\n#include <vector>\n",
     );
     out.push_str("\n#include \"int2dds-ffi.h\"\n#include \"int2dds_cdr.h\"\n");
-    for header in included_headers(model) {
+    // Every IDL #include is kept, since user code may rely on a header only for its constants.
+    let direct = &model.imported.direct_includes;
+    let implied = included_headers(model).into_iter().filter(|h| !direct.contains(h));
+    for header in direct.iter().cloned().chain(implied) {
         out.push_str(&format!("#include \"{}.hpp\"\n", header));
     }
     out.push('\n');

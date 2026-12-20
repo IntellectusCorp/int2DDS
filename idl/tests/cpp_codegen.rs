@@ -687,6 +687,62 @@ fn included_idl_keeps_its_directory() {
 }
 
 #[test]
+fn every_idl_include_is_carried_over() {
+    let dir = TempDir::new("all_includes");
+    let idl = dir.0.join("idl");
+    fs::create_dir_all(idl.join("dds")).unwrap();
+    fs::write(idl.join("dds/dds_base_types.idl"), "const long RETCODE_OK = 0;\n").unwrap();
+    fs::write(
+        idl.join("common.idl"),
+        "const unsigned long Echo_Hash = 0x1234;\nmodule geo { struct Point { long x; }; };\n",
+    )
+    .unwrap();
+    fs::write(
+        idl.join("result.idl"),
+        "#include \"dds/dds_base_types.idl\"\n#include \"common.idl\"\n\
+         union EchoResult switch (unsigned long) { case Echo_Hash: long value; \
+         case RETCODE_OK: geo::Point p; };\n",
+    )
+    .unwrap();
+
+    let out = dir.0.join("out");
+    let idl_gen = |input: &str, cpp_dir: &Path| {
+        let result = Command::new(env!("CARGO_BIN_EXE_int2dds-idl"))
+            .arg(idl.join(input))
+            .arg("--cpp")
+            .arg(cpp_dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    idl_gen("dds/dds_base_types.idl", &out.join("dds"));
+    idl_gen("common.idl", &out);
+    idl_gen("result.idl", &out);
+    let result = fs::read_to_string(out.join("result.hpp")).unwrap();
+    let includes: Vec<&str> = result.lines().filter(|l| l.starts_with("#include \"")).collect();
+    assert_eq!(
+        includes,
+        [
+            "#include \"int2dds-ffi.h\"",
+            "#include \"int2dds_cdr.h\"",
+            "#include \"dds/dds_base_types.hpp\"",
+            "#include \"common.hpp\"",
+        ]
+    );
+
+    let Some(cxx) = find_cxx() else {
+        eprintln!("skipped compiling: no C++ compiler found");
+        return;
+    };
+    fs::write(
+        out.join("user.cpp"),
+        "#include \"result.hpp\"\nstatic_assert(RETCODE_OK == 0 && Echo_Hash == 0x1234, \"\");\n",
+    )
+    .unwrap();
+    compile(&cxx, &out, "user.cpp", None, &["-std=c++14"]).expect("user.cpp compiles");
+}
+
+#[test]
 fn cpp_keywords_are_escaped() {
     let idl = r#"
 module namespace {
