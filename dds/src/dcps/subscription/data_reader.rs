@@ -1774,6 +1774,21 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         Ok(())
     }
 
+    // True if the instance has a pending synthetic notification the filters let through.
+    fn has_due_notification(
+        info: &InstanceInfo,
+        sample_states: &[SampleStateKind],
+        view_states: &[ViewStateKind],
+        instance_states: &[InstanceStateKind],
+    ) -> bool {
+        info.pending_notification
+            && sample_states.matches(SampleStateKind::NOT_READ_SAMPLE_STATE)
+            && view_states.matches(info.view_state)
+            && instance_states.matches(info.instance_state)
+            // Suppress synthetic on rebirth; only surface while still NOT_ALIVE_NO_WRITERS.
+            && info.instance_state == InstanceStateKind::NOT_ALIVE_NO_WRITERS_INSTANCE_STATE
+    }
+
     // Drain pending synthetic notifications matching the filters; clears flags.
     fn drain_pending_notifications(
         &self,
@@ -1786,31 +1801,16 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     ) -> DdsResult<Vec<SampleInfo>> {
         let mut synthetic_sample_infos = Vec::new();
 
-        if max <= 0 || !sample_states.matches(SampleStateKind::NOT_READ_SAMPLE_STATE) {
-            return Ok(synthetic_sample_infos);
-        }
-
         for (instance_handle, info) in instance_infos.iter() {
             if synthetic_sample_infos.len() as i32 >= max {
                 break;
-            }
-
-            if !info.pending_notification {
-                continue;
             }
 
             if matches!(instance_filter, Some(expected) if expected != *instance_handle) {
                 continue;
             }
 
-            if !view_states.matches(info.view_state)
-                || !instance_states.matches(info.instance_state)
-            {
-                continue;
-            }
-
-            // Suppress synthetic on rebirth; only surface while still NOT_ALIVE_NO_WRITERS.
-            if info.instance_state != InstanceStateKind::NOT_ALIVE_NO_WRITERS_INSTANCE_STATE {
+            if !Self::has_due_notification(info, sample_states, view_states, instance_states) {
                 continue;
             }
 
@@ -3228,18 +3228,6 @@ impl<Foo: DdsType> DataReader<Foo> {
             return Err(DdsError::BadParameter);
         }
 
-        let (handle, exact) = if single_instance && !exact {
-            // for *_next_instance
-            let next_handle = self.find_next_instance_handle(handle)?;
-            if next_handle.is_nil() {
-                log::debug!("NoData: next_handle is nil");
-                return Err(DdsError::NoData);
-            }
-            (next_handle, true)
-        } else {
-            (handle, exact)
-        };
-
         if exact && handle.is_nil() {
             // for read/take_instance
             log::warn!("BadParameter: exact={} but handle is nil", exact);
@@ -3306,18 +3294,8 @@ impl<Foo: DdsType> DataReader<Foo> {
         // Get instance_infos once outside the loop to avoid repeated lock acquisition
         let instance_infos = self.get_instance_infos()?;
 
-        for (idx, change) in changes.iter().enumerate() {
-            if remaining_samples <= 0 {
-                log::debug!("Reached sample limit, stopping");
-                break;
-            }
-
-            if exact && change.instance_handle() != handle {
-                log::trace!("Skipping change {}: handle mismatch", idx);
-                continue;
-            }
-
-            // Check sample state
+        // The sample state of a change that passes the state masks.
+        let masked_sample_state = |change: &CacheChange| -> DdsResult<Option<SampleStateKind>> {
             let sample_state =
                 self.get_sample_state(&change.writer_guid(), &change.sequence_number())?;
             let info = match instance_infos.get(&change.instance_handle()) {
@@ -3331,16 +3309,80 @@ impl<Foo: DdsType> DataReader<Foo> {
                     pending_notification: false,
                 },
             };
+            let passes = sample_states.matches(sample_state)
+                && view_states.matches(info.view_state)
+                && instance_states.matches(info.instance_state);
+            Ok(passes.then_some(sample_state))
+        };
+        // 2.2.4.5: a QueryCondition matches only samples whose data satisfies it.
+        let satisfies_query = |change: &CacheChange, sample_info: &SampleInfo| -> DdsResult<bool> {
+            let Some(qc_expr) = &qc_expression else { return Ok(true) };
+            if !sample_info.valid_data {
+                return Ok(false);
+            }
+            let data: &Foo = decode_once(change, self.type_support.as_ref())?;
+            qc_expr.evaluate(data, &qc_parameters)
+        };
 
-            // Check basic state masks
-            if !sample_states.matches(sample_state)
-                || !view_states.matches(info.view_state)
-                || !instance_states.matches(info.instance_state)
-            {
-                log::trace!("Skipping change {}: state mask mismatch (sample={:?}, view={:?}, instance={:?})",
-                          idx, sample_state, info.view_state, info.instance_state);
+        let (handle, exact) = if single_instance && !exact {
+            // for *_next_instance: the smallest handle above `handle` with something to return
+            let mut next_handle: Option<InstanceHandle> = None;
+            let is_closer = |candidate: InstanceHandle, next: Option<InstanceHandle>| {
+                candidate > handle && next.is_none_or(|next| candidate < next)
+            };
+            for change in changes.iter() {
+                let candidate = change.instance_handle();
+                if !is_closer(candidate, next_handle) {
+                    continue;
+                }
+                let Some(sample_state) = masked_sample_state(change)? else { continue };
+                let Ok(sample_info) =
+                    self.sample_info_with_infos(change, candidate, sample_state, &instance_infos)
+                else {
+                    continue;
+                };
+                if satisfies_query(change, &sample_info)? {
+                    next_handle = Some(candidate);
+                }
+            }
+            if qc_expression.is_none() {
+                for (candidate, info) in instance_infos.iter() {
+                    if is_closer(*candidate, next_handle)
+                        && Self::has_due_notification(
+                            info,
+                            sample_states,
+                            view_states,
+                            instance_states,
+                        )
+                    {
+                        next_handle = Some(*candidate);
+                    }
+                }
+            }
+            let Some(next_handle) = next_handle else {
+                log::debug!("NoData: no next instance");
+                return Err(DdsError::NoData);
+            };
+            (next_handle, true)
+        } else {
+            (handle, exact)
+        };
+
+        for (idx, change) in changes.iter().enumerate() {
+            if remaining_samples <= 0 {
+                log::debug!("Reached sample limit, stopping");
+                break;
+            }
+
+            if exact && change.instance_handle() != handle {
+                log::trace!("Skipping change {}: handle mismatch", idx);
                 continue;
             }
+
+            let Some(sample_state) = masked_sample_state(change)? else {
+                log::trace!("Skipping change {}: state mask mismatch", idx);
+                continue;
+            };
             log::trace!("Change {} passed state mask filters", idx);
 
             // 2. Build the SampleInfo with the pre-fetched instance_infos
@@ -3351,20 +3393,9 @@ impl<Foo: DdsType> DataReader<Foo> {
                 &instance_infos,
             ) {
                 Ok(sample_info) => {
-                    if let Some(qc_expr) = &qc_expression {
-                        // 2.2.4.5: a QueryCondition matches only samples whose data satisfies it.
-                        if !sample_info.valid_data {
-                            continue;
-                        }
-                        let data: &Foo = decode_once(change, self.type_support.as_ref())?;
-                        if !qc_expr.evaluate(data, &qc_parameters)? {
-                            log::trace!(
-                                "Skipping change {}: QueryCondition expression failed",
-                                idx
-                            );
-                            continue;
-                        }
-                        log::trace!("Change {} passed QueryCondition", idx);
+                    if !satisfies_query(change, &sample_info)? {
+                        log::trace!("Skipping change {}: QueryCondition not satisfied", idx);
+                        continue;
                     }
                     // ContentFilteredTopic is applied on the receive path, so non-matching
                     // samples are never in the cache here.
@@ -3386,15 +3417,18 @@ impl<Foo: DdsType> DataReader<Foo> {
             }
         }
 
-        for sample_info in self.drain_pending_notifications(
-            &instance_infos,
-            sample_states,
-            view_states,
-            instance_states,
-            if exact { Some(handle) } else { None },
-            remaining_samples,
-        )? {
-            result_samples.push(shape(None, sample_info));
+        // A synthetic notification has no data to satisfy a QueryCondition; leave it pending.
+        if qc_expression.is_none() {
+            for sample_info in self.drain_pending_notifications(
+                &instance_infos,
+                sample_states,
+                view_states,
+                instance_states,
+                if exact { Some(handle) } else { None },
+                remaining_samples,
+            )? {
+                result_samples.push(shape(None, sample_info));
+            }
         }
         // Release the shared map so the updates below do not copy it.
         drop(instance_infos);
@@ -3574,18 +3608,14 @@ impl<Foo: DdsType> DataReader<Foo> {
         changes.sort_by(|a, b| {
             // Compare sequentially for each ORDER BY field
             for field in order_by_fields {
-                // Extract field values
-                let value_a = match field_value(a, field) {
-                    Ok(value) => value,
-                    Err(_) => continue, // Move to next field if field missing
+                // A sample without the field (invalid data included) sorts last: skipping the
+                // field only for such pairs would make the order non-transitive.
+                let cmp_result = match (field_value(a, field), field_value(b, field)) {
+                    (Ok(value_a), Ok(value_b)) => value_a.compare_for_ordering(&value_b),
+                    (Ok(_), Err(_)) => CmpOrdering::Less,
+                    (Err(_), Ok(_)) => CmpOrdering::Greater,
+                    (Err(_), Err(_)) => CmpOrdering::Equal,
                 };
-                let value_b = match field_value(b, field) {
-                    Ok(value) => value,
-                    Err(_) => continue, // Move to next field if field missing
-                };
-
-                // Compare parameter values
-                let cmp_result = value_a.compare_for_ordering(&value_b);
                 if cmp_result != CmpOrdering::Equal {
                     return cmp_result;
                 }
@@ -3605,53 +3635,6 @@ impl<Foo: DdsType> DataReader<Foo> {
         for (i, sample) in samples.iter_mut().enumerate() {
             sample.info_mut().sample_rank = (total_samples - 1 - i) as i32;
         }
-    }
-
-    fn find_next_instance_handle(
-        &self,
-        previous_handle: InstanceHandle,
-    ) -> DdsResult<InstanceHandle> {
-        // 1. Candidate instances: those with available changes, plus those carrying a
-        // pending synthetic NOT_ALIVE_NO_WRITERS notification whose cache is already empty.
-        let mut handles: std::collections::HashSet<InstanceHandle> =
-            self.get_available_instance_handles()?.into_iter().collect();
-        {
-            let instance_infos =
-                self.instance_infos.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            for (instance_handle, info) in instance_infos.iter() {
-                if info.pending_notification {
-                    handles.insert(*instance_handle);
-                }
-            }
-        }
-
-        if handles.is_empty() {
-            return Ok(InstanceHandle::NIL);
-        }
-
-        // 2. Sort instance handles
-        let mut sorted_handles: Vec<InstanceHandle> = handles.into_iter().collect();
-        sorted_handles.sort();
-
-        // log::debug!("find_next_instance_handle: previous_handle={:?}, sorted_handles={:?}",
-        //            previous_handle, sorted_handles);
-
-        // 3. If previous_handle is NIL, return the first instance
-        if previous_handle.is_nil() {
-            let first = sorted_handles.into_iter().next().unwrap_or(InstanceHandle::NIL);
-            // log::debug!("previous_handle is NIL, returning first instance: {:?}", first);
-            return Ok(first);
-        }
-
-        // 4. Return the smallest available handle strictly greater than previous_handle
-        for handle in sorted_handles {
-            if handle > previous_handle {
-                return Ok(handle);
-            }
-        }
-
-        // 5. No greater handle remains: the iteration is finished.
-        Ok(InstanceHandle::NIL)
     }
 
     // True if the change should be kept for this reader's ContentFilteredTopic.
@@ -3683,19 +3666,6 @@ impl<Foo: DdsType> DataReader<Foo> {
             Ok(false) => Ok(false),
             _ => Ok(true),
         }
-    }
-
-    fn get_available_instance_handles(&self) -> DdsResult<Vec<InstanceHandle>> {
-        // Check available changes in RTPS reader
-        let changes = self.get_available_changes()?;
-        let mut handles = std::collections::HashSet::new();
-
-        // Collect instance handles from changes
-        for change in changes {
-            handles.insert(change.instance_handle());
-        }
-
-        Ok(handles.into_iter().collect())
     }
 
     fn reevaluate_all_conditions(&self) -> DdsResult<()> {
