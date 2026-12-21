@@ -22,7 +22,7 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     out.push_str(&format!("#ifndef {}\n#define {}\n\n", guard, guard));
     out.push_str(
         "#include <array>\n#include <cassert>\n#include <cstddef>\n#include <cstdint>\n#include <map>\n\
-         #include <new>\n#include <string>\n#include <utility>\n#include <vector>\n",
+         #include <memory>\n#include <new>\n#include <string>\n#include <utility>\n#include <vector>\n",
     );
     out.push_str("\n#include \"int2dds-ffi.h\"\n#include \"int2dds_cdr.h\"\n");
     // Every IDL #include is kept, since user code may rely on a header only for its constants.
@@ -1448,13 +1448,15 @@ fn emit_sample_functions(out: &mut String, type_name: &str, extensibility: Exten
          \x20   return serialize_cdr(value, out, int2dds_datawriter_data_representation(writer) == INT2DDS_QOS_DATA_REPR_XCDR2);\n\
          }}\n\n"
     ));
+    // The reset value lives on the heap: a type with large fixed arrays does not fit on the stack.
     out.push_str(&format!(
         "inline bool deserialize_cdr(const uint8_t* buffer, size_t length, {name}& value) {{\n\
          \x20   Int2DdsCdrReader i2d_r;\n\
          \x20   if (int2dds_cdr_reader_init(&i2d_r, buffer, length) == INT2DDS_CDR_OK && deserialize(i2d_r, value)) {{\n\
          \x20       return true;\n\
          \x20   }}\n\
-         \x20   value = {name}();\n\
+         \x20   std::unique_ptr<{name}> i2d_empty(new {name}());\n\
+         \x20   value = std::move(*i2d_empty);\n\
          \x20   return false;\n\
          }}\n\n"
     ));
