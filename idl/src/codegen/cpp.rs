@@ -37,6 +37,19 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
         "#ifndef INT2DDS_TOPIC_TRAITS_DECLARED\n#define INT2DDS_TOPIC_TRAITS_DECLARED\n\
          namespace int2dds {\ntemplate <typename T>\nstruct TopicTraits;\n}\n#endif\n\n",
     );
+    // The generated operator== compares members with ==, which the C struct holding a float128
+    // lacks; the bytes are the value, so equal bytes are equal values.
+    if uses_float128(model) {
+        out.push_str(
+            "#ifndef INT2DDS_FLOAT128_EQ_DECLARED\n#define INT2DDS_FLOAT128_EQ_DECLARED\n\
+             #include <cstring>\n\
+             inline bool operator==(const Int2DdsFloat128& a, const Int2DdsFloat128& b) {\n\
+             \x20   return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) == 0;\n\
+             }\n\
+             inline bool operator!=(const Int2DdsFloat128& a, const Int2DdsFloat128& b) { return !(a == b); }\n\
+             #endif\n\n",
+        );
+    }
 
     let mut open: Vec<String> = Vec::new();
     // Enums go first because an enum-typed constant names its enumerator.
@@ -75,6 +88,26 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
 
     out.push_str(&format!("#endif // {}\n", guard));
     Ok(out)
+}
+
+/// Whether a struct or union of this file holds a float128, directly or inside a collection.
+fn uses_float128(model: &IdlModel) -> bool {
+    fn has(ty: &ResolvedType) -> bool {
+        match ty {
+            ResolvedType::F128 => true,
+            ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
+                has(element)
+            }
+            ResolvedType::Map { key, value, .. } => has(key) || has(value),
+            _ => false,
+        }
+    }
+    model.structs.iter().flat_map(|s| s.members.iter()).any(|m| has(&m.resolved_type))
+        || model
+            .unions
+            .iter()
+            .flat_map(|u| u.cases.iter().map(|c| &c.member).chain(u.default_case.iter()))
+            .any(|m| has(&m.resolved_type))
 }
 
 /// Headers of the `#include`d IDL files whose types this file references; each IDL file has
