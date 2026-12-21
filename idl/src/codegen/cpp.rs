@@ -525,7 +525,33 @@ fn emit_struct(
     out.push_str("private:\n");
     out.push_str(&fields);
     out.push_str("};\n\n");
+
+    let mut terms: Vec<String> = Vec::new();
+    if let Some(b) = &s.base_type {
+        let bt = cpp_type(model, &ResolvedType::Struct(b.clone()), scope)?;
+        terms.push(format!("static_cast<const {bt}&>(a) == static_cast<const {bt}&>(b)"));
+    }
+    terms.extend(s.members.iter().map(|m| format!("a.{0}() == b.{0}()", id(&m.name))));
+    emit_equality(out, &id(&s.name), &terms);
     Ok(())
+}
+
+/// `operator==` and `operator!=` for a class whose equality is the conjunction of `terms`, each
+/// comparing a part of `a` with the same part of `b`.
+fn emit_equality(out: &mut String, name: &str, terms: &[String]) {
+    if terms.is_empty() {
+        out.push_str(&format!(
+            "inline bool operator==(const {name}&, const {name}&) {{ return true; }}\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "inline bool operator==(const {name}& a, const {name}& b) {{\n    return {};\n}}\n",
+            terms.join(" &&\n        ")
+        ));
+    }
+    out.push_str(&format!(
+        "inline bool operator!=(const {name}& a, const {name}& b) {{ return !(a == b); }}\n\n"
+    ));
 }
 
 fn emit_struct_serializers(
@@ -567,8 +593,12 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    if (writer.xcdr2 && !int2dds_cdr_write_dheader_finalize(&writer, i2d_dh)) return false;\n");
     }
-    if members.is_empty() && !delimited {
-        out.push_str("    (void)writer;\n    (void)value;\n");
+    if members.is_empty() {
+        out.push_str(if delimited {
+            "    (void)value;\n"
+        } else {
+            "    (void)writer;\n    (void)value;\n"
+        });
     }
     out.push_str("    return true;\n}\n\n");
 
@@ -581,8 +611,12 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    if (reader.xcdr2 && !int2dds_cdr_read_dheader_end(&reader, i2d_size, i2d_start)) return false;\n");
     }
-    if members.is_empty() && !delimited {
-        out.push_str("    (void)reader;\n    (void)value;\n");
+    if members.is_empty() {
+        out.push_str(if delimited {
+            "    (void)value;\n"
+        } else {
+            "    (void)reader;\n    (void)value;\n"
+        });
     }
     out.push_str("    return true;\n}\n\n");
     Ok(())
@@ -908,6 +942,7 @@ fn emit_union(
     let mut destroy = String::new();
     let mut copy = String::new();
     let mut moves = String::new();
+    let mut equals = String::new();
     let mut branch_of = String::new();
     for (k, b) in branches.iter().enumerate() {
         let (n, t, d) = (&b.name, &b.ty, disc_of(first_label(k)));
@@ -963,6 +998,8 @@ fn emit_union(
         moves.push_str(&format!(
             "        case {k}:\n            new (&m_u.{n}) {t}(std::move(other.m_u.{n}));\n            break;\n"
         ));
+        equals
+            .push_str(&format!("        case {k}:\n            return a.m_u.{n} == b.m_u.{n};\n"));
         for l in &b.labels {
             branch_of.push_str(&format!("        case {l}:\n"));
         }
@@ -987,7 +1024,7 @@ fn emit_union(
          \x20       m_active = {initial};\n\
          \x20   }}\n\
          \x20   {name}(const {name}& other) : m_d(other.m_d), m_active(-1) {{ i2d_copy(other); }}\n\
-         \x20   {name}({name}&& other) : m_d(other.m_d), m_active(-1) {{ i2d_move(other); }}\n\
+         \x20   {name}({name}&& other) noexcept : m_d(other.m_d), m_active(-1) {{ i2d_move(other); }}\n\
          \x20   ~{name}() {{ i2d_reset(); }}\n\
          \x20   {name}& operator=(const {name}& other) {{\n\
          \x20       if (this != &other) {{\n\
@@ -997,7 +1034,7 @@ fn emit_union(
          \x20       }}\n\
          \x20       return *this;\n\
          \x20   }}\n\
-         \x20   {name}& operator=({name}&& other) {{\n\
+         \x20   {name}& operator=({name}&& other) noexcept {{\n\
          \x20       if (this != &other) {{\n\
          \x20           i2d_reset();\n\
          \x20           i2d_move(other);\n\
@@ -1012,6 +1049,15 @@ fn emit_union(
          \x20       m_d = value;\n\
          \x20   }}\n\n\
          {accessors}\
+         \x20   friend bool operator==(const {name}& a, const {name}& b) {{\n\
+         \x20       if (a.m_d != b.m_d || a.m_active != b.m_active) return false;\n\
+         \x20       switch (a.m_active) {{\n\
+         {equals}\
+         \x20       default:\n\
+         \x20           return true;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   friend bool operator!=(const {name}& a, const {name}& b) {{ return !(a == b); }}\n\n\
          private:\n\
          \x20   static int i2d_branch_of({disc} d) {{\n\
          \x20       switch (static_cast<int64_t>(d)) {{\n\
@@ -1252,6 +1298,9 @@ fn emit_bitset(out: &mut String, open: &mut Vec<String>, b: &ResolvedBitset) {
         offset += f.bit_width;
     }
     out.push_str(&format!("class {name} {{\npublic:\n{accessors}private:\n{fields}}};\n\n"));
+    let terms: Vec<String> =
+        b.fields.iter().map(|f| format!("a.{0}() == b.{0}()", id(&f.name))).collect();
+    emit_equality(out, &name, &terms);
     // Fields are packed in declaration order from the least significant bit into one integer of
     // the bitset's total width.
     out.push_str(&format!(
