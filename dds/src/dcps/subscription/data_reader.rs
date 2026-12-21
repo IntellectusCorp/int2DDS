@@ -224,6 +224,7 @@ pub struct DataReader<Foo> {
     subscription_matched_status: Arc<Mutex<SubscriptionMatchedStatus>>,
     sample_lost_status: Arc<Mutex<SampleLostStatus>>,
     deadline_monitor: Arc<Mutex<Option<DeadlineMonitor>>>,
+    #[allow(clippy::type_complexity)]
     change_callback: Arc<OnceLock<Arc<dyn Fn(Arc<CacheChange>) + Send + Sync>>>,
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -1921,7 +1922,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                                 .downcast::<Foo>()
                                 .map(|boxed| *boxed)
                                 .map_err(|_| DdsError::Error("Type downcast failed".to_string()))?;
-                            log::trace!("Deserialized data: {:?}", &foo);
+                            log::trace!("Deserialized data: {:?}", foo);
                             let ser_key = self.type_support.serialize_key(&foo as &dyn Any)?;
                             info.key = ser_key;
                         }
@@ -2998,6 +2999,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         .map(|(results, _)| results)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn read_or_take_serialized_bytes(
         &self,
         max_samples: i32,
@@ -4012,13 +4014,8 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
             no longer has any contained ReadCondition and QueryCondition objects, and the DataReader can be safely deleted.
         */
         let _operation = self.lifecycle.begin_operation()?;
-        match self.get_readconditions() {
-            Ok(conditions) => {
-                for condition in conditions {
-                    self.delete_readcondition_internal(condition)?;
-                }
-            }
-            Err(err) => return Err(err),
+        for condition in self.get_readconditions()? {
+            self.delete_readcondition_internal(condition)?;
         }
         Ok(())
     }
