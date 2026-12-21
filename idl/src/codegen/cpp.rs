@@ -39,6 +39,9 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     );
     // The generated operator== compares members with ==, which the C struct holding a float128
     // lacks; the bytes are the value, so equal bytes are equal values.
+    if model.structs.iter().flat_map(|s| s.members.iter()).any(|m| m.is_optional) {
+        out.push_str(OPTIONAL_TYPE);
+    }
     if uses_float128(model) {
         out.push_str(
             "#ifndef INT2DDS_FLOAT128_EQ_DECLARED\n#define INT2DDS_FLOAT128_EQ_DECLARED\n\
@@ -89,6 +92,109 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     out.push_str(&format!("#endif // {}\n", guard));
     Ok(out)
 }
+
+/// The value holder of @optional members: C++11 has no std::optional, and one type for every
+/// standard keeps headers built with different -std settings compatible.
+const OPTIONAL_TYPE: &str = "#ifndef INT2DDS_OPTIONAL_DECLARED
+#define INT2DDS_OPTIONAL_DECLARED
+#include <type_traits>
+namespace int2dds {
+struct nullopt_t {
+    explicit constexpr nullopt_t(int) {}
+};
+constexpr nullopt_t nullopt{0};
+
+template <typename T>
+class optional {
+public:
+    typedef T value_type;
+    optional() noexcept : m_has(false) {}
+    optional(nullopt_t) noexcept : m_has(false) {}
+    optional(const T& v) : m_has(false) { emplace(v); }
+    optional(T&& v) : m_has(false) { emplace(std::move(v)); }
+    optional(const optional& o) : m_has(false) {
+        if (o.m_has) emplace(*o);
+    }
+    optional(optional&& o) noexcept(std::is_nothrow_move_constructible<T>::value) : m_has(false) {
+        if (o.m_has) emplace(std::move(*o));
+    }
+    ~optional() { reset(); }
+    optional& operator=(nullopt_t) noexcept {
+        reset();
+        return *this;
+    }
+    optional& operator=(const optional& o) {
+        if (this != &o) {
+            if (o.m_has) assign(*o); else reset();
+        }
+        return *this;
+    }
+    optional& operator=(optional&& o) noexcept(std::is_nothrow_move_constructible<T>::value &&
+                                              std::is_nothrow_move_assignable<T>::value) {
+        if (this != &o) {
+            if (o.m_has) assign(std::move(*o)); else reset();
+        }
+        return *this;
+    }
+    optional& operator=(const T& v) {
+        assign(v);
+        return *this;
+    }
+    optional& operator=(T&& v) {
+        assign(std::move(v));
+        return *this;
+    }
+    template <typename... A>
+    T& emplace(A&&... a) {
+        reset();
+        new (static_cast<void*>(m_storage)) T(std::forward<A>(a)...);
+        m_has = true;
+        return *ptr();
+    }
+    void reset() noexcept {
+        if (m_has) {
+            ptr()->~T();
+            m_has = false;
+        }
+    }
+    bool has_value() const noexcept { return m_has; }
+    explicit operator bool() const noexcept { return m_has; }
+    T& value() {
+        assert(m_has);
+        return *ptr();
+    }
+    const T& value() const {
+        assert(m_has);
+        return *ptr();
+    }
+    T& operator*() { return value(); }
+    const T& operator*() const { return value(); }
+    T* operator->() { return &value(); }
+    const T* operator->() const { return &value(); }
+
+private:
+    template <typename U>
+    void assign(U&& v) {
+        if (m_has) *ptr() = std::forward<U>(v); else emplace(std::forward<U>(v));
+    }
+    T* ptr() { return reinterpret_cast<T*>(m_storage); }
+    const T* ptr() const { return reinterpret_cast<const T*>(m_storage); }
+    alignas(T) unsigned char m_storage[sizeof(T)];
+    bool m_has;
+};
+
+template <typename T>
+bool operator==(const optional<T>& a, const optional<T>& b) {
+    return a.has_value() == b.has_value() && (!a.has_value() || *a == *b);
+}
+template <typename T>
+bool operator!=(const optional<T>& a, const optional<T>& b) {
+    return !(a == b);
+}
+}  // namespace int2dds
+#endif
+
+";
 
 /// A C++ string literal holding `text`.
 fn string_literal(text: &str) -> String {
@@ -508,35 +614,52 @@ fn emit_struct(
     let mut accessors = String::new();
     let mut fields = String::new();
     for m in &s.members {
-        if m.is_optional || m.is_external {
+        if m.is_external {
             return Err(format!(
-                "member '{}::{}': @optional and @external are not supported by the C++ backend",
+                "member '{}::{}': @external is not supported by the C++ backend",
+                s.qualified_name, m.name
+            ));
+        }
+        if m.is_optional && m.is_key {
+            return Err(format!(
+                "member '{}::{}': a key member cannot be @optional",
+                s.qualified_name, m.name
+            ));
+        }
+        // The value is held inline, so a struct cannot hold itself as an optional member.
+        if m.is_optional
+            && matches!(&m.resolved_type, ResolvedType::Struct(n) if n.rsplit("::").next() == Some(s.name.as_str()))
+        {
+            return Err(format!(
+                "member '{}::{}': an @optional member of the struct's own type is not supported",
                 s.qualified_name, m.name
             ));
         }
         let ty = cpp_type(model, &m.resolved_type, scope)
             .map_err(|e| format!("member '{}::{}': {}", s.qualified_name, m.name, e))?;
+        let ty = if m.is_optional { format!("::int2dds::optional<{ty}>") } else { ty };
         let n = &id(&m.name);
         let f = format!("m_{}", m.name);
-        let by_value = matches!(
-            m.resolved_type,
-            ResolvedType::Bool
-                | ResolvedType::Char
-                | ResolvedType::WChar
-                | ResolvedType::I8
-                | ResolvedType::U8
-                | ResolvedType::UInt8
-                | ResolvedType::I16
-                | ResolvedType::U16
-                | ResolvedType::I32
-                | ResolvedType::U32
-                | ResolvedType::I64
-                | ResolvedType::U64
-                | ResolvedType::F32
-                | ResolvedType::F64
-                | ResolvedType::Enum(_)
-                | ResolvedType::Bitmask(_)
-        );
+        let by_value = !m.is_optional
+            && matches!(
+                m.resolved_type,
+                ResolvedType::Bool
+                    | ResolvedType::Char
+                    | ResolvedType::WChar
+                    | ResolvedType::I8
+                    | ResolvedType::U8
+                    | ResolvedType::UInt8
+                    | ResolvedType::I16
+                    | ResolvedType::U16
+                    | ResolvedType::I32
+                    | ResolvedType::U32
+                    | ResolvedType::I64
+                    | ResolvedType::U64
+                    | ResolvedType::F32
+                    | ResolvedType::F64
+                    | ResolvedType::Enum(_)
+                    | ResolvedType::Bitmask(_)
+            );
         if by_value {
             accessors.push_str(&format!(
                 "    {ty} {n}() const {{ return {f}; }}\n\
@@ -554,9 +677,14 @@ fn emit_struct(
 
         // An explicit @default wins; otherwise an IDL enum defaults to its first enumerator,
         // which is not 0 when @value is used.
-        let explicit =
-            m.default_value.as_ref().and_then(|v| default_initializer(v, &m.resolved_type, &ty));
+        let explicit = m
+            .default_value
+            .as_ref()
+            .filter(|_| !m.is_optional)
+            .and_then(|v| default_initializer(v, &m.resolved_type, &ty));
         let init = explicit.unwrap_or_else(|| match &m.resolved_type {
+            // An optional member starts out empty whatever its type.
+            _ if m.is_optional => "{}".to_string(),
             ResolvedType::Enum(name) => {
                 let simple = name.rsplit("::").next().unwrap_or(name);
                 model
@@ -631,9 +759,18 @@ fn emit_struct_serializers(
     let mut read = String::new();
     // Inherited members come first and share the derived struct's single DHEADER.
     let members = all_members(model, s);
-    for m in &members {
+    for (k, m) in members.iter().enumerate() {
         let expr = format!("value.{}()", id(&m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
+        if m.is_optional {
+            let mid = m.member_id.unwrap_or(k as u32);
+            let (w, r) =
+                optional_member_io(model, &m.resolved_type, &expr, mid, m.must_understand, scope)
+                    .map_err(context)?;
+            write.push_str(&w);
+            read.push_str(&r);
+            continue;
+        }
         write.push_str(
             &write_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?,
         );
@@ -683,6 +820,70 @@ fn emit_struct_serializers(
     Ok(())
 }
 
+/// Write and read statements of an @optional member of a FINAL or APPENDABLE struct: XCDR2 puts
+/// a presence flag before the value, XCDR1 wraps the value in a parameter header whose length is
+/// zero when the value is absent.
+fn optional_member_io(
+    model: &IdlModel,
+    ty: &ResolvedType,
+    expr: &str,
+    mid: u32,
+    must_understand: bool,
+    scope: &[&str],
+) -> Result<(String, String), String> {
+    let w = write_value(model, ty, "(*i2d_o)", scope, 1, "            ")?;
+    let r = read_value(model, ty, "(*i2d_o)", scope, 1, "                ")?;
+    let write = format!(
+        "    {{\n\
+         \x20       const auto& i2d_o = {expr};\n\
+         \x20       if (writer.xcdr2) {{\n\
+         \x20           if (!int2dds_cdr_write_bool(&writer, i2d_o.has_value())) return false;\n\
+         \x20           if (i2d_o.has_value()) {{\n{}\
+         \x20           }}\n\
+         \x20       }} else {{\n\
+         \x20           size_t i2d_pid = 0;\n\
+         \x20           if (!int2dds_cdr_write_pid_begin(&writer, {mid}u, &i2d_pid)) return false;\n\
+         \x20           if (i2d_o.has_value()) {{\n{}\
+         \x20           }}\n\
+         \x20           if (!int2dds_cdr_write_pid_finalize(&writer, {mid}u, {must_understand}, i2d_pid)) return false;\n\
+         \x20       }}\n\
+         \x20   }}\n",
+        indent_lines(&w, "    "),
+        indent_lines(&w, "    ")
+    );
+    let read = format!(
+        "    {{\n\
+         \x20       auto& i2d_o = {expr};\n\
+         \x20       if (reader.xcdr2) {{\n\
+         \x20           bool i2d_present = false;\n\
+         \x20           if (!int2dds_cdr_read_bool(&reader, &i2d_present)) return false;\n\
+         \x20           if (i2d_present) {{\n\
+         \x20               i2d_o.emplace();\n{r}\
+         \x20           }} else {{\n\
+         \x20               i2d_o.reset();\n\
+         \x20           }}\n\
+         \x20       }} else {{\n\
+         \x20           uint32_t i2d_pmid = 0;\n\
+         \x20           uint32_t i2d_plen = 0;\n\
+         \x20           bool i2d_psentinel = false;\n\
+         \x20           if (!int2dds_cdr_read_pid_header(&reader, &i2d_pmid, &i2d_plen, &i2d_psentinel)) return false;\n\
+         \x20           if (i2d_psentinel) return false;\n\
+         \x20           if (i2d_plen == 0) {{\n\
+         \x20               i2d_o.reset();\n\
+         \x20           }} else {{\n\
+         \x20               const size_t i2d_pstart = int2dds_cdr_reader_position(&reader);\n\
+         \x20               if (i2d_plen > reader.len - i2d_pstart) return false;\n\
+         \x20               i2d_o.emplace();\n{r}\
+         \x20               const size_t i2d_pused = int2dds_cdr_reader_position(&reader) - i2d_pstart;\n\
+         \x20               if (i2d_pused > i2d_plen) return false;\n\
+         \x20               if (i2d_pused < i2d_plen && !int2dds_cdr_skip_bytes(&reader, i2d_plen - i2d_pused)) return false;\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n"
+    );
+    Ok((write, read))
+}
+
 fn emit_mutable_serializers(
     out: &mut String,
     model: &IdlModel,
@@ -703,10 +904,18 @@ fn emit_mutable_serializers(
 
     let mut write = String::new();
     let mut cases = String::new();
+    let mut resets = String::new();
     for (k, m) in s.members.iter().enumerate() {
         let mid = ids[k];
         let mu = m.must_understand;
-        let expr = format!("value.{}()", id(&m.name));
+        // An absent optional member is not written at all; its value lives behind the holder.
+        let expr = if m.is_optional {
+            resets.push_str(&format!("    value.{}().reset();\n", id(&m.name)));
+            format!("(*value.{}())", id(&m.name))
+        } else {
+            format!("value.{}()", id(&m.name))
+        };
+        let member_start = write.len();
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         let value_write =
             write_value(model, &m.resolved_type, &expr, scope, 1, "        ").map_err(context)?;
@@ -754,8 +963,19 @@ fn emit_mutable_serializers(
                  \x20       }}\n    }}\n"
             ));
         }
+        let emplace = if m.is_optional {
+            let block = write.split_off(member_start);
+            write.push_str(&format!(
+                "    if (value.{}().has_value()) {{\n{}    }}\n",
+                id(&m.name),
+                indent_lines(&block, "    ")
+            ));
+            format!("            value.{}().emplace();\n", id(&m.name))
+        } else {
+            String::new()
+        };
         cases.push_str(&format!(
-            "        case {mid}u: {{\n{value_read}            i2d_seen[{k}] = true;\n            break;\n        }}\n"
+            "        case {mid}u: {{\n{emplace}{value_read}            i2d_seen[{k}] = true;\n            break;\n        }}\n"
         ));
     }
 
@@ -780,18 +1000,18 @@ fn emit_mutable_serializers(
     );
 
     // Members may arrive in any order, an unknown id is skipped, a repeated id keeps the last
-    // value, and every declared member must be present; a member that reads past its own
-    // declared length is malformed.
+    // value, and every declared member except an optional one must be present; a member that
+    // reads past its own declared length is malformed.
     let seen_decl =
-        if n == 0 { String::new() } else { format!("    bool i2d_seen[{n}] = {{}};\n") };
+        if n == 0 { String::new() } else { format!("    bool i2d_seen[{n}] = {{}};\n{resets}") };
+    let required: Vec<usize> =
+        s.members.iter().enumerate().filter(|(_, m)| !m.is_optional).map(|(k, _)| k).collect();
     let missing = if n == 0 {
         "    (void)value;\n".to_string()
+    } else if required.is_empty() {
+        "    (void)i2d_seen;\n".to_string()
     } else {
-        format!(
-            "    for (size_t i2d_k = 0; i2d_k < {n}; ++i2d_k) {{\n\
-             \x20       if (!i2d_seen[i2d_k]) return false;\n\
-             \x20   }}\n"
-        )
+        required.iter().map(|k| format!("    if (!i2d_seen[{k}]) return false;\n")).collect()
     };
     let member_loop = |header: &str| {
         format!(

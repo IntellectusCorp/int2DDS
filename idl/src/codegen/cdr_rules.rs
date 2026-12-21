@@ -163,9 +163,16 @@ fn raw_min_wire_size(model: &IdlModel, ty: &ResolvedType) -> usize {
                         .base_type
                         .as_ref()
                         .map_or(0, |b| raw_min_wire_size(model, &ResolvedType::Struct(b.clone())));
+                    // An optional member may be left out entirely (MUTABLE) or take one flag byte.
                     s.members
                         .iter()
-                        .map(|m| raw_min_wire_size(model, &m.resolved_type))
+                        .map(|m| {
+                            if m.is_optional {
+                                0
+                            } else {
+                                raw_min_wire_size(model, &m.resolved_type)
+                            }
+                        })
                         .fold(base, usize::saturating_add)
                 });
             let unions = model
