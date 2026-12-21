@@ -1,8 +1,11 @@
 //! Per-participant state both halves of the TCP transport share.
 //!
 //! Socket tuning applied to every stream, the reconnect backoff a failed peer
-//! earns, and the queue that carries a participant's own user data past the
-//! socket. The registry knows nothing about RTPS packet contents.
+//! earns, the queue that carries a participant's own user data past the
+//! socket, and the connections both halves use: those peers opened here, which
+//! replies are written to, and those this participant opened without a
+//! listener, which the listening task reads. The registry knows nothing about
+//! RTPS packet contents.
 
 use std::io;
 use std::net::SocketAddr;
@@ -18,7 +21,7 @@ use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::transport::error::{transport_io_error, TransportErrorCode};
 use crate::rtps::transport::framing::{FrameBufferPool, FrameKind};
 use crate::rtps::transport::plugin::IncomingMessage;
-use crate::rtps::transport::tcp::sync_connection::SEND_QUEUE_BYTE_BUDGET;
+use crate::rtps::transport::tcp::sync_connection::{OutboundConnection, SEND_QUEUE_BYTE_BUDGET};
 
 /// OS keepalive tuning applied to every inbound and outbound stream.
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +141,9 @@ pub(crate) struct ConnectionRegistry {
     self_delivery_rx: Mutex<Option<Receiver<IncomingMessage>>>,
     self_delivery_bytes: Arc<AtomicUsize>,
     self_delivery_waker: Mutex<Option<Arc<Waker>>>,
+
+    accepted: DashMap<SocketAddr, Arc<OutboundConnection>>,
+    handed_over: Mutex<Vec<Arc<OutboundConnection>>>,
 }
 
 impl ConnectionRegistry {
@@ -156,6 +162,47 @@ impl ConnectionRegistry {
             self_delivery_rx: Mutex::new(Some(self_delivery_rx)),
             self_delivery_bytes: Arc::new(AtomicUsize::new(0)),
             self_delivery_waker: Mutex::new(None),
+            accepted: DashMap::new(),
+            handed_over: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn add_accepted(&self, source: SocketAddr, connection: Arc<OutboundConnection>) {
+        self.accepted.insert(source, connection);
+    }
+
+    pub(crate) fn accepted_from(&self, source: &SocketAddr) -> Option<Arc<OutboundConnection>> {
+        self.accepted.get(source).map(|entry| Arc::clone(entry.value()))
+    }
+
+    /// Forget `connection` unless a newer one from the same address replaced it.
+    pub(crate) fn remove_accepted(&self, source: SocketAddr, connection: &Arc<OutboundConnection>) {
+        self.accepted.remove_if(&source, |_, current| Arc::ptr_eq(current, connection));
+    }
+
+    /// Give a connection this participant opened to the listening task, which
+    /// reads from then on what the peer sends back over it.
+    pub(crate) fn hand_over(&self, connection: Arc<OutboundConnection>) {
+        connection.read_by_listener();
+        match self.handed_over.lock() {
+            Ok(mut handed_over) => handed_over.push(connection),
+            Err(poisoned) => poisoned.into_inner().push(connection),
+        }
+        self.wake_listener();
+    }
+
+    pub(crate) fn take_handed_over(&self) -> Vec<Arc<OutboundConnection>> {
+        match self.handed_over.lock() {
+            Ok(mut handed_over) => std::mem::take(&mut *handed_over),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    fn wake_listener(&self) {
+        if let Ok(guard) = self.self_delivery_waker.lock() {
+            if let Some(waker) = guard.as_ref() {
+                let _ = waker.wake();
+            }
         }
     }
 
