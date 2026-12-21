@@ -112,7 +112,7 @@ pub trait SequenceSerialize: CdrSerializerCommon + PrimitiveSerialize + StringSe
         self.serialize_u32(length)?;
         self.buffer_mut().reserve(data.len());
         for &value in data {
-            self.buffer_mut().push(value as u8);
+            self.serialize_char(value)?;
         }
         Ok(())
     }
