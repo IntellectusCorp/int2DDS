@@ -1142,8 +1142,18 @@ fn emit_union(
     // no member is malformed unless a default member exists.
     let disc_write = write_value(model, &u.discriminant_type, "value._d()", scope, 0, "    ")
         .map_err(context)?;
-    let disc_read =
-        read_value(model, &u.discriminant_type, "i2d_d", scope, 0, "    ").map_err(context)?;
+    // An enum discriminator is read as its integer: a value outside the enum, such as the -1 this
+    // generator writes for a default member, still has to reach the default member.
+    let disc_read = match &u.discriminant_type {
+        ResolvedType::Enum(_) => format!(
+            "    {{\n\
+             \x20       int32_t i2d_raw = 0;\n\
+             \x20       if (!int2dds_cdr_read_enum(&reader, &i2d_raw)) return false;\n\
+             \x20       i2d_d = static_cast<{disc}>(i2d_raw);\n\
+             \x20   }}\n"
+        ),
+        _ => read_value(model, &u.discriminant_type, "i2d_d", scope, 0, "    ").map_err(context)?,
+    };
     let mut write_cases = String::new();
     let mut read_cases = String::new();
     for b in &branches {
