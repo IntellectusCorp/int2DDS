@@ -90,6 +90,50 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     Ok(out)
 }
 
+/// A C++ string literal holding `text`.
+fn string_literal(text: &str) -> String {
+    let mut lit = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => lit.push_str("\\\""),
+            '\\' => lit.push_str("\\\\"),
+            '\n' => lit.push_str("\\n"),
+            '\r' => lit.push_str("\\r"),
+            '\t' => lit.push_str("\\t"),
+            // Octal escapes stop after three digits, unlike \x, so a following digit in the
+            // string cannot be absorbed into the escape.
+            c if (c as u32) < 0x20 || c == '\x7f' => lit.push_str(&format!("\\{:03o}", c as u32)),
+            c => lit.push(c),
+        }
+    }
+    lit.push('"');
+    lit
+}
+
+/// The brace initializer for a member's `@default` value, or None when the value has no
+/// C++ literal form for the member's type (the member is then value-initialized).
+fn default_initializer(value: &ConstValue, ty: &ResolvedType, cpp: &str) -> Option<String> {
+    use ResolvedType as T;
+    let integer = matches!(
+        ty,
+        T::I8 | T::U8 | T::UInt8 | T::I16 | T::U16 | T::I32 | T::U32 | T::I64 | T::U64
+    );
+    Some(match (value, ty) {
+        (ConstValue::Int(v), _) if integer || matches!(ty, T::F32 | T::F64) => {
+            format!("{{static_cast<{cpp}>({v}LL)}}")
+        }
+        (ConstValue::Float(v), T::F32 | T::F64) if v.is_finite() => {
+            format!("{{static_cast<{cpp}>({v:?})}}")
+        }
+        (ConstValue::Bool(v), T::Bool) => format!("{{{v}}}"),
+        (ConstValue::Str(v), T::String { .. }) => format!("{{{}}}", string_literal(v)),
+        (ConstValue::Ident(v), T::Enum(_)) => {
+            format!("{{{cpp}::{}}}", id(v.rsplit("::").next().unwrap_or(v)))
+        }
+        _ => return None,
+    })
+}
+
 /// Whether a struct or union of this file holds a float128, directly or inside a collection.
 fn uses_float128(model: &IdlModel) -> bool {
     fn has(ty: &ResolvedType) -> bool {
@@ -433,26 +477,7 @@ fn emit_constants(
             (ConstValue::Int(v), _) => v.to_string(),
             (ConstValue::Float(v), _) => format!("{:?}", v),
             (ConstValue::Bool(v), _) => v.to_string(),
-            (ConstValue::Str(v), _) => {
-                let mut lit = String::from("\"");
-                for ch in v.chars() {
-                    match ch {
-                        '"' => lit.push_str("\\\""),
-                        '\\' => lit.push_str("\\\\"),
-                        '\n' => lit.push_str("\\n"),
-                        '\r' => lit.push_str("\\r"),
-                        '\t' => lit.push_str("\\t"),
-                        // Octal escapes stop after three digits, unlike \x, so a following
-                        // digit in the string cannot be absorbed into the escape.
-                        c if (c as u32) < 0x20 || c == '\x7f' => {
-                            lit.push_str(&format!("\\{:03o}", c as u32))
-                        }
-                        c => lit.push(c),
-                    }
-                }
-                lit.push('"');
-                lit
-            }
+            (ConstValue::Str(v), _) => string_literal(v),
             // Enumerators of an enum class are only reachable through the enum's name.
             (ConstValue::Ident(v), ResolvedType::Enum(_)) => format!("{}::{}", ty, id(v)),
             (ConstValue::Ident(v), _) => id(v),
@@ -527,8 +552,11 @@ fn emit_struct(
             ));
         }
 
-        // An IDL enum defaults to its first enumerator, which is not 0 when @value is used.
-        let init = match &m.resolved_type {
+        // An explicit @default wins; otherwise an IDL enum defaults to its first enumerator,
+        // which is not 0 when @value is used.
+        let explicit =
+            m.default_value.as_ref().and_then(|v| default_initializer(v, &m.resolved_type, &ty));
+        let init = explicit.unwrap_or_else(|| match &m.resolved_type {
             ResolvedType::Enum(name) => {
                 let simple = name.rsplit("::").next().unwrap_or(name);
                 model
@@ -543,7 +571,7 @@ fn emit_struct(
             // Value-initialization zeroes primitives and std::array elements, which are
             // otherwise left indeterminate.
             _ => "{}".to_string(),
-        };
+        });
         fields.push_str(&format!("    {} {}{};\n", ty, f, init));
     }
 
