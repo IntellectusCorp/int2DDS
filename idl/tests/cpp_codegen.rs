@@ -418,7 +418,7 @@ fn build_harness(cxx: &str, tag: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new(tag);
     fs::write(dir.0.join("wire.hpp"), generate(WIRE_IDL).expect("generate wire.hpp")).unwrap();
     fs::write(dir.0.join("harness.cpp"), HARNESS).unwrap();
-    compile(cxx, &dir.0, "harness.cpp", Some("harness"), &["-std=c++14"]).expect("harness builds");
+    compile(cxx, &dir.0, "harness.cpp", Some("harness"), &["-std=c++11"]).expect("harness builds");
     let exe = dir.0.join("harness");
     (dir, exe)
 }
@@ -444,12 +444,11 @@ fn corpus_headers_compile() {
         .collect();
     files.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sensor_data.idl"));
     files.sort();
-    let variants: [&[&str]; 4] = [
-        &["-std=c++14"],
-        &["-std=c++17"],
-        &["-std=c++20"],
-        &["-std=c++14", "-fno-exceptions", "-fno-rtti"],
-    ];
+    let mut variants: Vec<Vec<&str>> = Vec::new();
+    for std in ["-std=c++11", "-std=c++14", "-std=c++17", "-std=c++20"] {
+        variants.push(vec![std]);
+        variants.push(vec![std, "-fno-exceptions", "-fno-rtti"]);
+    }
     for file in &files {
         let src = fs::read_to_string(file).unwrap();
         let name = file.file_stem().unwrap().to_string_lossy().to_string();
@@ -457,7 +456,7 @@ fn corpus_headers_compile() {
         fs::write(dir.0.join(format!("{}.hpp", name)), header).unwrap();
         let tu = format!("{}.cpp", name);
         fs::write(dir.0.join(&tu), format!("#include \"{}.hpp\"\n", name)).unwrap();
-        for flags in variants {
+        for flags in &variants {
             if let Err(e) = compile(&cxx, &dir.0, &tu, None, flags) {
                 panic!("{} with {:?} failed:\n{}", name, flags, e);
             }
@@ -602,7 +601,7 @@ fn included_idl_headers_are_included() {
     fs::write(dir.0.join("common.hpp"), common).unwrap();
     fs::write(dir.0.join("robot.hpp"), pose).unwrap();
     fs::write(dir.0.join("robot.cpp"), "#include \"robot.hpp\"\n").unwrap();
-    compile(&cxx, &dir.0, "robot.cpp", None, &["-std=c++14"]).expect("robot.hpp compiles");
+    compile(&cxx, &dir.0, "robot.cpp", None, &["-std=c++11"]).expect("robot.hpp compiles");
 }
 
 #[test]
@@ -644,7 +643,7 @@ fn union_uses_included_constants_and_types() {
     fs::write(dir.0.join("common.hpp"), common).unwrap();
     fs::write(dir.0.join("shape.hpp"), header).unwrap();
     fs::write(dir.0.join("shape.cpp"), "#include \"shape.hpp\"\n").unwrap();
-    compile(&cxx, &dir.0, "shape.cpp", None, &["-std=c++14"]).expect("shape.hpp compiles");
+    compile(&cxx, &dir.0, "shape.cpp", None, &["-std=c++11"]).expect("shape.hpp compiles");
 }
 
 #[test]
@@ -683,7 +682,7 @@ fn included_idl_keeps_its_directory() {
         return;
     };
     fs::write(out.join("robot.cpp"), "#include \"robot.hpp\"\n").unwrap();
-    compile(&cxx, &out, "robot.cpp", None, &["-std=c++14"]).expect("robot.hpp compiles");
+    compile(&cxx, &out, "robot.cpp", None, &["-std=c++11"]).expect("robot.hpp compiles");
 }
 
 #[test]
@@ -739,7 +738,7 @@ fn every_idl_include_is_carried_over() {
         "#include \"result.hpp\"\nstatic_assert(RETCODE_OK == 0 && Echo_Hash == 0x1234, \"\");\n",
     )
     .unwrap();
-    compile(&cxx, &out, "user.cpp", None, &["-std=c++14"]).expect("user.cpp compiles");
+    compile(&cxx, &out, "user.cpp", None, &["-std=c++11"]).expect("user.cpp compiles");
 }
 
 #[test]
@@ -778,7 +777,7 @@ module namespace {
     let dir = TempDir::new("keywords");
     fs::write(dir.0.join("kw.hpp"), header).unwrap();
     fs::write(dir.0.join("kw.cpp"), "#include \"kw.hpp\"\n").unwrap();
-    for std in ["-std=c++14", "-std=c++20"] {
+    for std in ["-std=c++11", "-std=c++20"] {
         compile(&cxx, &dir.0, "kw.cpp", None, &[std]).unwrap_or_else(|e| panic!("{}: {}", std, e));
     }
 }
@@ -898,7 +897,7 @@ fn bitmask_bitset_inheritance_match_rust_core() {
     let dir = TempDir::new("bb");
     fs::write(dir.0.join("bb.hpp"), generate(BB_IDL).expect("generate bb.hpp")).unwrap();
     fs::write(dir.0.join("bb.cpp"), BB_HARNESS).unwrap();
-    compile(&cxx, &dir.0, "bb.cpp", Some("bb"), &["-std=c++14"]).expect("bb harness builds");
+    compile(&cxx, &dir.0, "bb.cpp", Some("bb"), &["-std=c++11"]).expect("bb harness builds");
     let exe = dir.0.join("bb");
     let out = run(&exe, &[]);
     let mut lines: Vec<&str> = out.lines().collect();
@@ -1063,7 +1062,7 @@ fn wide_strings_match_rust_core() {
     let dir = TempDir::new("wide");
     fs::write(dir.0.join("wd.hpp"), generate(WIDE_IDL).expect("generate wd.hpp")).unwrap();
     fs::write(dir.0.join("wd.cpp"), WIDE_HARNESS).unwrap();
-    compile(&cxx, &dir.0, "wd.cpp", Some("wd"), &["-std=c++14"]).expect("wide harness builds");
+    compile(&cxx, &dir.0, "wd.cpp", Some("wd"), &["-std=c++11"]).expect("wide harness builds");
     let exe = dir.0.join("wd");
     assert_eq!(
         run(&exe, &[]).lines().collect::<Vec<_>>(),
@@ -1220,7 +1219,7 @@ fn unions_match_rust_core() {
     let dir = TempDir::new("union");
     fs::write(dir.0.join("un.hpp"), generate(UNION_IDL).expect("generate un.hpp")).unwrap();
     fs::write(dir.0.join("un.cpp"), UNION_HARNESS).unwrap();
-    compile(&cxx, &dir.0, "un.cpp", Some("un"), &["-std=c++14"]).expect("union harness builds");
+    compile(&cxx, &dir.0, "un.cpp", Some("un"), &["-std=c++11"]).expect("union harness builds");
     let exe = dir.0.join("un");
     assert_eq!(
         run(&exe, &[]).lines().collect::<Vec<_>>(),

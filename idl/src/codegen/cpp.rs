@@ -1,4 +1,4 @@
-//! C++14 header code generation backend.
+//! C++11 header code generation backend.
 
 use super::cdr_rules;
 use super::type_info_rules;
@@ -372,7 +372,7 @@ fn emit_constants(
         switch_namespace(out, open, scope);
 
         let ty = match &c.resolved_type {
-            // std::string is not a literal type in C++14, so it cannot be constexpr.
+            // A std::string cannot be a constexpr variable, so string constants are C strings.
             ResolvedType::String { .. } => "const char*".to_string(),
             t @ (ResolvedType::Bool
             | ResolvedType::Char

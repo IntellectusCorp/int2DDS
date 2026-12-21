@@ -206,7 +206,7 @@ Generates Rust, C, C++, Python, C#, and Java code from OMG IDL files.
 OPTIONS:
     -r, --rust <PATH>         Generate Rust output to PATH
     -c, --c-header <PATH>     Generate C header output to PATH
-    --cpp <DIR>               Generate C++14 headers under DIR (one <name>.hpp per IDL file)
+    --cpp <DIR>               Generate C++11 headers under DIR (one <name>.hpp per IDL file)
     -p, --python <PATH>       Generate Python output to PATH
     -s, --csharp <PATH>       Generate C# output to PATH
     -j, --java <DIR>          Generate Java output under DIR (a directory: one
