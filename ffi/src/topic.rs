@@ -712,7 +712,8 @@ pub unsafe extern "C" fn int2dds_contentfilteredtopic_set_enabled(
 ///
 /// Extends int2dds_create_topic by also providing all field metadata (name, type)
 /// needed for get_field_value() support. This enables ContentFilteredTopic
-/// reader-side filtering in the serialized path.
+/// reader-side filtering in the serialized path. Mutable types get no field
+/// descriptors, so filtering is unavailable for them.
 ///
 /// # Safety
 /// - Same as int2dds_create_topic
@@ -815,7 +816,9 @@ pub unsafe extern "C" fn int2dds_create_topic_with_field_descriptors(
         ti.build_type_identifier(),
         ti.build_type_object(),
     );
-    type_support.set_all_fields(all_fields);
+    if !matches!(ext_kind, ExtensibilityKind::Mutable) {
+        type_support.set_all_fields(all_fields);
+    }
 
     finalize_topic(
         participant_ref,

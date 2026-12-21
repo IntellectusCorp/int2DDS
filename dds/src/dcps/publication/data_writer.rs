@@ -831,29 +831,16 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 self.type_support.compute_key_from_serialized_key(data as &dyn Any, key)
             })?;
 
-        let type_support = self.type_support.clone();
-        let seq_num;
-        {
-            let rtps_writer = self.get_rtps_writer()?;
-            let change = rtps_writer.new_change_with_rpc_callback(
-                ChangeKind::Alive,
-                instance_handle,
-                Some(timestamp.into()),
-                Box::new(move |guid, seq| {
-                    on_identity_assigned(data, guid, seq);
-                    let mut payload = type_support
-                        .serialize(data as &dyn Any, Some(&format))
-                        .unwrap_or_default()
-                        .to_vec();
-                    set_payload_padding_option(&mut payload);
-                    payload
-                }),
-            );
-            seq_num = change.sequence_number();
-            let mut datawriter_cache =
-                self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            datawriter_cache.add_change_with_cleanup(Arc::new(change), false)?;
-        }
+        let guid = self.guid;
+        let seq_num = self.add_change_pooled_with(
+            ChangeKind::Alive,
+            instance_handle,
+            Some(timestamp.into()),
+            |seq, buf| {
+                on_identity_assigned(data, guid, seq);
+                self.type_support.serialize_into(data as &dyn Any, buf, Some(&format))
+            },
+        )?;
 
         self.update_liveliness()?;
         Ok((self.guid, seq_num))
@@ -1455,7 +1442,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         kind: ChangeKind,
         handle: InstanceHandle,
         source_timestamp: Option<RtpsTime>,
-        fill: impl FnOnce(&mut Vec<u8>) -> DdsResult<()>,
+        fill: impl FnOnce(SequenceNumber, &mut Vec<u8>) -> DdsResult<()>,
     ) -> DdsResult<SequenceNumber> {
         let rtps_writer = self.get_rtps_writer()?;
 
@@ -1480,7 +1467,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         };
 
         // 3. Fill the reused buffer
-        fill(change.data_mut())?;
+        fill(seq_num, change.data_mut())?;
         set_payload_padding_option(change.data_mut());
         let max_message_size = crate::common::env::get_max_message_size();
         change
@@ -1519,7 +1506,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         source_timestamp: Option<RtpsTime>,
     ) -> DdsResult<SequenceNumber> {
-        self.add_change_pooled_with(kind, handle, source_timestamp, |buf| {
+        self.add_change_pooled_with(kind, handle, source_timestamp, |_, buf| {
             self.type_support.serialize_into(data, buf, Some(format))
         })
     }
@@ -1533,7 +1520,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         handle: InstanceHandle,
         source_timestamp: Option<RtpsTime>,
     ) -> DdsResult<SequenceNumber> {
-        self.add_change_pooled_with(kind, handle, source_timestamp, |buf| {
+        self.add_change_pooled_with(kind, handle, source_timestamp, |_, buf| {
             buf.extend_from_slice(bytes);
             Ok(())
         })
