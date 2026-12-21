@@ -38,7 +38,7 @@ use crate::{
             count_filter::should_accept_count,
             entity_id::EntityId,
             guid::{Guid, GuidPrefix},
-            locator::{observed_quic_locators, same_host_locators, Locator},
+            locator::{observed_quic_locators, observed_tcp_locators, same_host_locators, Locator},
             parameters::ParameterList,
             rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
             sequence::SequenceNumber,
@@ -1399,6 +1399,10 @@ impl SedpLogic {
         let observed = match participant.quic_source(remote_prefix) {
             Some(source) => observed_quic_locators(remote_prefix, &locators, source),
             None => locators,
+        };
+        let observed = match participant.tcp_source(remote_prefix) {
+            Some(source) => observed_tcp_locators(remote_prefix, &observed, source),
+            None => observed,
         };
         participant.routed_locators(remote_prefix, observed)
     }
@@ -5251,7 +5255,7 @@ mod tests {
                     prefix,
                     TcpConfig {
                         initial_peers: vec!["127.0.0.1:7400".parse().unwrap()],
-                        bind_port: Some(0),
+                        bind_port: Ok(crate::rtps::transport::bind_port::BindPort::Ephemeral),
                         ..TcpConfig::default()
                     },
                 )
@@ -5468,7 +5472,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, nat_source());
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
@@ -5488,7 +5492,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, nat_source());
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply_to_nat_source()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![reply_to_nat_source()]);
@@ -5502,7 +5506,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, loopback_source);
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         let reply = vec![Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::LOCALHOST, 40001)];
         assert_eq!(data.metatraffic_unicast_locator_list(), &reply);
@@ -5514,7 +5518,7 @@ mod tests {
         let (_participant, sedp_logic) = logic_for_reversal();
         let mut data = announced_without_a_quic_listener();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert!(data.metatraffic_unicast_locator_list().is_empty());
         assert!(data.default_unicast_locator_list().is_empty());
@@ -5525,7 +5529,7 @@ mod tests {
         let (_participant, sedp_logic) = logic_for_reversal();
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
@@ -5539,7 +5543,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, loopback_source);
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
     }
@@ -5770,7 +5774,7 @@ mod tests {
         let mut data =
             announced_by(INTRODUCED, &[private_quic_locator(), second_nic_quic_locator()]);
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         let routed = vec![routed_from(INTRODUCED, &private_quic_locator())];
         assert_eq!(data.metatraffic_unicast_locator_list(), &routed);
@@ -5784,7 +5788,7 @@ mod tests {
         let (_participant, sedp_logic) = logic_with_a_bridge();
         let mut data = announced_by(INTRODUCED, &[private_quic_locator()]);
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(
             data.metatraffic_unicast_locator_list(),
@@ -5798,7 +5802,7 @@ mod tests {
         participant.note_quic_source(BEHIND_NAT, nat_source());
         let mut data = announced_from_a_private_address();
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
         assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
@@ -5812,7 +5816,7 @@ mod tests {
         participant.note_quic_source(INTRODUCED, nat_source());
         let mut data = announced_by(INTRODUCED, &[]);
 
-        sedp_logic.resolve_quic_locators(&mut data).expect("redirected");
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
 
         let reply = Locator::from_quic_v4_reply(INTRODUCED, Ipv4Addr::new(203, 0, 113, 5), 40001);
         assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply.clone()]);
