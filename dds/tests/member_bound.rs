@@ -685,3 +685,178 @@ fn zero_bound_key_has_the_unbounded_instance_handle() {
     teardown(zero_participant);
     teardown(plain_participant);
 }
+
+#[derive(DdsType)]
+#[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+struct TrimKey {
+    #[dds(key, bound = 2, try_construct = "trim")]
+    id: String,
+    value: u32,
+}
+
+#[derive(DdsType)]
+#[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+struct DefaultKey {
+    #[dds(key, bound = 2, try_construct = "use_default")]
+    id: String,
+    value: u32,
+}
+
+/// A writer of `UnboundedKey` and a reader of `R` on one topic, in two participants.
+fn setup_unbounded_writer<R: DdsType + Clone + std::fmt::Debug + 'static>(
+    name: &str,
+    representation: DataRepresentationId,
+) -> (DomainParticipant, DomainParticipant, DataWriter<UnboundedKey>, DataReader<R>) {
+    let domain_id = next_domain_id();
+    let participant = || {
+        DomainParticipantFactory::get_instance()
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap()
+    };
+    let (writer_participant, reader_participant) = (participant(), participant());
+    let reliability = ReliabilityQosPolicy {
+        kind: ReliabilityQosPolicyKind::Reliable,
+        max_blocking_time: Duration { sec: 1, nanosec: 0 },
+    };
+    let data_representation = DataRepresentationQosPolicy { value: vec![representation] };
+    let writer_topic = writer_participant
+        .create_topic::<UnboundedKey>(name, name, TopicQos::default(), None, StatusMask::default())
+        .unwrap();
+    let writer = writer_participant
+        .create_publisher(PublisherQos::default(), None, StatusMask::default())
+        .unwrap()
+        .create_datawriter::<UnboundedKey>(
+            &writer_topic,
+            DataWriterQos {
+                reliability,
+                data_representation: data_representation.clone(),
+                ..Default::default()
+            },
+            None,
+            StatusMask::default(),
+        )
+        .unwrap();
+    let reader_topic = reader_participant
+        .create_topic::<R>(name, name, TopicQos::default(), None, StatusMask::default())
+        .unwrap();
+    let reader = reader_participant
+        .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+        .unwrap()
+        .create_datareader::<R>(
+            &reader_topic,
+            DataReaderQos {
+                reliability,
+                data_representation,
+                history: HistoryQosPolicy {
+                    kind: HistoryQosPolicyKind::KeepAll,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            StatusMask::default(),
+        )
+        .unwrap();
+    wait_for_writer_status(&writer, StatusMask::PUBLICATION_MATCHED, Duration::from_seconds(10))
+        .unwrap();
+    (writer_participant, reader_participant, writer, reader)
+}
+
+/// `INT2DDS_XTYPES_RTI_KEY_COMPAT` for one test: a reader then matches a writer whose key bound
+/// is larger than its own.
+struct RtiKeyCompat;
+
+impl RtiKeyCompat {
+    fn on() -> Self {
+        int2dds::common::env::set_xtypes_rti_key_compat(true);
+        Self
+    }
+}
+
+impl Drop for RtiKeyCompat {
+    fn drop(&mut self) {
+        int2dds::common::env::set_xtypes_rti_key_compat(false);
+    }
+}
+
+/// An over-bound key the reader's `try_construct` keeps: the sample and the dispose that follow
+/// reach one instance, both with the writer's KeyHash and, when a writer sends none, through the
+/// handle the reader derives from each payload.
+fn over_bound_key_reaches_one_instance<R>(name: &str, expected: R)
+where
+    R: DdsType + Clone + PartialEq + std::fmt::Debug + 'static,
+{
+    let _key_compat = RtiKeyCompat::on();
+    let sent = UnboundedKey { id: "abc".into(), value: 1 };
+    for representation in [
+        DataRepresentationId::XcdrDataRepresentation,
+        DataRepresentationId::Xcdr2DataRepresentation,
+    ] {
+        let (writer_participant, reader_participant, writer, reader) =
+            setup_unbounded_writer::<R>(name, representation);
+        let take = || {
+            wait_for_reader_status(&reader, StatusMask::DATA_AVAILABLE, Duration::from_seconds(5))
+                .unwrap();
+            reader
+                .take(
+                    1,
+                    &[SampleStateKind::ANY_SAMPLE_STATE],
+                    &[ViewStateKind::ANY_VIEW_STATE],
+                    &[InstanceStateKind::ANY_INSTANCE_STATE],
+                )
+                .unwrap()
+                .remove(0)
+        };
+
+        writer.write(&sent, InstanceHandle::NIL).unwrap();
+        let alive = take();
+        assert_eq!(alive.data().unwrap(), expected, "{representation:?}");
+        let handle = alive.sample_info().instance_handle;
+        assert_ne!(handle, InstanceHandle::NIL, "{representation:?}");
+
+        writer.dispose(&sent, InstanceHandle::NIL).unwrap();
+        let disposed = take().sample_info();
+        assert_eq!(disposed.instance_handle, handle, "{representation:?}");
+        assert_eq!(
+            disposed.instance_state,
+            InstanceStateKind::NOT_ALIVE_DISPOSED_INSTANCE_STATE,
+            "{representation:?}"
+        );
+        teardown(writer_participant);
+        teardown(reader_participant);
+
+        let writer_support = <UnboundedKey as DdsType>::TypeSupport::default();
+        let reader_support = R::TypeSupport::default();
+        let format = match representation {
+            DataRepresentationId::Xcdr2DataRepresentation => SerializationFormat::Xcdr {
+                extensibility_kind: ExtensibilityKind::Appendable,
+                use_delimiters: true,
+            },
+            _ => SerializationFormat::Cdr,
+        };
+        let data = reader_support
+            .deserialize(&writer_support.serialize(&sent, Some(&format)).unwrap(), Some(&format))
+            .unwrap();
+        let key = reader_support
+            .deserialize_key_payload(&writer_support.serialize_key_payload(&sent, &format).unwrap())
+            .unwrap();
+        let from_data = reader_support.compute_key(&*data);
+        assert_ne!(from_data, InstanceHandle::NIL, "{representation:?}");
+        assert_eq!(reader_support.compute_key(&*key), from_data, "{representation:?}");
+    }
+}
+
+#[test]
+fn trimmed_key_reaches_one_instance() {
+    over_bound_key_reaches_one_instance("TrimKey", TrimKey { id: "ab".into(), value: 1 });
+}
+
+#[test]
+fn defaulted_key_reaches_one_instance() {
+    over_bound_key_reaches_one_instance("DefaultKey", DefaultKey { id: String::new(), value: 1 });
+}
