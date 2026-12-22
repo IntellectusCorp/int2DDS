@@ -23,6 +23,7 @@ use crate::dcps::infrastructure::qos_policy::{
     PROP_TCP_TLS_HANDSHAKE_TIMEOUT_MS, PROP_TCP_UNACKED_TIMEOUT_MS, PROP_TRANSPORT,
     PROP_USER_MULTICAST_OFFSET, PROP_USER_UNICAST_OFFSET,
 };
+use crate::rtps::transport::bind_port::{bind_port_from_property, BindPort};
 use crate::rtps::transport::peer_spec::{PeerSpec, DEFAULT_PARTICIPANTS_PER_HOST};
 use crate::rtps::transport::port_manager::PortManager;
 use crate::rtps::transport::tcp::sync_connection::SEND_QUEUE_BYTE_BUDGET;
@@ -113,7 +114,7 @@ fn resolve_multicast_enabled(
 #[derive(Debug, Clone)]
 pub(crate) struct TcpConfig {
     pub transport_type: TransportType,
-    pub bind_port: Option<u16>,
+    pub bind_port: Result<BindPort, String>,
     pub public_address: Option<SocketAddr>,
     pub initial_peers: Vec<PeerSpec>,
     pub peer_search_slots: u32,
@@ -146,7 +147,7 @@ impl TransportConfig for TcpConfig {
                 .find_property(PROP_TRANSPORT)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(crate::rtps::transport::get_transport_type),
-            bind_port: prop_parse::<u16>(property, PROP_TCP_BIND_PORT),
+            bind_port: bind_port_from_property(property, PROP_TCP_BIND_PORT),
             public_address: prop_parse::<SocketAddr>(property, PROP_TCP_PUBLIC_ADDRESS),
             initial_peers: property
                 .find_property(PROP_INITIAL_PEERS)
@@ -613,7 +614,7 @@ mod tests {
     #[test]
     fn tcp_config_defaults_when_property_missing() {
         let cfg = TcpConfig::from_property(&PropertyQosPolicy::default(), 0);
-        assert_eq!(cfg.bind_port, None);
+        assert_eq!(cfg.bind_port, Ok(BindPort::Formula));
         assert_eq!(cfg.public_address, None);
         assert!(cfg.nodelay);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1_000));
@@ -657,7 +658,7 @@ mod tests {
         p.add_property(PROP_TCP_SO_RCVBUF, "not-a-number", false);
 
         let cfg = TcpConfig::from_property(&p, 0);
-        assert_eq!(cfg.bind_port, Some(17400));
+        assert_eq!(cfg.bind_port, Ok(BindPort::Fixed(17400)));
         assert!(!cfg.nodelay);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1111));
         assert_eq!(cfg.first_frame_timeout, Duration::from_millis(2222));

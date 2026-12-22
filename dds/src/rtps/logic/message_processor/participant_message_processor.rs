@@ -27,8 +27,8 @@ use crate::{
             entity_id::EntityId,
             guid::Guid,
             locator::{
-                observed_quic_locators, same_host_locators, Locator, LOCATOR_KIND_TCP_V4,
-                LOCATOR_KIND_TCP_V6, LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
+                observed_quic_locators, observed_tcp_locators, same_host_locators, Locator,
+                LOCATOR_KIND_TCP_V4, LOCATOR_KIND_TCP_V6, LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
             },
             rtps_error_code::RtpsResult,
             sequence::SequenceNumber,
@@ -69,7 +69,7 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         }
 
         self.redirect_same_host_locators(&mut spdp_discovered_participant_data, from_addr)?;
-        self.resolve_quic_locators(&mut spdp_discovered_participant_data)?;
+        self.resolve_reachable_locators(&mut spdp_discovered_participant_data)?;
 
         let participant = self.get_upgraded_participant()?;
 
@@ -199,21 +199,26 @@ pub(crate) trait ParticipantMessageProcessor: ParticipantAccessor {
         Ok(())
     }
 
-    /// Resolve both unicast lists for QUIC: a peer heard over QUIC without a
-    /// listener gains a reply locator, and the transport routes the locators of
-    /// a peer the Bridge introduced, heard yet or not.
-    fn resolve_quic_locators(
+    /// Resolve both unicast lists for QUIC and TCP: a peer heard over either
+    /// without a listener gains a reply locator, and the transport routes the
+    /// locators of a peer the Bridge introduced, heard yet or not.
+    fn resolve_reachable_locators(
         &self,
         spdp_discovered_participant_data: &mut SPDPDiscoveredParticipantData,
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
         let remote_prefix = spdp_discovered_participant_data.participant_guid().prefix();
-        let source = participant.quic_source(remote_prefix);
+        let quic_source = participant.quic_source(remote_prefix);
+        let tcp_source = participant.tcp_source(remote_prefix);
 
         let resolve = |announced: &[Locator]| {
-            let observed = match source {
+            let observed = match quic_source {
                 Some(source) => observed_quic_locators(remote_prefix, announced, source),
                 None => announced.to_vec(),
+            };
+            let observed = match tcp_source {
+                Some(source) => observed_tcp_locators(remote_prefix, &observed, source),
+                None => observed,
             };
             participant.routed_locators(remote_prefix, observed)
         };

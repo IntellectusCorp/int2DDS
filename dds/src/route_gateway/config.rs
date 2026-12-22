@@ -79,11 +79,12 @@ pub struct NodeConfig {
     pub initial_peers: Vec<String>,
     /// Optional TCP listen (bind) port for this participant. When omitted, the
     /// formula `7400 + 250 * domain_id + 2 * participant_id` is walked upwards
-    /// until a free port is found. Pin a value only when the port has to be
-    /// known in advance, since a pinned port is used as given and never
-    /// searched around.
+    /// until a free port is found. `-1` runs no listener for a gateway that can
+    /// only dial out, and `0` lets the OS pick the port. Pin a value only when
+    /// the port has to be known in advance, since a pinned port is used as
+    /// given and never searched around.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_port: Option<u16>,
+    pub bind_port: Option<i32>,
     /// Optional TLS configuration. When present, TCP connections are wrapped
     /// in TLS. When absent, plain TCP is used.
     #[serde(default)]
@@ -547,6 +548,18 @@ mod tests {
         };
         let qos = node.to_participant_qos();
         assert_eq!(qos.property.find_property("int2dds.transport.TCPv4.bind_port"), Some("17400"));
+    }
+
+    #[test]
+    fn a_gateway_that_only_dials_out_is_read_from_the_config() {
+        let json = r#"{ "route_gateway": {
+            "local":  { "domain_id": 0, "transport": "udp" },
+            "remote": { "domain_id": 1, "transport": "tcp", "initial_peers": ["1.2.3.4:7400"],
+                        "bind_port": -1 }
+        }}"#;
+        let cfg = RouteGatewayConfig::from_json(json).unwrap();
+        let qos = cfg.remote.to_participant_qos();
+        assert_eq!(qos.property.find_property("int2dds.transport.TCPv4.bind_port"), Some("-1"));
     }
 
     #[test]

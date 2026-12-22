@@ -123,6 +123,8 @@ pub(crate) struct Frame {
 pub(crate) enum ReadOutcome {
     WouldBlock,
     Closed,
+    /// Stopped at the frame limit; more of the stream may already be waiting.
+    FrameLimit,
 }
 
 #[derive(Default)]
@@ -143,6 +145,34 @@ impl FrameReadState {
     where
         R: Read + ?Sized,
     {
+        self.read_up_to(stream, pool, frames, usize::MAX)
+    }
+
+    /// Read until one complete frame has been taken, or the stream has nothing
+    /// more right now.
+    pub(crate) fn read_one<R>(
+        &mut self,
+        stream: &mut R,
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+    ) -> io::Result<ReadOutcome>
+    where
+        R: Read + ?Sized,
+    {
+        self.read_up_to(stream, pool, frames, 1)
+    }
+
+    fn read_up_to<R>(
+        &mut self,
+        stream: &mut R,
+        pool: &Arc<FrameBufferPool>,
+        frames: &mut Vec<Frame>,
+        max_frames: usize,
+    ) -> io::Result<ReadOutcome>
+    where
+        R: Read + ?Sized,
+    {
+        let mut taken = 0;
         loop {
             if self.frame.is_none() {
                 while self.prefix_len < STREAM_HEADER_SIZE {
@@ -196,6 +226,10 @@ impl FrameReadState {
             self.prefix_len = 0;
             self.frame_len = 0;
             frames.push(Frame::new(Bytes::from_owner(owner)));
+            taken += 1;
+            if taken == max_frames {
+                return Ok(ReadOutcome::FrameLimit);
+            }
         }
     }
 
@@ -477,6 +511,7 @@ mod tests {
             match state.read_available(&mut server, &pool, &mut frames).unwrap() {
                 ReadOutcome::WouldBlock => std::thread::yield_now(),
                 ReadOutcome::Closed => break,
+                ReadOutcome::FrameLimit => unreachable!("read_available takes every frame"),
             }
         }
 
@@ -494,6 +529,7 @@ mod tests {
             match partial_state.read_available(&mut partial_server, &pool, &mut partial_frames) {
                 Ok(ReadOutcome::WouldBlock) => std::thread::yield_now(),
                 Ok(ReadOutcome::Closed) => panic!("partial frame reported a clean closure"),
+                Ok(ReadOutcome::FrameLimit) => unreachable!("read_available takes every frame"),
                 Err(error) => break error,
             }
         };

@@ -178,6 +178,7 @@ fn cdr_skip_field(
     data: &[u8],
     pos: usize,
     base: usize,
+    max_align: usize,
     src_le: bool,
     field_type: &CdrFieldType,
 ) -> Option<usize> {
@@ -217,7 +218,7 @@ fn cdr_skip_field(
             Some(aligned + 4)
         }
         CdrFieldType::Int64 | CdrFieldType::UInt64 => {
-            let aligned = align_body(pos, base, 8);
+            let aligned = align_body(pos, base, 8.min(max_align));
             if aligned + 8 > data.len() {
                 return None;
             }
@@ -231,6 +232,7 @@ fn cdr_read_field(
     data: &[u8],
     pos: usize,
     base: usize,
+    max_align: usize,
     src_le: bool,
     field_type: &CdrFieldType,
 ) -> Option<(Parameter, usize)> {
@@ -292,7 +294,7 @@ fn cdr_read_field(
             Some((Parameter::IntegerValue(val as i128), aligned + 2))
         }
         CdrFieldType::Int64 => {
-            let aligned = align_body(pos, base, 8);
+            let aligned = align_body(pos, base, 8.min(max_align));
             if aligned + 8 > data.len() {
                 return None;
             }
@@ -310,7 +312,7 @@ fn cdr_read_field(
             Some((Parameter::IntegerValue(val as i128), aligned + 8))
         }
         CdrFieldType::UInt64 => {
-            let aligned = align_body(pos, base, 8);
+            let aligned = align_body(pos, base, 8.min(max_align));
             if aligned + 8 > data.len() {
                 return None;
             }
@@ -363,6 +365,7 @@ fn cdr_parse_field_value(
     let encoding_id = u16::from_be_bytes([cdr_bytes[0], cdr_bytes[1]]);
     let is_xcdr2 = matches!(encoding_id, 0x0006..=0x000B);
     let src_le = (encoding_id & 1) == 1;
+    let max_align = if is_xcdr2 { 4 } else { 8 };
     let base = 4;
     let mut pos = base;
 
@@ -377,16 +380,17 @@ fn cdr_parse_field_value(
     // Parse fields sequentially until we find the target
     for field in fields {
         if field.name == field_name {
-            return cdr_read_field(cdr_bytes, pos, base, src_le, &field.field_type)
+            return cdr_read_field(cdr_bytes, pos, base, max_align, src_le, &field.field_type)
                 .map(|(param, _)| param)
                 .ok_or_else(|| {
                     DdsError::Error(format!("Failed to parse field '{}' from CDR data", field_name))
                 });
         }
         // Not the target - skip this field
-        pos = cdr_skip_field(cdr_bytes, pos, base, src_le, &field.field_type).ok_or_else(|| {
-            DdsError::Error(format!("Failed to skip field '{}' in CDR data", field.name))
-        })?;
+        pos = cdr_skip_field(cdr_bytes, pos, base, max_align, src_le, &field.field_type)
+            .ok_or_else(|| {
+                DdsError::Error(format!("Failed to skip field '{}' in CDR data", field.name))
+            })?;
     }
 
     Err(DdsError::Error(format!("Field '{}' not found", field_name)))

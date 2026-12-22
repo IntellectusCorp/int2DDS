@@ -2,7 +2,7 @@ use bytes::Bytes;
 
 use crate::common::instance_handle::InstanceHandle;
 use crate::rtps::common::guid::{Guid, GuidPrefix};
-use crate::rtps::common::locator::{udp_locator_kind, LOCATOR_KIND_QUIC_V4};
+use crate::rtps::common::locator::{udp_locator_kind, LOCATOR_KIND_QUIC_V4, LOCATOR_KIND_TCP_V4};
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
 use crate::rtps::common::types::DomainId;
 use crate::rtps::entities::entity::Entity;
@@ -170,6 +170,8 @@ impl DiscoveryUnicastListeningTask {
             participant.remote_is_same_host(remote_prefix, Some(from_addr));
             if locator_kind == LOCATOR_KIND_QUIC_V4 {
                 participant.note_quic_source(remote_prefix, from_addr);
+            } else if locator_kind == LOCATOR_KIND_TCP_V4 {
+                participant.note_tcp_source(remote_prefix, from_addr);
             }
         }
 
