@@ -492,5 +492,7 @@ class CdrReader:
     def member_v1(self) -> Iterator[None]:
         origin = self._origin
         self._origin = self._pos
-        yield
-        self._origin = origin
+        try:
+            yield
+        finally:
+            self._origin = origin
