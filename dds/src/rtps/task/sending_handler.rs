@@ -13,7 +13,6 @@ use crate::rtps::builtin::data::spdp_discovered_participant_data::SPDPDiscovered
 use crate::rtps::common::entity_id::EntityId;
 use crate::rtps::common::guid::{Guid, GuidPrefix};
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
-use crate::rtps::common::sequence::SequenceNumber;
 use crate::rtps::common::types::DomainId;
 use crate::rtps::entities::entity::Entity;
 use crate::rtps::entities::participant::Participant;
@@ -51,7 +50,6 @@ pub(crate) enum MessageType {
     UserRequestedChanges(EntityId, Guid),
     UserRequestedFragments(EntityId, Guid),
     UserAcknack(EntityId, Guid, bool, bool), // reader_entity_id, remote_writer_guid, final_flag, is_preemptive
-    OnUserCacheChangeRemoval(bool, SequenceNumber, EntityId),
 }
 
 pub(crate) static INSTANCE: OnceLock<Mutex<HashMap<Guid, Arc<SendingHandler>>>> = OnceLock::new();
@@ -253,6 +251,24 @@ impl SendingHandler {
         lock_message_queue(&self.message_queue).clear();
 
         Ok(())
+    }
+
+    /// Registers a handler for `participant` without an event loop, so whatever is pushed
+    /// stays queued and a test can count it.
+    #[cfg(test)]
+    pub(crate) fn install_idle_for_test(participant: &Arc<Participant>) -> Arc<SendingHandler> {
+        let handler = Arc::new(SendingHandler::new(participant.clone(), None));
+        INSTANCE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("Failed to acquire sending handler map lock")
+            .insert(participant.guid(), handler.clone());
+        handler
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_len(&self) -> usize {
+        lock_message_queue(&self.message_queue).len()
     }
 
     pub(crate) fn remove_map_guard(guid: &Guid) {
