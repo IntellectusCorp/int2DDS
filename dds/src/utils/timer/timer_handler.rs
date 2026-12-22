@@ -107,13 +107,13 @@ impl TimerHandler {
                     let message_queue_clone = self.message_queue.clone();
                     let guid_prefix = self.guid_prefix;
                     let handle = thread::Builder::new()
-                        .name("timer task thread".to_string())
+                        .name("int2-timer".to_string())
                         .spawn(move || {
                             // Register thread name for monitoring
                             {
                                 use crate::rtps::task::thread_monitor::ThreadMonitor;
                                 ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                                    "timer task thread",
+                                    "int2-timer",
                                     guid_prefix,
                                 );
                             }
