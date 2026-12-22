@@ -75,7 +75,7 @@ impl<'a> Data<'a> {
          + 8  /* writer_sn */
          + match &self.inline_qos {
             Some(param_list) => {
-                param_list.length() as u16
+                param_list.length()
             },
             None => 0,
          }  /* inline_qos */
