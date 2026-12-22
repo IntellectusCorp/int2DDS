@@ -49,15 +49,17 @@ impl Submessage<'static> {
         // Split the current submessage slice, move the pointer of all_submessages_bytes to the start of the next submessage
         // let mut curr_submessage_bytes = all_submessages_bytes.split_to(curr_submessage_len);
 
-        // Handle RTPS 2.5 case where submessageLength == 0 - start
-        // In case submessageLength==0, the Submessage is the last Submessage in the Message and extends up to the end of the Message
-        // OpenDDS uses the "submessageLength omission" pattern
+        // RTPS 9.4.5.1.3: a zero length means the submessage runs to the end of the message,
+        // except for PAD and INFO_TS, which then have no body and the next header follows at once.
         let submessage_len = submessage_header.submessage_length() as usize;
+        let submessage_id = submessage_header.submessage_id();
+        let has_no_body_when_zero =
+            submessage_id == SubmessageId::PAD || submessage_id == SubmessageId::INFO_TS;
 
-        let actual_body = if submessage_len == 0 {
-            all_submessages_bytes.len().saturating_sub(4) // Everything except the header
-        } else {
-            submessage_len
+        let actual_body = match submessage_len {
+            0 if has_no_body_when_zero => 0,
+            0 => all_submessages_bytes.len().saturating_sub(4),
+            len => len,
         };
 
         // Bounds check to prevent panic
@@ -74,7 +76,6 @@ impl Submessage<'static> {
         }
 
         let mut curr_submessage_bytes = all_submessages_bytes.split_to(required_len);
-        // Handle RTPS 2.5 case where submessageLength == 0 - end
 
         // Separate header and body from current submessage
         let submessage_body_bytes = curr_submessage_bytes.split_off(4);
