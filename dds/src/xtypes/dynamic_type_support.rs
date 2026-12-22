@@ -18,8 +18,9 @@ use crate::{
 
 use super::dynamic_data::{DynamicData, DynamicValue};
 use super::dynamic_serialization::{
-    deserialize_dynamic_data, deserialize_key_cdr, deserialize_key_payload_xcdr2,
-    key_holder_max_size, serialize_dynamic_data, serialize_key_cdr, serialize_key_payload_xcdr2,
+    deserialize_dynamic_data, deserialize_key_cdr, deserialize_key_payload_cdr,
+    deserialize_key_payload_xcdr2, key_holder_max_size, serialize_dynamic_data, serialize_key_cdr,
+    serialize_key_payload_cdr, serialize_key_payload_xcdr2,
 };
 use super::dynamic_type::DynamicType;
 
@@ -251,14 +252,14 @@ impl TypeSupport for DynamicTypeSupport {
     }
 
     fn deserialize_key_payload(&self, payload: &[u8]) -> DdsResult<Box<dyn Any + Send + Sync>> {
-        if payload.len() >= 4
-            && matches!(u16::from_be_bytes([payload[0], payload[1]]), 0x0006..=0x000B)
-        {
-            let key_data = deserialize_key_payload_xcdr2(payload, &self.dynamic_type)?;
-            return Ok(Box::new(key_data));
+        if payload.len() < 4 {
+            return self.deserialize_key(payload);
         }
-        let body = if payload.len() >= 4 { &payload[4..] } else { payload };
-        self.deserialize_key(body)
+        let key_data = match u16::from_be_bytes([payload[0], payload[1]]) {
+            0x0006..=0x000B => deserialize_key_payload_xcdr2(payload, &self.dynamic_type)?,
+            _ => deserialize_key_payload_cdr(payload, &self.dynamic_type)?,
+        };
+        Ok(Box::new(key_data))
     }
 
     fn serialize_key_payload(
@@ -266,19 +267,12 @@ impl TypeSupport for DynamicTypeSupport {
         data: &dyn Any,
         format: &SerializationFormat,
     ) -> DdsResult<SerializedData> {
+        let dynamic_data = data
+            .downcast_ref::<DynamicData>()
+            .ok_or_else(|| DdsError::Error("Expected DynamicData type".to_string()))?;
         match format {
-            // XCDR1: canonical KeyHash body under a CDR_BE header; 8-byte alignment is deferred.
-            SerializationFormat::Cdr => {
-                let body = self.serialize_key(data)?;
-                let mut payload = Vec::with_capacity(body.len() + 4);
-                payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // CDR_BE
-                payload.extend_from_slice(&body);
-                Ok(Arc::from(payload.into_boxed_slice()))
-            }
+            SerializationFormat::Cdr => serialize_key_payload_cdr(dynamic_data),
             SerializationFormat::Xcdr { extensibility_kind, .. } => {
-                let dynamic_data = data
-                    .downcast_ref::<DynamicData>()
-                    .ok_or_else(|| DdsError::Error("Expected DynamicData type".to_string()))?;
                 serialize_key_payload_xcdr2(dynamic_data, *extensibility_kind)
             }
         }

@@ -416,6 +416,19 @@ impl<'a> CdrDeserializer<'a> {
         self.position += n;
         Ok(())
     }
+
+    /// Skip what is left of the member that started at `member_start`. Reading past its
+    /// declared length is an error.
+    pub fn end_member(&mut self, member_start: usize, member_length: u32) -> Result<(), CdrError> {
+        let consumed = self.position - member_start;
+        match (member_length as usize).checked_sub(consumed) {
+            Some(rest) => self.skip(rest),
+            None => Err(CdrError::DeserializationError(format!(
+                "Member read {} bytes but its header declares {}",
+                consumed, member_length
+            ))),
+        }
+    }
 }
 
 impl<'a> DeserializerReader for CdrDeserializer<'a> {

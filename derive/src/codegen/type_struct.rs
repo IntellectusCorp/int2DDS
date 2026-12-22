@@ -242,7 +242,6 @@ fn find_all_key_fields(
                 Some(KeyFieldInfo {
                     ident,
                     field_type: field.ty.clone(),
-                    member_id: field_config.id,
                     resolved_member_id,
                     must_understand: field_config.must_understand,
                     method: get_serialization_method(&field.ty),
@@ -1411,10 +1410,7 @@ fn generate_cdr_mutable_deserialize_impl(
                         }
                     }
 
-                    let consumed = deserializer.get_position() - member_start;
-                    if consumed < member_length as usize {
-                        deserializer.skip((member_length as usize) - consumed)?;
-                    }
+                    deserializer.end_member(member_start, member_length)?;
                 }
 
                 #construct
@@ -1869,11 +1865,7 @@ fn generate_mutable_deserialize_impl(
                         }
                     }
 
-                    // Verify we consumed the correct number of bytes, skip remaining if needed
-                    let consumed = deserializer.get_position() - member_start;
-                    if consumed < member_length as usize {
-                        deserializer.skip((member_length as usize) - consumed)?;
-                    }
+                    deserializer.end_member(member_start, member_length)?;
                 }
 
                 deserializer.end_struct(object_size, start_position)?;

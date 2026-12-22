@@ -6,7 +6,6 @@ use quote::quote;
 pub struct KeyFieldInfo {
     pub ident: syn::Ident,
     pub field_type: syn::Type,
-    pub member_id: Option<u32>, // @id attribute value, None if not specified
     pub resolved_member_id: u32,
     pub must_understand: bool,
     pub method: SerializationMethod,
@@ -74,7 +73,7 @@ fn generate_key_impls_from_fields(
     assert!(!fields.is_empty());
     let mut sorted_fields: Vec<_> = fields.iter().collect();
 
-    sorted_fields.sort_by_key(|f| f.member_id.unwrap_or(u32::MAX));
+    sorted_fields.sort_by_key(|f| f.resolved_member_id);
 
     let key_fields: Vec<_> = sorted_fields.iter().map(|f| &f.ident).collect();
     let key_types: Vec<_> = sorted_fields.iter().map(|f| &f.field_type).collect();
@@ -351,10 +350,7 @@ fn generate_key_impls_from_fields(
                                 }
                                 _ => {}
                             }
-                            let consumed = deserializer.position() - member_start;
-                            if consumed < member_length as usize {
-                                deserializer.skip(member_length as usize - consumed)?;
-                            }
+                            deserializer.end_member(member_start, member_length)?;
                         }
                         deserializer.end_struct(object_size, start_position)?;
                         #(

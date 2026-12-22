@@ -1084,10 +1084,7 @@ fn deserialize_struct_members_mutable_cdr(
             deserializer.skip(member_length as usize).map_err(cdr_error)?;
         }
 
-        let consumed = deserializer.get_position() - member_start;
-        if consumed < member_length as usize {
-            deserializer.skip(member_length as usize - consumed).map_err(cdr_error)?;
-        }
+        deserializer.end_member(member_start, member_length).map_err(cdr_error)?;
     }
     Ok(values)
 }
@@ -1320,16 +1317,46 @@ pub fn deserialize_key_cdr(
     deserialize_key_holder_struct(&mut deserializer, dynamic_type)
 }
 
-/// Serialize the key members of `data` (declaration order) as an XCDR2 wire
+/// Serialize the key members of `data` (member_id order) as an XCDR1 wire
+/// serializedKey: classic CDR under a CDR_BE header, as the derive path emits.
+pub fn serialize_key_payload_cdr(data: &DynamicData) -> DdsResult<SerializedData> {
+    let mut serializer = CdrSerializer::with_capacity(false, 64);
+    serializer.write_encapsulation_header().map_err(cdr_error)?;
+    let mut nested = serialize_struct_cdr;
+    for member in key_members_ordered(data.dynamic_type()) {
+        let value = member_value_or_default(data, member).ok_or_else(|| {
+            DdsError::Error(format!("Missing key member value for '{}'", member.name))
+        })?;
+        serialize_value_cdr(&mut serializer, &value, &member.member_type, &mut nested)?;
+    }
+    Ok(Arc::from(serializer.into_bytes().into_boxed_slice()))
+}
+
+/// Decode an XCDR1 wire serializedKey, with the endianness its encapsulation
+/// header gives, into a `DynamicData` holding only the key members.
+pub fn deserialize_key_payload_cdr(
+    bytes: &[u8],
+    dynamic_type: &Arc<DynamicType>,
+) -> DdsResult<DynamicData> {
+    let mut deserializer = CdrDeserializer::new(bytes).map_err(cdr_error)?;
+    let mut values = HashMap::new();
+    for member in key_members_ordered(dynamic_type) {
+        let value =
+            deserialize_value_cdr(&mut deserializer, &member.member_type, member.try_construct)?;
+        values.insert(member.name.clone(), value);
+    }
+    Ok(DynamicData::with_values(dynamic_type.clone(), values))
+}
+
+/// Serialize the key members of `data` (member_id order) as an XCDR2 wire
 /// serializedKey, framed by `extensibility` the same way as the data path.
 pub fn serialize_key_payload_xcdr2(
     data: &DynamicData,
     extensibility: ExtensibilityKind,
 ) -> DdsResult<SerializedData> {
-    let struct_desc = data
-        .dynamic_type()
-        .as_struct()
-        .ok_or_else(|| DdsError::Error("Expected struct type".to_string()))?;
+    if data.dynamic_type().as_struct().is_none() {
+        return Err(DdsError::Error("Expected struct type".to_string()));
+    }
     let mut serializer = Xcdr2Serializer::with_capacity(true, extensibility, 64);
     serializer.write_encapsulation_header().map_err(cdr_error)?;
     let size_pos = match extensibility {
@@ -1337,7 +1364,7 @@ pub fn serialize_key_payload_xcdr2(
         _ => Some(serializer.begin_struct().map_err(cdr_error)?),
     };
     let mut nested = serialize_struct_xcdr;
-    for member in struct_desc.members().iter().filter(|m| m.is_key) {
+    for member in key_members_ordered(data.dynamic_type()) {
         let value = member_value_or_default(data, member).ok_or_else(|| {
             DdsError::Error(format!("Missing key member value for '{}'", member.name))
         })?;
@@ -1386,7 +1413,7 @@ pub fn deserialize_key_payload_xcdr2(
                 None
             };
             let mut values = HashMap::new();
-            for member in struct_desc.members().iter().filter(|m| m.is_key) {
+            for member in key_members_ordered(dynamic_type) {
                 let value = deserialize_value_xcdr2(
                     &mut deserializer,
                     &member.member_type,
@@ -1758,15 +1785,15 @@ fn deserialize_struct_members_mutable_xcdr2(
         let (member_id, member_length, must_understand) =
             deserializer.read_member_header_full().map_err(cdr_error)?;
 
+        let member_start = deserializer.get_position();
         if let Some(member) = struct_desc.get_member_by_id(member_id) {
             let value =
                 deserialize_value_xcdr2(deserializer, &member.member_type, member.try_construct)?;
             values.insert(member.name.clone(), value);
         } else if must_understand {
             return Err(DdsError::Error(format!("Unknown required member with id {}", member_id)));
-        } else {
-            deserializer.skip_member(member_length).map_err(cdr_error)?;
         }
+        deserializer.end_member(member_start, member_length).map_err(cdr_error)?;
     }
 
     deserializer.end_struct(object_size, start_pos).map_err(cdr_error)?;
