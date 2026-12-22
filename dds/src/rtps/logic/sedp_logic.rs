@@ -588,12 +588,12 @@ impl SedpLogic {
 
             let mc_guid = participant_guid;
             let multicast_handle = thread::Builder::new()
-                .name("discovery_traffic_multicast_listening".to_string())
+                .name("int2-rx-disc-mc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "discovery_traffic_multicast_listening",
+                            "int2-rx-disc-mc",
                             mc_guid.prefix(),
                         );
                     }
@@ -620,12 +620,12 @@ impl SedpLogic {
 
             let stream_guid = participant_guid;
             let stream_handle = thread::Builder::new()
-                .name("stream_unicast_listening".to_string())
+                .name("int2-rx-stream".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "stream_unicast_listening",
+                            "int2-rx-stream",
                             stream_guid.prefix(),
                         );
                     }
@@ -650,12 +650,12 @@ impl SedpLogic {
 
             let unicast_guid = participant_guid;
             let unicast_handle = thread::Builder::new()
-                .name("discovery_traffic_unicast_listening".to_string())
+                .name("int2-rx-disc-uc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "discovery_traffic_unicast_listening",
+                            "int2-rx-disc-uc",
                             unicast_guid.prefix(),
                         );
                     }

@@ -159,7 +159,7 @@ impl TcpSender {
         let weak = Arc::downgrade(sender);
         let dial_loop = DialLoop::new(poll);
         std::thread::Builder::new()
-            .name("tcp_dial".to_string())
+            .name("int2-tcp-dial".to_string())
             .spawn(move || dial_loop.run_until_shutdown(weak))?;
         let _ = sender.dial_waker.set(waker);
         Ok(())

@@ -155,13 +155,13 @@ impl SendingHandler {
                     let participant_guid =
                         self.participant.upgrade().expect("Participant already dropped").guid();
                     let handle = thread::Builder::new()
-                        .name("sending task thread".to_string())
+                        .name("int2-tx".to_string())
                         .spawn(move || {
                             // Register thread name for monitoring
                             {
                                 use crate::rtps::task::thread_monitor::ThreadMonitor;
                                 ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                                    "sending task thread",
+                                    "int2-tx",
                                     participant_guid.prefix(),
                                 );
                             }
