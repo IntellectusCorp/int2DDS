@@ -165,14 +165,15 @@ fn bounded_trim(
 /// Read-side `#[dds(bound)]` check of `receiver.field_name`, applying `try_construct`: `discard`
 /// rejects the sample, `use_default` resets the member and `trim` cuts it to the bound (a map
 /// is discarded instead). A bound of 0 is unbounded.
-fn gen_bound_read_check(
+pub fn gen_bound_read_check(
     field_name: &syn::Ident,
     field_type: &syn::Type,
-    config: &FieldConfig,
+    bound: Option<usize>,
+    try_construct: TryConstructKind,
     receiver: &proc_macro2::TokenStream,
     crate_path: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let Some(bound) = config.bound.filter(|&b| b > 0) else {
+    let Some(bound) = bound.filter(|&b| b > 0) else {
         return quote! {};
     };
     let Some((kind, len)) = bounded_len(field_type, quote! { __value }) else {
@@ -185,7 +186,7 @@ fn gen_bound_read_check(
             #label, stringify!(#field_name), __len, #bound
         )));
     };
-    let action = match config.try_construct {
+    let action = match try_construct {
         TryConstructKind::Discard => discard,
         TryConstructKind::UseDefault => quote! { #receiver.#field_name = Default::default(); },
         TryConstructKind::Trim => {
@@ -217,8 +218,16 @@ pub fn gen_bound_read_checks<'a>(
     let checks = fields.into_iter().filter_map(|field| {
         let config = parse_field_attributes(field);
         let field_name = field.ident.as_ref()?;
-        (!config.non_serialized)
-            .then(|| gen_bound_read_check(field_name, &field.ty, &config, &receiver, crate_path))
+        (!config.non_serialized).then(|| {
+            gen_bound_read_check(
+                field_name,
+                &field.ty,
+                config.bound,
+                config.try_construct,
+                &receiver,
+                crate_path,
+            )
+        })
     });
     quote! { #(#checks)* }
 }

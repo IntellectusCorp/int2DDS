@@ -1,6 +1,6 @@
 use crate::codegen::type_struct::lc_hint_for_method;
 use crate::codegen::union_ops::wrap_with_emheader;
-use crate::codegen::utils::{is_unbounded_string, SerializationMethod};
+use crate::codegen::utils::{is_unbounded_string, SerializationMethod, TryConstructKind};
 use quote::quote;
 
 pub struct KeyFieldInfo {
@@ -11,6 +11,7 @@ pub struct KeyFieldInfo {
     pub must_understand: bool,
     pub method: SerializationMethod,
     pub bound: Option<usize>,
+    pub try_construct: TryConstructKind,
 }
 
 pub fn generate_key_methods(
@@ -111,6 +112,30 @@ fn generate_key_impls_from_fields(
         quote! {
             (|| -> #crate_path::serialize::cdr::CdrResult<()> {
                 #key_bound_checks
+                Ok(())
+            })()
+            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+        }
+    };
+    let received_key_bound_checks: proc_macro2::TokenStream = sorted_fields
+        .iter()
+        .map(|f| {
+            crate::codegen::field_ops::gen_bound_read_check(
+                &f.ident,
+                &f.field_type,
+                f.bound,
+                f.try_construct,
+                &quote! { key_holder },
+                crate_path,
+            )
+        })
+        .collect();
+    let check_received_key_bounds = if received_key_bound_checks.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            (|| -> #crate_path::serialize::cdr::CdrResult<()> {
+                #received_key_bound_checks
                 Ok(())
             })()
             .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
@@ -356,6 +381,7 @@ fn generate_key_impls_from_fields(
                     )*
                 }
             }
+            #check_received_key_bounds
 
             Ok(Box::new(key_holder))
         }

@@ -647,3 +647,41 @@ fn zero_bound_is_unbounded_in_xcdr1() {
 fn zero_bound_is_unbounded_in_xcdr2() {
     zero_bound_round_trips(DataRepresentationId::Xcdr2DataRepresentation);
 }
+
+#[derive(DdsType)]
+#[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+struct ZeroBoundKey {
+    #[dds(key, bound = 0)]
+    id: String,
+    value: u32,
+}
+
+#[derive(DdsType)]
+#[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+struct UnboundedKey {
+    #[dds(key)]
+    id: String,
+    value: u32,
+}
+
+#[test]
+fn zero_bound_key_has_the_unbounded_instance_handle() {
+    let representation = DataRepresentationId::Xcdr2DataRepresentation;
+    let (zero_participant, zero_writer, zero_reader) =
+        setup::<ZeroBoundKey>("ZeroBoundKey", representation);
+    let (plain_participant, plain_writer, plain_reader) =
+        setup::<UnboundedKey>("UnboundedKey", representation);
+
+    let zero = ZeroBoundKey { id: "abc".into(), value: 1 };
+    let plain = UnboundedKey { id: "abc".into(), value: 1 };
+    let zero_handle = zero_writer.register_instance(&zero).unwrap();
+    let plain_handle = plain_writer.register_instance(&plain).unwrap();
+    assert_eq!(zero_handle, plain_handle);
+
+    zero_writer.write(&zero, zero_handle).unwrap();
+    plain_writer.write(&plain, plain_handle).unwrap();
+    assert_eq!(receive_all(&zero_reader), vec![zero]);
+    assert_eq!(receive_all(&plain_reader), vec![plain]);
+    teardown(zero_participant);
+    teardown(plain_participant);
+}

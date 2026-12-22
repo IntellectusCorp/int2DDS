@@ -247,6 +247,7 @@ fn find_all_key_fields(
                     must_understand: field_config.must_understand,
                     method: get_serialization_method(&field.ty),
                     bound: field_config.bound,
+                    try_construct: field_config.try_construct,
                 })
             } else {
                 None
@@ -350,9 +351,15 @@ fn generate_key_holder_impl(
                 }
             }
         });
+        let bound_checks = crate::codegen::field_ops::gen_bound_read_checks(
+            selected.iter().copied(),
+            quote! { key_holder },
+            crate_path,
+        );
         quote! {
             let mut key_holder = <Self as Default>::default();
             #(#deserialize_assigns)*
+            #bound_checks
             Ok(key_holder)
         }
     } else {
@@ -397,7 +404,7 @@ fn generate_key_holder_field_max_size(
     field: &syn::Field,
     crate_path: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let cfg = parse_field_attributes(field);
+    let bound = parse_field_attributes(field).bound.filter(|&b| b > 0);
     let field_type = &field.ty;
 
     if is_map_type(field_type) {
@@ -424,7 +431,7 @@ fn generate_key_holder_field_max_size(
     // matching the dynamic path's bounded-sequence arm; unbounded or unbounded-element
     // sequences have no finite maximum (`return None` => always MD5).
     if let Some(elem_ty) = sequence_element_type(field_type) {
-        if let Some(bound) = cfg.bound {
+        if let Some(bound) = bound {
             return quote! {
                 {
                     #[allow(unused_imports)]
@@ -435,9 +442,7 @@ fn generate_key_holder_field_max_size(
                     pos = #crate_path::serialize::key_holder_align_up(pos, 4);
                     // DHEADER + length for non-primitive elements, length only otherwise.
                     pos = pos.checked_add(if __kh.kh_is_primitive() { 4usize } else { 8usize })?;
-                    if #bound > 0usize {
-                        pos = pos.checked_add(__stride.checked_mul(#bound - 1)?)?.checked_add(__elem)?;
-                    }
+                    pos = pos.checked_add(__stride.checked_mul(#bound - 1)?)?.checked_add(__elem)?;
                 }
             };
         }
@@ -446,7 +451,7 @@ fn generate_key_holder_field_max_size(
 
     match get_serialization_method(field_type) {
         SerializationMethod::String => {
-            if let Some(bound) = cfg.bound {
+            if let Some(bound) = bound {
                 quote! {
                     pos = #crate_path::serialize::key_holder_align_up(pos, 4);
                     pos = pos.checked_add(4usize + #bound + 1)?;
@@ -456,7 +461,7 @@ fn generate_key_holder_field_max_size(
             }
         }
         SerializationMethod::WString => {
-            if let Some(bound) = cfg.bound {
+            if let Some(bound) = bound {
                 quote! {
                     pos = #crate_path::serialize::key_holder_align_up(pos, 4);
                     pos = pos.checked_add(4usize + 2usize * #bound)?;
