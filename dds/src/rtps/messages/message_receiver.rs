@@ -287,6 +287,10 @@ impl MessageReceiver {
         }
     }
 
+    pub(crate) fn invalidate_timestamp(&mut self) {
+        self.have_timestamp = false;
+    }
+
     pub(crate) fn init(&mut self, buffer: &Bytes) -> RtpsResult<Arc<RtpsMessage<'static>>> {
         if buffer.len() < RTPS_HEADER_LENGTH as usize {
             return Err(RtpsError::new(

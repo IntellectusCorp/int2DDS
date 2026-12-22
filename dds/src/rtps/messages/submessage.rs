@@ -149,16 +149,21 @@ impl Submessage<'static> {
                 Some(SubmessageBody::InfoSource(submessage_body))
             }
             SubmessageId::INFO_TS => {
-                let submessage_body = InfoTimestamp::read_from_buffer_with_ctx(
-                    submessage_header.endianness_flag().ok_or_else(|| {
-                        RtpsError::new(RtpsErrorCode::UnsupportedSubmessageType, None)
-                    })?,
-                    &submessage_body_bytes,
-                )
-                .map_err(map_speedy_err)?;
-                // Change in state of Receiver
-                message_receiver.from_timestamp(&submessage_header, &submessage_body);
-                Some(SubmessageBody::InfoTimestamp(submessage_body))
+                if submessage_header.invalidate_flag() == Some(true) {
+                    message_receiver.invalidate_timestamp();
+                    None
+                } else {
+                    let submessage_body = InfoTimestamp::read_from_buffer_with_ctx(
+                        submessage_header.endianness_flag().ok_or_else(|| {
+                            RtpsError::new(RtpsErrorCode::UnsupportedSubmessageType, None)
+                        })?,
+                        &submessage_body_bytes,
+                    )
+                    .map_err(map_speedy_err)?;
+                    // Change in state of Receiver
+                    message_receiver.from_timestamp(&submessage_header, &submessage_body);
+                    Some(SubmessageBody::InfoTimestamp(submessage_body))
+                }
             }
             SubmessageId::NACK_FRAG => {
                 let submessage_body =
