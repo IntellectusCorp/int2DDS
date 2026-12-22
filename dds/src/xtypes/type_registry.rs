@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use log::warn;
@@ -13,6 +13,8 @@ pub struct TypeRegistry {
     dependencies: HashMap<EquivalenceHash, Vec<EquivalenceHash>>,
     complete_to_minimal: HashMap<EquivalenceHash, EquivalenceHash>,
     minimal_to_complete: HashMap<EquivalenceHash, EquivalenceHash>,
+    /// Complete hashes whose minimal mapping a peer supplied; local derivation replaces it.
+    peer_mapped: HashSet<EquivalenceHash>,
 }
 
 impl TypeRegistry {
@@ -24,6 +26,7 @@ impl TypeRegistry {
             dependencies: HashMap::new(),
             complete_to_minimal: HashMap::new(),
             minimal_to_complete: HashMap::new(),
+            peer_mapped: HashSet::new(),
         }
     }
 
@@ -101,7 +104,7 @@ impl TypeRegistry {
     /// has a known minimal hash; otherwise leaves the object complete-only. Cheap to
     /// re-attempt once a missing dependency's minimal becomes available.
     pub fn try_derive_minimal(&mut self, hash: &EquivalenceHash) -> bool {
-        if self.complete_to_minimal.contains_key(hash) {
+        if self.has_derived_minimal(hash) {
             return true;
         }
         let c = match self.complete_objects.get(hash) {
@@ -114,18 +117,49 @@ impl TypeRegistry {
                 continue;
             }
             match self.complete_to_minimal.get(&dep) {
-                Some(min) => {
+                Some(min) if !self.peer_mapped.contains(&dep) => {
                     map.insert(dep, *min);
                 }
-                None => return false,
+                _ => return false,
             }
         }
         let min = derive_minimal_object(&c, &map);
         let min_hash = spec_hash(&TypeObject::Minimal(min.clone()));
         self.register_minimal(min_hash, min);
+        if self.peer_mapped.remove(hash) {
+            if let Some(peer_min) = self.complete_to_minimal.get(hash).copied() {
+                if peer_min != min_hash && self.minimal_to_complete.get(&peer_min) == Some(hash) {
+                    self.minimal_to_complete.remove(&peer_min);
+                }
+            }
+        }
         self.complete_to_minimal.insert(*hash, min_hash);
         self.minimal_to_complete.insert(min_hash, *hash);
         true
+    }
+
+    fn has_derived_minimal(&self, complete: &EquivalenceHash) -> bool {
+        self.complete_to_minimal.contains_key(complete) && !self.peer_mapped.contains(complete)
+    }
+
+    /// Derive the minimal mapping of each of `hashes` and of every object still on a
+    /// peer-supplied mapping, repeating while one succeeds.
+    pub(crate) fn derive_minimals(&mut self, hashes: &[EquivalenceHash]) {
+        loop {
+            let pending: Vec<EquivalenceHash> = hashes
+                .iter()
+                .chain(self.peer_mapped.iter())
+                .filter(|h| !self.has_derived_minimal(h))
+                .copied()
+                .collect();
+            let mut progressed = false;
+            for hash in pending {
+                progressed |= self.try_derive_minimal(&hash);
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 
     fn register_type_object_keyed(&mut self, hash: EquivalenceHash, type_obj: TypeObject) {
@@ -149,15 +183,22 @@ impl TypeRegistry {
     }
 
     /// Record a peer-supplied COMPLETE<->MINIMAL hash correspondence (from a
-    /// `getTypes` reply's `complete_to_minimal`). Never overrides a locally derived
-    /// mapping, so our own (authoritative) derivation wins on conflict.
+    /// `getTypes` reply's `complete_to_minimal`) for a registered complete object that
+    /// has no mapping yet. A locally derived mapping is kept, and replaces this one
+    /// once the derivation succeeds.
     pub fn note_complete_to_minimal(
         &mut self,
         complete: EquivalenceHash,
         minimal: EquivalenceHash,
     ) {
-        self.complete_to_minimal.entry(complete).or_insert(minimal);
+        if !self.complete_objects.contains_key(&complete)
+            || self.complete_to_minimal.contains_key(&complete)
+        {
+            return;
+        }
+        self.complete_to_minimal.insert(complete, minimal);
         self.minimal_to_complete.entry(minimal).or_insert(complete);
+        self.peer_mapped.insert(complete);
     }
 
     pub fn lookup_complete(&self, hash: &EquivalenceHash) -> Option<&CompleteTypeObject> {

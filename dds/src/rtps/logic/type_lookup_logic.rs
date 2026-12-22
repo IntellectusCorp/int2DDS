@@ -169,39 +169,35 @@ impl SedpLogic {
             TypeLookupReturn::GetTypes(GetTypesOut { types, complete_to_minimal }) => {
                 let mut still_missing: Vec<TypeIdentifier> = Vec::new();
                 if let Ok(mut registry) = participant.type_registry().write() {
+                    let mut verified: Vec<EquivalenceHash> = Vec::new();
                     for (i, (type_id, type_object)) in types.iter().enumerate() {
                         let registered = type_hashes.get(i).is_some_and(|hash| {
                             registry.register_remote_type_object(type_id, hash, type_object.clone())
                         });
-                        if !registered {
-                            warn!("[TypeLookup] TypeObject does not match {:?}; dropping", type_id);
+                        match type_id.equivalence_hash() {
+                            Some(hash) if registered => verified.push(*hash),
+                            _ => {
+                                warn!(
+                                    "[TypeLookup] TypeObject does not match {:?}; dropping",
+                                    type_id
+                                );
+                            }
                         }
                     }
 
-                    let batch_hashes: Vec<_> =
-                        types.iter().filter_map(|(id, _)| id.equivalence_hash().copied()).collect();
-                    loop {
-                        let mut progressed = false;
-                        for h in &batch_hashes {
-                            if registry.minimal_hash_of(h).is_none()
-                                && registry.try_derive_minimal(h)
-                            {
-                                progressed = true;
-                            }
-                        }
-                        if !progressed {
-                            break;
-                        }
-                    }
-                    // Preserve any COMPLETE->MINIMAL correspondences the replier sent
-                    // (e.g. COMPLETE served for a MINIMAL request); ours take precedence.
+                    registry.derive_minimals(&verified);
+                    // Keep the replier's COMPLETE->MINIMAL correspondences (e.g. COMPLETE
+                    // served for a MINIMAL request) for the objects this reply delivered
+                    // and verified; ours take precedence.
                     for (complete, minimal) in &complete_to_minimal {
                         if let (
                             TypeIdentifier::CompleteTypeId(c),
                             TypeIdentifier::MinimalTypeId(m),
                         ) = (complete, minimal)
                         {
-                            registry.note_complete_to_minimal(*c, *m);
+                            if verified.contains(c) {
+                                registry.note_complete_to_minimal(*c, *m);
+                            }
                         }
                     }
                     for (type_id, _) in &types {
