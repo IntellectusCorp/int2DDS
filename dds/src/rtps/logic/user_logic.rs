@@ -609,12 +609,12 @@ impl UserLogic {
             let participant_guid = participant.guid();
 
             let unicast_handle = thread::Builder::new()
-                .name("user_traffic_unicast_listening".to_string())
+                .name("int2-rx-user-uc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "user_traffic_unicast_listening",
+                            "int2-rx-user-uc",
                             participant_guid.prefix(),
                         );
                     }
@@ -2309,7 +2309,7 @@ impl UserLogic {
         //
         // Ordering does not depend on the guard. Every RTPS submessage for a participant --
         // DATA, HEARTBEAT, GAP, DATA_FRAG -- is decoded by the one
-        // `user_traffic_unicast_listening` thread, so no two of them can race here, and the
+        // `int2-rx-user-uc` thread, so no two of them can race here, and the
         // sequence-number work below (`mark_change_received`, `expected_sn`,
         // `flush_buffered_changes`) all stays inside the guard.
         //

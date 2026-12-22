@@ -148,7 +148,7 @@ impl LivelinessMonitor {
         callback: Arc<dyn Fn(Guid) -> bool + Send + Sync>,
     ) -> JoinHandle<()> {
         thread::Builder::new()
-            .name("liveliness_monitor".to_string())
+            .name("int2-liveliness".to_string())
             .spawn(move || {
             let (lock, cvar) = &*shutdown_waker;
             loop {
