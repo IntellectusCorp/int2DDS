@@ -33,7 +33,7 @@ public final class AsyncWaitSet implements AutoCloseable {
     private final ExecutorService exec =
             Executors.newSingleThreadExecutor(
                     r -> {
-                        Thread t = new Thread(r, "int2dds-async-waitset");
+                        Thread t = new Thread(r, "int2-waitset");
                         t.setDaemon(true);
                         return t;
                     });
