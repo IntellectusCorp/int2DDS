@@ -88,7 +88,7 @@ impl AnnounceTargets {
             let expired = !candidate.settled()
                 && candidate.give_up_at.is_some_and(|deadline| now >= deadline);
             if expired {
-                log::debug!("[TcpTransportPlugin] no participant at {}, dropping it", addr);
+                log::debug!("[AnnounceTargets] no participant at {}, dropping it", addr);
             }
             !expired
         });
@@ -129,6 +129,13 @@ impl AnnounceTargets {
         candidate.confirmed = true;
         candidate.give_up_at = None;
         news
+    }
+
+    /// Take in `addr` as a guess: announced to less and less often, and dropped
+    /// unless a participant answers there. An address already held is left as it is.
+    pub(crate) fn propose(&mut self, addr: SocketAddr, now: Instant) {
+        let prune_delay = self.prune_delay;
+        self.candidates.entry(addr).or_insert_with(|| Candidate::new(false, now, prune_delay));
     }
 
     /// Take back the confirmation of `addr`, leaving it a guess again.
@@ -283,6 +290,33 @@ mod tests {
         targets.revoke(addr(7400), start);
 
         assert!(targets.confirm(addr(7400)), "the peer has to shed what its absence left behind");
+    }
+
+    /// An introduction names where a peer may be, which only an answer settles.
+    #[test]
+    fn a_proposed_address_is_a_guess() {
+        let start = Instant::now();
+        let prune = Duration::from_secs(30);
+        let mut targets = AnnounceTargets::new(Vec::new(), Some(prune), start);
+
+        targets.propose(addr(7410), start);
+
+        assert_eq!(targets.due(start), vec![addr(7410)]);
+        assert!(targets.due(start).is_empty(), "asked less often");
+        assert!(targets.due(start + prune).is_empty());
+        assert_eq!(targets.len(), 0, "dropped once its delay is up");
+    }
+
+    #[test]
+    fn proposing_a_confirmed_address_keeps_it_confirmed() {
+        let start = Instant::now();
+        let mut targets = AnnounceTargets::new(Vec::new(), Some(Duration::from_secs(30)), start);
+        targets.confirm(addr(7410));
+
+        targets.propose(addr(7410), start);
+
+        assert_eq!(targets.due(start), vec![addr(7410)]);
+        assert_eq!(targets.due(start), vec![addr(7410)], "every round");
     }
 
     #[test]

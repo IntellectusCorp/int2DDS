@@ -24,10 +24,10 @@ use mio::{Poll, Waker};
 use self::dial_loop::{DialLoop, DIAL_WAKE_TOKEN};
 use crate::rtps::common::guid::GuidPrefix;
 use crate::rtps::transport::error::{transport_io_error, TransportErrorCode};
+use crate::rtps::transport::framing::{encode_frame, validate_payload_size, FrameKind};
 use crate::rtps::transport::tcp::connection_registry::ConnectionRegistry;
-use crate::rtps::transport::tcp::framing::{encode_frame, validate_payload_size, TcpFrameKind};
 use crate::rtps::transport::tcp::sync_connection::{
-    OutboundConnection, SendOutcome, SEND_QUEUE_BYTE_BUDGET,
+    ConnectionClosedBeforeWrite, OutboundConnection, SendOutcome,
 };
 use crate::rtps::transport::tls::client::TlsClient;
 use crate::rtps::transport::tls::config::TlsPolicy;
@@ -41,7 +41,7 @@ struct DropCounter {
 }
 
 impl DropCounter {
-    fn record(&self, cause: &str, addr: SocketAddr, kind: TcpFrameKind) {
+    fn record(&self, cause: &str, addr: SocketAddr, kind: FrameKind) {
         let total = self.count.fetch_add(1, Ordering::Relaxed) + 1;
         let now = Instant::now();
         let mut last = match self.last_warn.lock() {
@@ -67,7 +67,7 @@ struct SendStats {
     peer_stalled: DropCounter,
 }
 
-type ConnectionKey = (SocketAddr, TcpFrameKind);
+type ConnectionKey = (SocketAddr, FrameKind);
 
 enum Slot {
     /// Frames sent before the connection exists, in order, under the same
@@ -76,6 +76,7 @@ enum Slot {
         frames: Vec<Vec<u8>>,
         bytes: usize,
         cancelled: Arc<AtomicBool>,
+        retried_before_write: bool,
     },
     Live(Arc<OutboundConnection>),
 }
@@ -83,7 +84,12 @@ enum Slot {
 impl Slot {
     fn waiting_with(frame: Vec<u8>) -> Self {
         let bytes = frame.len();
-        Slot::Connecting { frames: vec![frame], bytes, cancelled: Arc::new(AtomicBool::new(false)) }
+        Slot::Connecting {
+            frames: vec![frame],
+            bytes,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            retried_before_write: false,
+        }
     }
 }
 
@@ -104,6 +110,10 @@ pub(crate) struct TcpSender {
     /// Set only once the dial loop runs, so its absence means no connection
     /// can ever be opened.
     dial_waker: OnceLock<Waker>,
+
+    /// Without a listener of its own, a participant hears its peers only over
+    /// the connections it opens, so each is handed to the listening task.
+    hands_over: AtomicBool,
 }
 
 impl TcpSender {
@@ -132,6 +142,7 @@ impl TcpSender {
             slots: DashMap::new(),
             shutdown,
             dial_waker: OnceLock::new(),
+            hands_over: AtomicBool::new(false),
         });
         if let Err(error) = Self::spawn_dial_worker(&sender) {
             log::error!(
@@ -148,7 +159,7 @@ impl TcpSender {
         let weak = Arc::downgrade(sender);
         let dial_loop = DialLoop::new(poll);
         std::thread::Builder::new()
-            .name("tcp_dial".to_string())
+            .name("int2-tcp-dial".to_string())
             .spawn(move || dial_loop.run_until_shutdown(weak))?;
         let _ = sender.dial_waker.set(waker);
         Ok(())
@@ -160,7 +171,51 @@ impl TcpSender {
         addr: &SocketAddr,
         data: &[u8],
     ) -> io::Result<()> {
-        self.send_to(*addr, TcpFrameKind::Discovery, data)
+        self.send_to(*addr, FrameKind::Discovery, data)
+    }
+
+    /// Read what peers send back over every connection opened from now on.
+    pub(crate) fn hand_over_connections(&self) {
+        self.hands_over.store(true, Ordering::Release);
+    }
+
+    /// Write one frame on the connection `addr` opened to this participant.
+    /// Nothing listens at `addr`, so with no such connection the frame has
+    /// nowhere to go and is refused rather than dialed.
+    pub(crate) fn reply_to(
+        &self,
+        addr: SocketAddr,
+        kind: FrameKind,
+        data: &[u8],
+    ) -> io::Result<()> {
+        validate_payload_size(data.len())?;
+        let Some(connection) = self.shared.accepted_from(&addr).filter(|c| !c.is_failed()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("no connection from {addr} to reply on"),
+            ));
+        };
+        let mut frame = Vec::with_capacity(data.len() + 8);
+        encode_frame(data, &mut frame)?;
+        match connection.send(&frame) {
+            Ok(SendOutcome::Sent) => Ok(()),
+            Ok(SendOutcome::Stalled) => Err(self.no_room_for((addr, kind))),
+            Err(error) => {
+                if connection.is_failed() {
+                    connection.close();
+                    self.shared.remove_accepted(addr, &connection);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Close the connection `addr` opened to this participant, if any.
+    pub(crate) fn close_accepted(&self, addr: SocketAddr) {
+        if let Some(connection) = self.shared.accepted_from(&addr) {
+            connection.close();
+            self.shared.remove_accepted(addr, &connection);
+        }
     }
 
     /// Write one frame to a peer, or leave it waiting for the connection when
@@ -169,7 +224,7 @@ impl TcpSender {
     pub(crate) fn send_to(
         self: &Arc<Self>,
         addr: SocketAddr,
-        kind: TcpFrameKind,
+        kind: FrameKind,
         data: &[u8],
     ) -> io::Result<()> {
         validate_payload_size(data.len())?;
@@ -205,7 +260,7 @@ impl TcpSender {
         let promoted = match self.slots.entry(key) {
             Entry::Occupied(mut entry) => match entry.get_mut() {
                 Slot::Connecting { frames, bytes, .. } => {
-                    if *bytes + frame.len() > SEND_QUEUE_BYTE_BUDGET {
+                    if *bytes + frame.len() > self.shared.tuning.send_queue_bytes {
                         return Err(self.no_room_for(key));
                     }
                     *bytes += frame.len();
@@ -244,6 +299,9 @@ impl TcpSender {
             Ok(SendOutcome::Stalled) => Err(self.no_room_for(key)),
             Err(error) => {
                 if connection.is_failed() {
+                    // The listening task may hold this connection too, so
+                    // only closing it releases the socket.
+                    connection.close();
                     self.evict_connection(key, connection);
                     debug!("TcpSender: write {:?} to {} failed: {}", kind, addr, error);
                 }
@@ -306,7 +364,7 @@ impl TcpSender {
                 // dials more often than its own periods, so holding it back only
                 // drops the reply a participant that just reappeared is waiting for.
                 let refused = error.kind() == io::ErrorKind::ConnectionRefused;
-                if !(refused && kind == TcpFrameKind::Discovery) {
+                if !(refused && kind == FrameKind::Discovery) {
                     self.shared.note_connect_failure(key, &error);
                 }
                 entry.remove();
@@ -329,13 +387,28 @@ impl TcpSender {
         slot: &mut Slot,
         connection: OutboundConnection,
     ) -> io::Result<()> {
-        let Slot::Connecting { frames, .. } = slot else {
+        let Slot::Connecting { frames, bytes, cancelled, retried_before_write } = slot else {
             return Ok(());
         };
-        let frames = std::mem::take(frames);
         let connection = Arc::new(connection);
-        for frame in &frames {
-            connection.send(frame)?;
+        if self.hands_over.load(Ordering::Acquire) {
+            self.shared.hand_over(Arc::clone(&connection));
+        }
+        for (index, frame) in frames.iter().enumerate() {
+            let Err(error) = connection.send(frame) else {
+                continue;
+            };
+            // Bound retries when a peer closes every new connection before a write.
+            if *retried_before_write
+                || !error.get_ref().is_some_and(|source| source.is::<ConnectionClosedBeforeWrite>())
+            {
+                connection.close();
+                return Err(error);
+            }
+            *bytes -= frames.drain(..index).map(|frame| frame.len()).sum::<usize>();
+            *cancelled = Arc::new(AtomicBool::new(false));
+            *retried_before_write = true;
+            return Ok(());
         }
         *slot = Slot::Live(connection);
         debug!("TcpSender: established {:?} connection to {}", key.1, key.0);
@@ -365,8 +438,9 @@ impl TcpSender {
             if *peer != addr {
                 return true;
             }
-            if let Slot::Connecting { cancelled, .. } = slot {
-                cancelled.store(true, Ordering::Release);
+            match slot {
+                Slot::Connecting { cancelled, .. } => cancelled.store(true, Ordering::Release),
+                Slot::Live(connection) => connection.close(),
             }
             false
         });
@@ -461,8 +535,8 @@ impl Drop for TcpSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rtps::transport::framing::{test_framed, test_message};
     use crate::rtps::transport::tcp::connection_registry::TcpSocketTuning;
-    use crate::rtps::transport::tcp::framing::{test_framed, test_message};
     use crate::rtps::transport::tls::TlsConfig;
     use std::io::Read;
     use std::net::TcpStream;
@@ -474,6 +548,7 @@ mod tests {
             so_sndbuf: config.so_sndbuf,
             unacked_timeout: config.unacked_timeout,
             keepalive: None,
+            send_queue_bytes: config.send_queue_bytes,
         };
         let registry = Arc::new(ConnectionRegistry::new(0, 0, [0; 12], tuning));
         TcpSender::new(
@@ -513,20 +588,20 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let message = test_message(0x02, b"payload");
 
-        sender.send_to(peer, TcpFrameKind::UserData, &message).expect("queued for the dial");
+        sender.send_to(peer, FrameKind::UserData, &message).expect("queued for the dial");
         assert!(
             eventually(Duration::from_secs(2), || sender.stats.connect_failed.count() == 1
-                && !sender.slots.contains_key(&(peer, TcpFrameKind::UserData))),
+                && !sender.slots.contains_key(&(peer, FrameKind::UserData))),
             "the failed dial left its slot behind"
         );
         assert_eq!(sender.connection_count(), 0);
 
-        let second = sender.send_to(peer, TcpFrameKind::UserData, &message).unwrap_err();
+        let second = sender.send_to(peer, FrameKind::UserData, &message).unwrap_err();
         assert_eq!(second.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(sender.stats.backoff.count(), 1);
 
         sender
-            .send_to(peer, TcpFrameKind::Discovery, &message)
+            .send_to(peer, FrameKind::Discovery, &message)
             .expect("the other kind is not held back by this backoff");
         assert_eq!(sender.stats.backoff.count(), 1);
 
@@ -544,8 +619,8 @@ mod tests {
         let message = test_message(0x02, b"payload");
 
         for _ in 0..2 {
-            sender.send_to(peer, TcpFrameKind::Discovery, &message).expect("discovery send");
-            sender.send_to(peer, TcpFrameKind::UserData, &message).expect("user send");
+            sender.send_to(peer, FrameKind::Discovery, &message).expect("discovery send");
+            sender.send_to(peer, FrameKind::UserData, &message).expect("user send");
         }
 
         assert!(eventually(Duration::from_secs(2), || sender.connection_count() == 2));
@@ -577,7 +652,7 @@ mod tests {
 
         for _ in 0..64 {
             let call = Instant::now();
-            let result = sender.send_to(peer, TcpFrameKind::UserData, &message);
+            let result = sender.send_to(peer, FrameKind::UserData, &message);
             assert!(
                 call.elapsed() < bound * 8,
                 "one send held the thread for {:?}",
@@ -628,7 +703,7 @@ mod tests {
         let before = test_message(0x02, b"before the restart");
         let after = test_message(0x02, b"after the restart");
 
-        sender.send_to(peer, TcpFrameKind::Discovery, &before).expect("first send");
+        sender.send_to(peer, FrameKind::Discovery, &before).expect("first send");
         let mut old = accept_within(&listener, Duration::from_secs(2)).expect("first connection");
         assert_eq!(read_frame(&mut old, &before), test_framed(&before));
 
@@ -639,7 +714,7 @@ mod tests {
         // before a crashed process has been started again.
         std::thread::sleep(Duration::from_millis(100));
 
-        let result = sender.send_to(peer, TcpFrameKind::Discovery, &after);
+        let result = sender.send_to(peer, FrameKind::Discovery, &after);
         let mut new = accept_within(&restarted, Duration::from_secs(2))
             .expect("the frame never reached the restarted peer: no connection was opened");
         assert_eq!(read_frame(&mut new, &after), test_framed(&after));
@@ -662,23 +737,23 @@ mod tests {
         let while_down = test_message(0xC2, b"while the peer is down");
         let after = test_message(0xC2, b"after the restart");
 
-        sender.send_to(peer, TcpFrameKind::Discovery, &before).expect("first send");
+        sender.send_to(peer, FrameKind::Discovery, &before).expect("first send");
         let mut old = accept_within(&listener, Duration::from_secs(2)).expect("first connection");
         assert_eq!(read_frame(&mut old, &before), test_framed(&before));
 
         drop(old);
         drop(listener);
         std::thread::sleep(Duration::from_millis(100));
-        sender.send_to(peer, TcpFrameKind::Discovery, &while_down).expect("queued for the dial");
+        sender.send_to(peer, FrameKind::Discovery, &while_down).expect("queued for the dial");
         assert!(
             eventually(Duration::from_secs(2), || sender.stats.connect_failed.count() == 1
-                && !sender.slots.contains_key(&(peer, TcpFrameKind::Discovery))),
+                && !sender.slots.contains_key(&(peer, FrameKind::Discovery))),
             "the dial to the stopped peer was never refused"
         );
-        assert!(sender.shared.backoff_remaining((peer, TcpFrameKind::Discovery)).is_none());
+        assert!(sender.shared.backoff_remaining((peer, FrameKind::Discovery)).is_none());
 
         let restarted = std::net::TcpListener::bind(peer).expect("same port again");
-        let result = sender.send_to(peer, TcpFrameKind::Discovery, &after);
+        let result = sender.send_to(peer, FrameKind::Discovery, &after);
         let mut new = accept_within(&restarted, Duration::from_secs(2))
             .expect("the frame after the restart was held back by the refused dial");
         assert_eq!(read_frame(&mut new, &after), test_framed(&after));
@@ -699,16 +774,16 @@ mod tests {
         let first = test_message(0x02, b"first");
         let retried = test_message(0x02, b"retried");
 
-        sender.send_to(peer, TcpFrameKind::UserData, &first).expect("first send");
+        sender.send_to(peer, FrameKind::UserData, &first).expect("first send");
         let mut old = accept_within(&listener, Duration::from_secs(2)).expect("first connection");
         assert_eq!(read_frame(&mut old, &first), test_framed(&first));
 
-        let key = (peer, TcpFrameKind::UserData);
+        let key = (peer, FrameKind::UserData);
         assert!(eventually(Duration::from_secs(2), || sender.live_connection(&key).is_some()));
         let connection = sender.live_connection(&key).expect("an open slot");
         connection.shutdown_write();
 
-        let result = sender.send_to(peer, TcpFrameKind::UserData, &retried);
+        let result = sender.send_to(peer, FrameKind::UserData, &retried);
         let mut new = accept_within(&listener, Duration::from_secs(2))
             .expect("the failed frame was dropped: no new connection was opened");
         assert_eq!(read_frame(&mut new, &retried), test_framed(&retried));
@@ -780,15 +855,15 @@ mod tests {
         let sender = make_sender(config);
         let message = test_message(0xC2, b"discovery");
 
-        sender.send_to(peer, TcpFrameKind::Discovery, &message).expect("queued for the dial");
+        sender.send_to(peer, FrameKind::Discovery, &message).expect("queued for the dial");
         assert!(
             eventually(bound * 5, || sender.stats.connect_failed.count() == 1),
             "the dial to a peer that answers nothing never timed out"
         );
-        assert!(sender.shared.backoff_remaining((peer, TcpFrameKind::Discovery)).is_some());
+        assert!(sender.shared.backoff_remaining((peer, FrameKind::Discovery)).is_some());
 
         let call = Instant::now();
-        let second = sender.send_to(peer, TcpFrameKind::Discovery, &message).unwrap_err();
+        let second = sender.send_to(peer, FrameKind::Discovery, &message).unwrap_err();
         assert_eq!(second.kind(), io::ErrorKind::WouldBlock, "the second dial was not held back");
         assert!(call.elapsed() < bound / 2, "the second send waited {:?}", call.elapsed());
 
@@ -844,13 +919,66 @@ mod tests {
         let message = test_message(0x02, b"user data");
 
         let call = Instant::now();
-        let result = sender.send_to(silent.addr, TcpFrameKind::UserData, &message);
+        let result = sender.send_to(silent.addr, FrameKind::UserData, &message);
         let held = call.elapsed();
 
         assert!(held < bound / 2, "the caller was held {held:?} by a dial nobody answers");
         result.expect("a frame for a peer still being dialed is queued");
 
         sender.shutdown();
+    }
+
+    #[test]
+    fn shared_tcp_closed_before_first_write_keeps_queued_frames_in_order() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = listener.local_addr().unwrap();
+        let socket = TcpStream::connect(peer).unwrap();
+        let old = listener.accept().unwrap().0;
+        let tuning = TcpSocketTuning::default();
+        let sender = TcpSender {
+            working_ips: vec![],
+            listener_port: 0,
+            bind_ip: None,
+            connect_timeout: Duration::from_secs(1),
+            tls_handshake_timeout: Duration::from_secs(1),
+            stats: Arc::new(SendStats::default()),
+            tls: None,
+            shared: Arc::new(ConnectionRegistry::new(0, 0, [0; 12], tuning)),
+            slots: DashMap::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            dial_waker: OnceLock::new(),
+            hands_over: AtomicBool::new(true),
+        };
+        let key = (peer, FrameKind::UserData);
+        let first = test_message(0x02, b"first queued message");
+        let second = test_message(0x02, b"second queued message");
+        let mut slot = Slot::waiting_with(test_framed(&first));
+        let Slot::Connecting { cancelled, frames, bytes, .. } = &mut slot else { unreachable!() };
+        let second_frame = test_framed(&second);
+        *bytes += second_frame.len();
+        frames.push(second_frame);
+        let attempt = Arc::clone(cancelled);
+        sender.slots.insert(key, slot);
+        let connection = OutboundConnection::plain(socket, &tuning).unwrap();
+        connection.close();
+
+        sender.record_dial_result(key, &attempt, Ok(connection));
+        let retry = sender.slots.get(&key).and_then(|slot| match slot.value() {
+            Slot::Connecting { cancelled, .. } => Some(Arc::clone(cancelled)),
+            Slot::Live(_) => None,
+        });
+        let retry = retry.expect("the first closed connection discarded the queued frames");
+        let socket = TcpStream::connect(peer).unwrap();
+        let mut new = listener.accept().unwrap().0;
+        let connection = OutboundConnection::plain(socket, &tuning).unwrap();
+        sender.record_dial_result(key, &retry, Ok(connection));
+        let received = [read_frame(&mut new, &first), read_frame(&mut new, &second)];
+        sender.shutdown();
+        drop(old);
+        drop(new);
+        drop(listener);
+
+        assert_eq!(received, [test_framed(&first), test_framed(&second)]);
     }
 
     #[test]
@@ -872,8 +1000,9 @@ mod tests {
             slots: DashMap::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             dial_waker: OnceLock::new(),
+            hands_over: AtomicBool::new(false),
         });
-        let key = (peer, TcpFrameKind::UserData);
+        let key = (peer, FrameKind::UserData);
         let message = test_message(0x02, b"discarded after the failed write");
         let slot = Slot::waiting_with(test_framed(&message));
         let Slot::Connecting { cancelled, .. } = &slot else { unreachable!() };
@@ -918,8 +1047,9 @@ mod tests {
                 slots: DashMap::new(),
                 shutdown: Arc::new(AtomicBool::new(false)),
                 dial_waker: OnceLock::new(),
+                hands_over: AtomicBool::new(false),
             };
-            let key = (peer, TcpFrameKind::UserData);
+            let key = (peer, FrameKind::UserData);
             let old = Slot::waiting_with(vec![1]);
             let Slot::Connecting { cancelled, .. } = &old else { unreachable!() };
             let cancelled = Arc::clone(cancelled);
@@ -996,14 +1126,14 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let message = test_message(0x02, b"before disconnect");
-        sender.send_to(peer, TcpFrameKind::UserData, &message).unwrap();
+        sender.send_to(peer, FrameKind::UserData, &message).unwrap();
         let mut old = accept_within(&listener, Duration::from_secs(1)).unwrap();
         let mut hello = [0u8; 4096];
         assert!(old.read(&mut hello).unwrap() > 0);
 
         sender.disconnect_peer(peer);
         let message = test_message(0x02, b"after disconnect");
-        sender.send_to(peer, TcpFrameKind::UserData, &message).unwrap();
+        sender.send_to(peer, FrameKind::UserData, &message).unwrap();
         old.set_nonblocking(true).unwrap();
         let closed = eventually(Duration::from_millis(500), || {
             let mut sink = [0u8; 4096];
@@ -1021,7 +1151,7 @@ mod tests {
             received
         });
         let failures = sender.stats.connect_failed.count();
-        let backoff = sender.shared.backoff_remaining((peer, TcpFrameKind::UserData));
+        let backoff = sender.shared.backoff_remaining((peer, FrameKind::UserData));
         sender.shutdown();
         drop(old);
         drop(listener);
@@ -1077,6 +1207,7 @@ mod tests {
             so_sndbuf: config.so_sndbuf,
             unacked_timeout: config.unacked_timeout,
             keepalive: None,
+            send_queue_bytes: config.send_queue_bytes,
         };
         let registry = Arc::new(ConnectionRegistry::new(0, 0, [0; 12], tuning));
         let sender = TcpSender::new(
@@ -1099,12 +1230,12 @@ mod tests {
         let message = test_message(0x02, b"over tls");
 
         let stalled_peer = stalled.local_addr().expect("addr");
-        sender.send_to(stalled_peer, TcpFrameKind::UserData, &message).expect("queued");
+        sender.send_to(stalled_peer, FrameKind::UserData, &message).expect("queued");
         // Lets the stalled dial reach its handshake before the live one is queued.
         std::thread::sleep(Duration::from_millis(100));
 
         let start = Instant::now();
-        sender.send_to(live_peer, TcpFrameKind::UserData, &message).expect("queued");
+        sender.send_to(live_peer, FrameKind::UserData, &message).expect("queued");
         let socket =
             accept_within(&live, Duration::from_secs(3)).expect("the live peer was never dialed");
         let connection = rustls::ServerConnection::new(server_config).unwrap();
@@ -1153,7 +1284,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let message = test_message(0x02, b"over tls");
-        sender.send_to(listener.local_addr().unwrap(), TcpFrameKind::UserData, &message).unwrap();
+        sender.send_to(listener.local_addr().unwrap(), FrameKind::UserData, &message).unwrap();
         let socket = accept_within(&listener, Duration::from_secs(3)).unwrap();
         // The ClientHello has gone out, so the session follows the policy before the reload.
         let mut hello = [0u8; 1];
@@ -1207,7 +1338,7 @@ mod tests {
         for leaf in [&revoked, &kept] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
-            sender.send_to(address, TcpFrameKind::UserData, &message).unwrap();
+            sender.send_to(address, FrameKind::UserData, &message).unwrap();
             let socket = accept_within(&listener, Duration::from_secs(3)).unwrap();
             let server_config = leaf.config(dir.path(), &[&ca]).build_server_config().unwrap();
             let mut stream = rustls::StreamOwned::new(
@@ -1233,11 +1364,100 @@ mod tests {
         let mut rest = [0u8; 1];
         assert!(!matches!(peers[0].1.read(&mut rest), Ok(read) if read > 0));
         let (kept_address, kept_stream) = &mut peers[1];
-        sender.send_to(*kept_address, TcpFrameKind::UserData, &message).unwrap();
+        sender.send_to(*kept_address, FrameKind::UserData, &message).unwrap();
         let mut received = vec![0u8; test_framed(&message).len()];
         kept_stream.read_exact(&mut received).unwrap();
         assert_eq!(received, test_framed(&message));
 
+        sender.shutdown();
+    }
+
+    /// Whether this side of `connection` has been shut down, as the listening
+    /// task holding it sees it: a read then ends instead of waiting for data.
+    fn reads_as_closed(connection: &OutboundConnection) -> bool {
+        use crate::rtps::transport::framing::{FrameBufferPool, FrameReadState, ReadOutcome};
+        let mut frames = Vec::new();
+        matches!(
+            connection.read_frames(
+                &mut FrameReadState::default(),
+                &FrameBufferPool::new(),
+                &mut frames
+            ),
+            Ok(ReadOutcome::Closed) | Err(_)
+        )
+    }
+
+    /// A dial-only sender whose connection to `peer` is up and handed over to
+    /// the listening task, which the test stands in for by holding it.
+    struct HandedOver {
+        sender: Arc<TcpSender>,
+        addr: SocketAddr,
+        peer: TcpStream,
+        connection: Arc<OutboundConnection>,
+    }
+
+    fn handed_over() -> HandedOver {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = make_sender(TcpConfig::default());
+        sender.hand_over_connections();
+        sender.send_to(addr, FrameKind::Discovery, &test_message(0xC2, b"hello")).unwrap();
+        let peer = listener.accept().unwrap().0;
+        let handed = std::sync::Mutex::new(Vec::new());
+        assert!(eventually(Duration::from_secs(2), || {
+            handed.lock().unwrap().extend(sender.shared.take_handed_over());
+            !handed.lock().unwrap().is_empty()
+        }));
+        let connection = handed.into_inner().unwrap().remove(0);
+        HandedOver { sender, addr, peer, connection }
+    }
+
+    #[test]
+    fn disconnecting_a_peer_closes_the_connection_handed_to_the_listener() {
+        let pair = handed_over();
+        assert!(!reads_as_closed(&pair.connection), "the connection starts open");
+
+        pair.sender.disconnect_peer(pair.addr);
+
+        assert!(reads_as_closed(&pair.connection), "a dropped connection is left open");
+        drop(pair.peer);
+        pair.sender.shutdown();
+    }
+
+    #[test]
+    fn a_failed_write_closes_the_connection_handed_to_the_listener() {
+        let pair = handed_over();
+        // The write fails while the peer is still connected and the read side open.
+        pair.connection.shutdown_write();
+
+        let _ = pair.sender.send_to(pair.addr, FrameKind::Discovery, &test_message(0xC2, b"x"));
+
+        assert!(pair.connection.is_failed());
+        assert!(reads_as_closed(&pair.connection), "an evicted connection is left open");
+        drop(pair.peer);
+        pair.sender.shutdown();
+    }
+
+    #[test]
+    fn a_failed_reply_closes_the_accepted_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, source) = listener.accept().unwrap();
+        accepted.set_nonblocking(true).unwrap();
+        let sender = make_sender(TcpConfig::default());
+        let connection = Arc::new(OutboundConnection::accepted(
+            mio::net::TcpStream::from_std(accepted),
+            None,
+            sender.shared.tuning.send_queue_bytes,
+        ));
+        sender.shared.add_accepted(source, Arc::clone(&connection));
+        connection.shutdown_write();
+
+        let _ = sender.reply_to(source, FrameKind::UserData, &test_message(0x02, b"x"));
+
+        assert!(connection.is_failed());
+        assert!(reads_as_closed(&connection), "a connection nobody replies on is left open");
+        drop(peer);
         sender.shutdown();
     }
 }

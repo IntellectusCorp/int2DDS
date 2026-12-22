@@ -54,6 +54,7 @@ use crate::rtps::messages::submessages::nack_frag::NackFrag;
 use crate::rtps::messages::submessages::{gap, heartbeat};
 use crate::rtps::task::sending_handler::{MessageType, SendingHandler};
 use crate::rtps::task::user_traffic::user_unicast_listening_task::UserUnicastListeningTask;
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
 use crate::rtps::{
     entities::participant::Participant, messages::message_receiver::MessageReceiver,
@@ -61,7 +62,6 @@ use crate::rtps::{
 use crate::serialize::pl_cdr::InlineQosParameters;
 use crate::utils::timer::{timer_handler::TimerHandler, timer_id::TimerId};
 use dashmap::DashMap;
-use mio::Waker;
 use smallvec::SmallVec;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -703,7 +703,7 @@ pub(crate) struct UserLogic {
     /// fresh window. Released when that peer answers, aged out by `SEND_CREDIT_BACKSTOP`.
     send_credit: Arc<DashMap<GuidPrefix, SendCredit>>,
     unicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    unicast_listening_waker: Arc<OnceLock<Arc<Waker>>>,
+    unicast_listening_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
 }
 
 // Initialization
@@ -741,12 +741,12 @@ impl UserLogic {
             let participant_guid = participant.guid();
 
             let unicast_handle = thread::Builder::new()
-                .name("user_traffic_unicast_listening".to_string())
+                .name("int2-rx-user-uc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "user_traffic_unicast_listening",
+                            "int2-rx-user-uc",
                             participant_guid.prefix(),
                         );
                     }
@@ -2279,7 +2279,9 @@ impl UserLogic {
             if writer_proxy.expected_sn() != SequenceNumber::UNKNOWN {
                 return Ok(None);
             }
-            (Vec::new(), SequenceNumber::from_i64(0))
+            // A base below 1 is not a valid sequence number set, and a peer that checks drops
+            // the whole message; base 1 without the final flag still reads as preemptive.
+            (Vec::new(), SequenceNumber::from_i64(1))
         } else {
             let bitmap_base = writer_proxy.calculate_bitmap_base();
             let last_sn = writer_proxy.changes_from_writer_max();
@@ -2372,7 +2374,7 @@ impl UserLogic {
         //
         // Ordering does not depend on the guard. Every RTPS submessage for a participant --
         // DATA, HEARTBEAT, GAP, DATA_FRAG -- is decoded by the one
-        // `user_traffic_unicast_listening` thread, so no two of them can race here, and the
+        // `int2-rx-user-uc` thread, so no two of them can race here, and the
         // sequence-number work below (`mark_change_received`, `expected_sn`,
         // `flush_buffered_changes`) all stays inside the guard.
         //
@@ -7908,6 +7910,55 @@ mod tests {
         assert_eq!(acknacks(&payloads, prefix).len(), 5);
         assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 0);
         terminate_timers(prefix);
+    }
+    /// A peer that validates the sequence number set drops a base below 1 as malformed, so the
+    /// writer never answers and a reader with nothing heard yet has no heartbeat to start from.
+    #[test]
+    fn a_user_data_preemptive_acknack_carries_a_valid_base() {
+        let (participant, user_logic, reader, writer_guid, _, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        {
+            let proxies = reader.writer_proxies();
+            let mut guard = proxies.lock().expect("writer proxies lock");
+            guard
+                .iter_mut()
+                .find(|proxy| proxy.remote_writer_guid() == writer_guid)
+                .expect("the writer is matched")
+                .set_expected_sn(SequenceNumber::UNKNOWN);
+        }
+
+        user_logic
+            .send_acknacks(&[PendingAckNack {
+                reader_id: reader.guid().entity_id(),
+                remote_writer_guid: writer_guid,
+                final_flag: false,
+                is_preemptive: true,
+            }])
+            .expect("the preemptive ACKNACK is sent");
+
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut acknacks = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(participant.guid().prefix(), &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::AckNack(acknack) =
+                    &submessage.body
+                {
+                    acknacks.push((
+                        acknack.reader_sn_state.bitmap_base().to_i64(),
+                        acknack.reader_sn_state.num_bits(),
+                        submessage.header.final_flag().unwrap_or(false),
+                    ));
+                }
+            }
+        }
+
+        assert_eq!(acknacks.len(), 1, "exactly one preemptive ACKNACK goes out");
+        let (bitmap_base, num_bits, final_flag) = acknacks[0];
+        assert!(bitmap_base >= 1, "bitmapBase {bitmap_base} is not a valid sequence number set");
+        assert_eq!(num_bits, 0, "a preemptive ACKNACK asks for nothing");
+        assert!(!final_flag, "the missing final flag is what marks it preemptive");
     }
 
     /// The writer sequence number of every NACK_FRAG in `payloads`, in send order.

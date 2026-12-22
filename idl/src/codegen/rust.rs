@@ -304,6 +304,10 @@ impl<'a> RustGen<'a> {
     fn emit_struct(&mut self, s: &ResolvedStruct) {
         let rust_name = naming::to_pascal_case(&s.name);
 
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::Rust) {
+            self.line(&l);
+        }
+
         // Derives
         self.line("#[derive(DdsType)]");
 
@@ -356,6 +360,9 @@ impl<'a> RustGen<'a> {
     }
 
     fn emit_field(&mut self, m: &ResolvedMember, struct_autoid: Option<AutoIdKind>) {
+        for l in super::render_comments(&m.comments, "", super::CommentTarget::Rust) {
+            self.line(&l);
+        }
         // Build field-level #[dds(...)] attributes
         let mut dds_attrs = Vec::new();
         if m.is_key {

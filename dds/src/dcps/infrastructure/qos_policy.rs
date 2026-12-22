@@ -911,7 +911,8 @@ pub const PROP_USER_UNICAST_OFFSET: &str = "int2dds.transport.user_unicast_offse
 pub const PROP_PARTICIPANT_ID: &str = "int2dds.participant_id";
 
 /// SPDP initial peers, comma-separated `ip:port` list. Port `0` is a wildcard
-/// the TCP transport reads as every participant slot of the domain on that host;
+/// the TCP and QUIC transports read as every participant slot of the domain on
+/// that host;
 /// any other port names one exact address. Falls back to the
 /// `INT2DDS_INITIAL_PEERS` env var when absent.
 pub const PROP_INITIAL_PEERS: &str = "int2dds.initial_peers";
@@ -942,8 +943,7 @@ pub const PROP_TCP_PUBLIC_ADDRESS: &str = "int2dds.transport.TCPv4.public_addres
 /// one domain's port block holds — with anything outside that range pulled back
 /// to it. Raise it on a host that runs more participants than the default, lower
 /// it to cut the addresses a fresh participant announces to before the list
-/// settles. Falls back to the `INT2DDS_TCP_PEER_SEARCH_SLOTS` env var when
-/// absent.
+/// settles. Falls back to the `INT2DDS_PEER_SEARCH_SLOTS` env var when absent.
 pub const PROP_TCP_PEER_SEARCH_SLOTS: &str = "int2dds.transport.TCPv4.peer_search_slots";
 /// Disable Nagle (`TCP_NODELAY`). Default `true`.
 pub const PROP_TCP_NODELAY: &str = "int2dds.transport.TCPv4.nodelay";
@@ -978,6 +978,9 @@ pub const PROP_TCP_KEEPALIVE_MAX_MISSES: &str = "int2dds.transport.TCPv4.keepali
 pub const PROP_TCP_SO_RCVBUF: &str = "int2dds.transport.TCPv4.so_rcvbuf";
 /// Forced `SO_SNDBUF` in bytes. Default OS-managed (absent).
 pub const PROP_TCP_SO_SNDBUF: &str = "int2dds.transport.TCPv4.so_sndbuf";
+/// Bytes each outbound connection may hold beyond what its socket accepted
+/// before new frames are refused. Default `8388608` (8 MiB); `0` keeps the default.
+pub const PROP_TCP_SEND_QUEUE_BYTES: &str = "int2dds.transport.TCPv4.send_queue_bytes";
 
 /// Generic name/value extension channel for QoS-driven configuration.
 ///
@@ -1082,11 +1085,21 @@ impl PropertyQosPolicy {
         self.add_property(PROP_MULTICAST_TTL, ttl.to_string(), false);
     }
 
-    /// Convenience setter for the TCP listen (server bind) port. Pin a distinct
-    /// value per participant when running several in one process.
-    /// Equivalent to `add_property(PROP_TCP_BIND_PORT, port.to_string(), false)`.
-    pub fn set_tcp_bind_port(&mut self, port: u16) {
-        self.add_property(PROP_TCP_BIND_PORT, port.to_string(), false);
+    /// Convenience setter for the TCP listen (server bind) port: `-1` runs no
+    /// listener, `0` lets the OS pick the port, and `1`-`65535` pins it. Pin a
+    /// distinct value per participant when running several in one process.
+    pub fn set_tcp_bind_port(&mut self, port: impl Into<i32>) {
+        self.add_property(PROP_TCP_BIND_PORT, port.into().to_string(), false);
+    }
+
+    /// Convenience setter for the QUIC bind port, read by the same rule as
+    /// [`Self::set_tcp_bind_port`].
+    pub fn set_quic_bind_port(&mut self, port: impl Into<i32>) {
+        self.add_property(
+            crate::rtps::transport::quic::quic_properties::PROP_QUIC_BIND_PORT,
+            port.into().to_string(),
+            false,
+        );
     }
 
     /// Converts the `propagate==true` text properties into the RTPS wire-format

@@ -21,6 +21,7 @@ struct Args {
     csharp_namespace: String,
     default_string_bound: u32,
     string_pointer: bool,
+    preserve_comments: bool,
     rpc_output: Option<String>,
     ros2: bool,
     ros2_package: Option<String>,
@@ -48,6 +49,7 @@ fn parse_args() -> Args {
     let mut csharp_namespace = "GeneratedTypes".to_string();
     let mut default_string_bound = 256u32;
     let mut string_pointer = false;
+    let mut preserve_comments = false;
     let mut rpc_output = None;
     let mut ros2 = false;
     let mut ros2_package = None;
@@ -109,6 +111,9 @@ fn parse_args() -> Args {
             }
             "--string-pointer" => {
                 string_pointer = true;
+            }
+            "--preserve-comments" => {
+                preserve_comments = true;
             }
             "--rpc" => {
                 i += 1;
@@ -173,6 +178,7 @@ fn parse_args() -> Args {
         csharp_namespace,
         default_string_bound,
         string_pointer,
+        preserve_comments,
         rpc_output,
         ros2,
         ros2_package,
@@ -207,6 +213,8 @@ OPTIONS:
                               files land flat in DIR)
     --string-bound <N>        Default unbounded string size in C (default: 256)
     --string-pointer          Use char* pointers for strings (OMG standard)
+    --preserve-comments       Keep the @name(key=value, ...) comment lines leading each
+                              struct and member in the generated code (default: off)
     --rpc <PATH>            Generate RPC types (includes base types + RPC infrastructure)
     --ros2                    Use ROS2-compatible DDS type naming (scope::dds_::Name_);
                               flat IDL infers the package from a <package>/msg/File.idl path
@@ -423,6 +431,7 @@ fn run_wizard() -> Args {
     let mut csharp_namespace = "GeneratedTypes".to_string();
     let mut default_string_bound = 256u32;
     let mut string_pointer = false;
+    let mut preserve_comments = false;
     let mut ros2 = false;
     let mut ros2_package = None;
     let mut ros2_kind = None;
@@ -436,6 +445,11 @@ fn run_wizard() -> Args {
         .unwrap_or(false);
 
     if advanced {
+        preserve_comments = Confirm::with_theme(&theme)
+            .with_prompt("Keep @name(...) marker comments in generated code?")
+            .default(false)
+            .interact()
+            .unwrap_or(false);
         ros2 = Confirm::with_theme(&theme)
             .with_prompt("Use ROS2-compatible type naming?")
             .default(false)
@@ -533,6 +547,7 @@ fn run_wizard() -> Args {
         csharp_namespace,
         default_string_bound,
         string_pointer,
+        preserve_comments,
         rpc_output: None,
         ros2,
         ros2_package,
@@ -632,7 +647,8 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
     // Parse the full translation unit (root + includes) and, separately, the root
     // file alone. #included types resolve against the full unit but only the root
     // file's own types/constants are emitted (resolve-only includes).
-    let parse = |src: &str| match parser::parse_idl(src) {
+    let parse_opts = parser::ParseOptions { preserve_comments: args.preserve_comments };
+    let parse = |src: &str| match parser::parse_idl_with(src, &parse_opts) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{}:{}", input_file, e);
@@ -737,6 +753,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate Rust
     if let Some(path) = &rust_path {
+        warn_comments(&model, codegen::CommentTarget::Rust);
         let rust_opts = codegen::rust::RustOptions { crate_path: args.crate_path.clone() };
         let code = codegen::rust::generate(&model, idl_filename, &rust_opts);
         if let Err(e) = write_file(path, &code) {
@@ -748,6 +765,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate C
     if let Some(path) = &c_path {
+        warn_comments(&model, codegen::CommentTarget::C);
         let c_opts = codegen::c::COptions {
             default_string_bound: args.default_string_bound,
             string_mode: if args.string_pointer {
@@ -766,6 +784,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate Python
     if let Some(path) = &python_path {
+        warn_comments(&model, codegen::CommentTarget::Python);
         let python_opts =
             codegen::python::PythonOptions { int2dds_module: args.python_module.clone() };
         let code = codegen::python::generate(&model, idl_filename, &python_opts);
@@ -778,6 +797,9 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate RPC (base types + RPC infrastructure)
     if let Some(path) = &rpc_path {
+        if rust_path.is_none() {
+            warn_comments(&model, codegen::CommentTarget::Rust);
+        }
         let rust_opts = codegen::rust::RustOptions { crate_path: args.crate_path.clone() };
         let rpc_opts = codegen::rpc::RpcOptions { crate_path: args.crate_path.clone() };
         let mut code = String::from(
@@ -795,6 +817,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate C#
     if let Some(path) = &csharp_path {
+        warn_comments(&model, codegen::CommentTarget::CSharp);
         let csharp_opts =
             codegen::csharp::CSharpOptions { namespace: args.csharp_namespace.clone() };
         let code = codegen::csharp::generate(&model, idl_filename, &csharp_opts);
@@ -807,6 +830,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate Java
     if let Some(dir) = &java_dir {
+        warn_comments(&model, codegen::CommentTarget::Java);
         let java_opts = codegen::java::JavaOptions { package: args.java_package.clone() };
         let generated = match codegen::java::generate(&model, idl_filename, &java_opts) {
             Ok(f) => Some(f),
@@ -839,6 +863,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate XML type representation
     if let Some(path) = &xml_path {
+        warn_comments(&model, codegen::CommentTarget::Xml);
         let code = match codegen::xml::generate(
             &model,
             idl_filename,
@@ -855,6 +880,13 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
             process::exit(1);
         }
         eprintln!("generated: {}", path);
+    }
+}
+
+/// Report each preserved comment line the target's comment syntax forces us to rewrite.
+fn warn_comments(model: &int2dds_idl::types::IdlModel, target: codegen::CommentTarget) {
+    for w in codegen::comment_warnings(model, target) {
+        eprintln!("warning: {}", w);
     }
 }
 

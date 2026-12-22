@@ -317,7 +317,7 @@ jobs:
 
   # The tarball published to IntellectusCorp/int2dds_ffi_vendor, which the ROS 2
   # vendor package in IntellectusCorp/rmw_int2dds downloads. It is deliberately
-  # NOT one of the 25 int2DDS release assets -- collect-assets.sh skips it -- so
+  # NOT one of the int2DDS release assets -- collect-assets.sh skips it -- so
   # publishing to the vendor repo stays a human step rather than something this
   # workflow does with a cross-repo token.
   #
@@ -1043,8 +1043,8 @@ jobs:
                 echo "## ⚠️ Prerelease package filename warning"
                 echo ""
                 echo "This release was built from the prerelease tag \`${{ needs.prepare.outputs.version }}\`."
-                echo "The 13 native archives carry the full tag version in their filenames, but the"
-                echo "12 NuGet/wheel/sdist/JAR packages use the base version from the source metadata"
+                echo "The 13 native archives, the dotnet-libs zip and the python-sdist archive carry the full tag"
+                echo "version in their filenames, but the 10 NuGet/wheel/JAR packages use the base version from the source metadata"
                 echo "(\`${{ needs.prepare.outputs.base_version }}\`) — those filenames will collide with the same packages in"
                 echo "the eventual stable release \`v${{ needs.prepare.outputs.base_version }}\`, so never use the NuGet/wheel/sdist/JAR"
                 echo "packages from this prerelease in production."

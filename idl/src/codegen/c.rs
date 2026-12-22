@@ -589,6 +589,9 @@ impl<'a> CGen<'a> {
     }
 
     fn emit_struct_typedef(&mut self, s: &ResolvedStruct) {
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::C) {
+            self.raw(&format!("{}\n", l));
+        }
         self.raw(&format!("struct {} {{\n", s.name));
         // If there's a base type, insert parent as first member
         if let Some(base) = &s.base_type {
@@ -596,6 +599,9 @@ impl<'a> CGen<'a> {
             self.raw(&format!("    {} parent;\n", simple));
         }
         for m in &s.members {
+            for l in super::render_comments(&m.comments, "    ", super::CommentTarget::C) {
+                self.raw(&format!("{}\n", l));
+            }
             let field_decl = self.field_declaration(m);
             self.raw(&format!("    {};\n", field_decl));
         }
