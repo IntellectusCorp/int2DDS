@@ -97,7 +97,10 @@ namespace Int2Dds.Tests
                         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), "sample not received within 5s");
                         Thread.Sleep(10);
                     }
-                    Assert.Equal(sent, received);
+                    // The writer records the RTPS padding count in the encapsulation options.
+                    var expected = (byte[])sent.Clone();
+                    expected[3] = (byte)((4 - sent.Length % 4) % 4);
+                    Assert.Equal(expected, received);
                     Assert.Null(reader.TakeNextSample());
                 }
             }
