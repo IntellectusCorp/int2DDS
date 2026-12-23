@@ -3987,22 +3987,7 @@ impl UnicastMessageProcessor for UserLogic {
                 continue;
             };
             let assembled_inline_qos = buffer.inline_qos.take();
-            // Use timestamp from first fragment, fallback to current message
-            let assembled_timestamp = buffer.source_timestamp.or(source_timestamp);
-            if assembled_timestamp.is_none() {
-                // Nothing to stamp the change with. The buffer is already gone, so retract the
-                // ledger too and move on to the next reader rather than aborting the datagram --
-                // an interop peer that never sends INFO_TS would otherwise strand every reader
-                // this loop has not reached yet.
-                debug!(
-                    "[UserLogic] No source timestamp for assembled DataFrag sn={:?} reader={}; \
-                     retracting its ledger instead of delivering",
-                    data_frag.writer_sn,
-                    reader.guid()
-                );
-                Self::forget_reader_frag_ledger(reader, remote_writer_guid, data_frag.writer_sn);
-                continue;
-            }
+            let assembled_timestamp = buffer.source_timestamp;
 
             let mut ownership_strength = None;
             if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
@@ -6455,38 +6440,6 @@ mod tests {
             .expect("handle_datafrag_message must not error");
     }
 
-    /// Like `feed_fragment`, but the datagram carries no INFO_TS -- the interop case Finding 1
-    /// is about. Returns the result instead of asserting success, since bailing without
-    /// delivering is exactly the behavior under test.
-    #[allow(clippy::too_many_arguments)]
-    fn feed_fragment_without_timestamp(
-        user_logic: &mut UserLogic,
-        participant_prefix: GuidPrefix,
-        writer_guid: Guid,
-        sn: SequenceNumber,
-        reader_id: EntityId,
-        fragment_starting_num: u32,
-        fragments_in_submessage: u16,
-        payload: Vec<u8>,
-    ) -> RtpsResult<()> {
-        let mut data_frag = DataFrag::new(
-            reader_id,
-            writer_guid.entity_id(),
-            sn,
-            fragment_starting_num,
-            fragments_in_submessage,
-            FRAG_TEST_FRAGMENT_SIZE,
-            FRAG_TEST_SAMPLE_SIZE,
-        );
-        data_frag.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(payload)));
-
-        let rtps_header = Header::new(writer_guid.prefix());
-        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
-        let message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
-
-        user_logic.handle_datafrag_message(&rtps_header, &data_frag, None, &message_receiver)
-    }
-
     /// The payload of the whole four-fragment sample the tests below assemble.
     fn whole_sample() -> Vec<u8> {
         vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]
@@ -7054,43 +7007,20 @@ mod tests {
         );
     }
 
-    // --- Fragment reassembly: a bail between completion and delivery must not leave the ---
-    // --- ledger claiming the sample arrived                                             ---
-
     #[test]
-    fn a_reader_that_bails_on_a_missing_timestamp_does_not_end_up_with_a_complete_ledger() {
+    fn a_fragmented_sample_without_a_timestamp_is_delivered() {
         let (participant, mut user_logic, reader_a, _reader_b, writer_guid, sn) =
             two_readers_matched_to_one_fragmented_writer();
-        let prefix = participant.guid().prefix();
-        let reader_a_id = reader_a.guid().entity_id();
 
-        // No INFO_TS anywhere in this datagram, directed so reader A is the only one it
-        // completes for.
-        let result = feed_fragment_without_timestamp(
+        receive_datagram(
             &mut user_logic,
-            prefix,
+            participant.guid().prefix(),
             writer_guid,
-            sn,
-            reader_a_id,
-            1,
-            4,
-            whole_sample(),
+            &[whole_sample_data_frag_bytes(writer_guid, sn)],
         );
 
-        assert!(result.is_ok(), "a missing timestamp must not abort the datagram: {result:?}");
-        assert!(
-            held_sample(&reader_a, writer_guid, sn).is_none(),
-            "delivery must not have happened with no timestamp to stamp the change with"
-        );
-        assert!(
-            !ledger_reads_complete(&reader_a, writer_guid, sn),
-            "a bailed delivery must not leave the ledger claiming the sample was received"
-        );
-        assert_eq!(
-            ledger_missing(&reader_a, writer_guid, sn),
-            vec![1, 2, 3, 4],
-            "the reader must ask for the whole sample again"
-        );
+        assert_eq!(held_sample(&reader_a, writer_guid, sn), Some(whole_sample()));
+        assert_eq!(held_source_seconds(&reader_a, writer_guid, sn), None);
     }
 
     #[test]
