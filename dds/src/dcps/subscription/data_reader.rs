@@ -81,7 +81,7 @@ use crate::{
     },
     rtps::{
         builtin::data::content_filtered_topic::ContentFilterProperty,
-        common::{guid::Guid, sequence::SequenceNumber, types::ChangeKind},
+        common::{guid::Guid, sequence::SequenceNumber, time::RtpsTime, types::ChangeKind},
         entities::{
             history::{
                 cache_change::CacheChange, history_cache::HistoryCache as _,
@@ -3131,12 +3131,7 @@ impl<Foo: DdsType> DataReader<Foo> {
                 sample_rank: 0,
                 generation_rank: 0,
                 absolute_generation_rank: 0,
-                source_timestamp: (*change.source_timestamp().as_ref().ok_or_else(|| {
-                    DdsError::Error(
-                        "CacheChange's source timestamp is not properly initialized".to_string(),
-                    )
-                })?)
-                .into(),
+                source_timestamp: change.source_timestamp().unwrap_or(RtpsTime::ZERO).into(),
                 instance_handle: change.instance_handle(),
                 publication_handle: InstanceHandle::from_guid(&change.writer_guid()),
                 valid_data: has_valid_data,
@@ -3590,12 +3585,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             sample_rank: 0,
             generation_rank: 0,
             absolute_generation_rank: 0,
-            source_timestamp: (*change.source_timestamp().as_ref().ok_or_else(|| {
-                DdsError::Error(
-                    "CacheChange's source timestamp is not properly initialized".to_string(),
-                )
-            })?)
-            .into(),
+            source_timestamp: change.source_timestamp().unwrap_or(RtpsTime::ZERO).into(),
             instance_handle,
             publication_handle: InstanceHandle::from_guid(&change.writer_guid()),
             valid_data: has_valid_data,
@@ -4197,6 +4187,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderInternal for DataReader<Foo> {
 pub(crate) mod tests {
     use super::*;
     use crate::dcps::topic::type_support::DdsType;
+    use crate::domain::domain_participant::DomainParticipant;
     use crate::domain::domain_participant_factory::DomainParticipantFactory;
     use crate::domain::domain_participant_listener::DomainParticipantListener;
     use crate::domain::qos::DomainParticipantQos;
@@ -8169,5 +8160,110 @@ pub(crate) mod tests {
 
         participant.delete_contained_entities().unwrap();
         factory.delete_participant(participant).unwrap();
+    }
+
+    fn reader_holding_one_sample_without_a_source_timestamp(
+        topic_name: &str,
+    ) -> (DomainParticipant, DataReader<HelloWorld>) {
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                topic_name,
+                "HelloWorldType",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let reader = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap()
+            .create_datareader::<HelloWorld>(
+                &topic,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let writer_guid = Guid::new(
+            [1; 12],
+            crate::rtps::common::entity_id::EntityId::new(
+                [0, 0, 2],
+                crate::rtps::common::entity_kind::EntityKind::USER_DEFINED_WRITER_NO_KEY,
+            ),
+        );
+        let change = Arc::new(CacheChange::new(
+            ChangeKind::Alive,
+            writer_guid,
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(1),
+            vec![0, 1, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, b'h', b'i', 0, 0],
+            None,
+        ));
+        let rtps_reader = reader.get_rtps_reader().unwrap();
+        let stored = rtps_reader
+            .reader_cache()
+            .lock()
+            .unwrap()
+            .commit_changes_to_datareader_cache(vec![(change, true)])
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        drop(rtps_reader);
+
+        (participant, reader)
+    }
+
+    #[test]
+    fn typed_read_and_take_return_a_sample_without_a_source_timestamp() {
+        let (participant, reader) =
+            reader_holding_one_sample_without_a_source_timestamp("TypedAbsentSourceTimestamp");
+        let sample_states = [SampleStateKind::ANY_SAMPLE_STATE];
+        let view_states = [ViewStateKind::ANY_VIEW_STATE];
+        let instance_states = [InstanceStateKind::ANY_INSTANCE_STATE];
+
+        let read = reader.read(1, &sample_states, &view_states, &instance_states).map(|samples| {
+            (samples[0].data().unwrap().index, samples[0].sample_info().source_timestamp)
+        });
+        let taken = reader.take(1, &sample_states, &view_states, &instance_states).map(|samples| {
+            (samples[0].data().unwrap().index, samples[0].sample_info().source_timestamp)
+        });
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+
+        let expected = (7, Time { sec: 0, nanosec: 0 });
+        assert_eq!(read.expect("read must return the sample"), expected);
+        assert_eq!(taken.expect("take must return the sample"), expected);
+    }
+
+    #[test]
+    fn serialized_read_and_take_return_a_sample_without_a_source_timestamp() {
+        let (participant, reader) =
+            reader_holding_one_sample_without_a_source_timestamp("SerializedAbsentSourceTimestamp");
+        let sample_states = [SampleStateKind::ANY_SAMPLE_STATE];
+        let view_states = [ViewStateKind::ANY_VIEW_STATE];
+        let instance_states = [InstanceStateKind::ANY_INSTANCE_STATE];
+
+        let read = reader
+            .read_serialized(1, &sample_states, &view_states, &instance_states)
+            .map(|samples| (samples.len(), samples[0].1.source_timestamp));
+        let taken = reader
+            .take_serialized(1, &sample_states, &view_states, &instance_states)
+            .map(|samples| (samples.len(), samples[0].1.source_timestamp));
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+
+        let expected = (1, Time { sec: 0, nanosec: 0 });
+        assert_eq!(read.expect("read_serialized must return the sample"), expected);
+        assert_eq!(taken.expect("take_serialized must return the sample"), expected);
     }
 }

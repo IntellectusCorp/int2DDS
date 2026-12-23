@@ -42,6 +42,7 @@ use crate::{
             parameters::ParameterList,
             rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
             sequence::SequenceNumber,
+            time::RtpsTime,
             types::ChangeKind,
         },
         entities::{
@@ -2842,6 +2843,7 @@ impl UnicastMessageProcessor for SedpLogic {
         rtps_header: &Header,
         submessage_header: &SubmessageHeader,
         data: &Data,
+        source_timestamp: Option<RtpsTime>,
         message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
@@ -2897,7 +2899,7 @@ impl UnicastMessageProcessor for SedpLogic {
                         writer_guid,
                         instance_handle,
                         data.writer_sn,
-                        message_receiver.get_source_timestamp(),
+                        source_timestamp,
                     );
                     change_mut.set_owned_payload(payload.as_ref().to_vec());
                     let _ = cache_guard.add_change(cache_change, false);
@@ -3824,6 +3826,7 @@ mod tests {
             &rtps_header,
             &submessage_header,
             &data,
+            None,
             &message_receiver,
         );
 
@@ -4022,7 +4025,7 @@ mod tests {
             receiver.init(&bytes::Bytes::copy_from_slice(buffer)).expect("parse datagram");
             for submessage in receiver.parse_submessages() {
                 match submessage {
-                    TypedSubmessage::Data(_, d)
+                    TypedSubmessage::Data(_, d, _)
                         if d.writer_id == EntityId::TYPE_LOOKUP_REPLY_WRITER =>
                     {
                         outcome.data_sns.push(d.writer_sn.to_i64())
@@ -4502,7 +4505,7 @@ mod tests {
                 let mut receiver = MessageReceiver::new(receiver_prefix, &addr);
                 receiver.init(&bytes::Bytes::copy_from_slice(buffer)).expect("parse datagram");
                 receiver.parse_submessages().iter().any(|submessage| {
-                    matches!(submessage, TypedSubmessage::Data(_, data)
+                    matches!(submessage, TypedSubmessage::Data(_, data, _)
                         if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
                 })
             })
@@ -5167,7 +5170,7 @@ mod tests {
                     let mut receiver = MessageReceiver::new([0u8; 12], &addr);
                     receiver.init(&bytes::Bytes::copy_from_slice(data)).expect("parse datagram");
                     let is_spdp = receiver.parse_submessages().iter().any(|submessage| {
-                        matches!(submessage, TypedSubmessage::Data(_, data)
+                        matches!(submessage, TypedSubmessage::Data(_, data, _)
                             if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
                     });
                     if is_spdp {
