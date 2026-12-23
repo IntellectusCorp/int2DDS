@@ -204,3 +204,86 @@ impl<C: Context> Writable<C> for Submessage<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtps::common::guid::{GuidPrefix, GUIDPREFIX_UNKNOWN};
+
+    const DESTINATION: GuidPrefix = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const INFO_DST_LE_HEADER: [u8; 4] = [0x0E, 0x01, 0x0C, 0x00];
+    const INVALIDATING_INFO_TS: [u8; 4] = [0x09, 0x03, 0x00, 0x00];
+
+    fn new_receiver() -> MessageReceiver {
+        MessageReceiver::new(GUIDPREFIX_UNKNOWN, &"127.0.0.1:0".parse().unwrap())
+    }
+
+    fn parse_all(
+        receiver: &mut MessageReceiver,
+        submessages: &[&[u8]],
+    ) -> Vec<Submessage<'static>> {
+        let mut buffer = Bytes::from(submessages.concat());
+        let mut parsed = Vec::new();
+        while !buffer.is_empty() {
+            parsed.extend(
+                Submessage::read_from_buffer(receiver, &mut buffer)
+                    .expect("every submessage must parse"),
+            );
+        }
+        parsed
+    }
+
+    fn destinations(submessages: &[Submessage]) -> Vec<GuidPrefix> {
+        submessages
+            .iter()
+            .filter_map(|submessage| match &submessage.body {
+                SubmessageBody::InfoDestination(info_dst) => Some(info_dst.guid_prefix()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_big_endian_length_is_read_for_known_and_unknown_submessages() {
+        let unknown_submessage = [0x81, 0x00, 0x00, 0x04, 0xAA, 0xAA, 0xAA, 0xAA];
+        let info_dst_be_header = [0x0E, 0x00, 0x00, 0x0C];
+
+        let parsed = parse_all(
+            &mut new_receiver(),
+            &[
+                &info_dst_be_header,
+                &DESTINATION,
+                &unknown_submessage,
+                &info_dst_be_header,
+                &DESTINATION,
+            ],
+        );
+
+        assert_eq!(destinations(&parsed), vec![DESTINATION, DESTINATION]);
+    }
+
+    #[test]
+    fn a_zero_length_pad_or_info_ts_leaves_the_next_submessage_intact() {
+        let pad = [0x01, 0x01, 0x00, 0x00];
+
+        for zero_length in [pad, INVALIDATING_INFO_TS] {
+            let parsed =
+                parse_all(&mut new_receiver(), &[&zero_length, &INFO_DST_LE_HEADER, &DESTINATION]);
+
+            assert_eq!(destinations(&parsed), vec![DESTINATION], "after {zero_length:02x?}");
+        }
+    }
+
+    #[test]
+    fn an_invalidating_info_ts_clears_the_timestamp_without_a_body() {
+        let info_ts = [0x09, 0x01, 0x08, 0x00, 100, 0, 0, 0, 0, 0, 0, 0];
+        let mut receiver = new_receiver();
+
+        parse_all(&mut receiver, &[&info_ts]);
+        assert_eq!(receiver.get_source_timestamp(), Some(RtpsTime::new(100, 0)));
+
+        let parsed = parse_all(&mut receiver, &[&INVALIDATING_INFO_TS]);
+        assert_eq!(receiver.get_source_timestamp(), None);
+        assert!(parsed.is_empty());
+    }
+}
