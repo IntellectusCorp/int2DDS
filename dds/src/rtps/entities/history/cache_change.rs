@@ -5,7 +5,6 @@
 //! data payload, instance handle, and metadata.
 
 use std::any::Any;
-use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::sync::OnceLock;
@@ -134,7 +133,6 @@ pub(crate) struct CacheChange {
     reception_timestamp: Option<RtpsTime>,
     // Fragmentation
     fragmented: bool,
-    fragment_set: HashSet<u32>,
     total_fragments: u32,
     fragment_size: u32,
     writer_ownership_strength: Option<i32>, // Set only when it's writer cache && Ownership QoS is EXCLUSIVE, CacheChange should be split to reader & writer cache in the future
@@ -150,7 +148,7 @@ impl std::fmt::Display for CacheChange {
             f,
             "CacheChange {{ kind: {:?}, writer_guid: {}, sequence_number: {}, \
              data_payload_len: {}, instance_handle: {}, source_timestamp: {:?}, \
-             reception_timestamp: {:?}, fragmented: {}, fragment_set: {:?}, \
+             reception_timestamp: {:?}, fragmented: {}, \
              total_fragments: {}, fragment_size: {}, writer_ownership_strength: {:?}, \
              lifespan_duration: {:?}, presentation_info: {:?} }}",
             self.kind,
@@ -161,7 +159,6 @@ impl std::fmt::Display for CacheChange {
             self.source_timestamp,
             self.reception_timestamp,
             self.fragmented,
-            self.fragment_set,
             self.total_fragments,
             self.fragment_size,
             self.writer_ownership_strength,
@@ -203,7 +200,6 @@ impl CacheChange {
             source_timestamp,
             reception_timestamp: None,
             fragmented: false,
-            fragment_set: HashSet::new(),
             total_fragments: 0,
             fragment_size: 0,
             lifespan_duration: None,
@@ -225,7 +221,6 @@ impl CacheChange {
             source_timestamp: None,
             reception_timestamp: None,
             fragmented: false,
-            fragment_set: HashSet::new(),
             total_fragments: 0,
             fragment_size: 0,
             lifespan_duration: None,
@@ -258,7 +253,6 @@ impl CacheChange {
         self.source_timestamp = source_timestamp;
         self.reception_timestamp = None;
         self.fragmented = false;
-        self.fragment_set.clear();
         self.total_fragments = 0;
         self.fragment_size = 0;
         self.lifespan_duration = None;
@@ -314,6 +308,11 @@ impl CacheChange {
     // that set carries a payload.
     pub(crate) fn is_end_coherent_set(&self) -> bool {
         self.data_payload.is_empty() && self.presentation_info.group_coherent_set.is_some()
+    }
+
+    /// Stamps the sequence number on a change whose payload was filled first.
+    pub(crate) fn set_sequence_number(&mut self, sequence_number: SequenceNumber) {
+        self.sequence_number = sequence_number;
     }
 
     pub(crate) fn sequence_number(&self) -> SequenceNumber {
@@ -399,16 +398,12 @@ impl CacheChange {
 
     // Fragment when the payload exceeds max_message_size, cutting into fragment_size chunks.
     pub(crate) fn apply_fragmentation(&mut self, max_message_size: usize, fragment_size: usize) {
-        self.fragment_set.clear();
         let data_len = self.data_value().len();
         if max_message_size > 0 && fragment_size > 0 && data_len > max_message_size {
             self.fragmented = true;
             self.fragment_size = fragment_size as u32;
             let num_fragments = data_len.div_ceil(fragment_size);
             self.total_fragments = num_fragments as u32;
-            for i in 1..=num_fragments {
-                self.fragment_set.insert(i as u32);
-            }
         } else {
             self.fragmented = false;
             self.total_fragments = 0;
@@ -483,6 +478,28 @@ mod tests {
             vec![0u8; len],
             None,
         )
+    }
+
+    // Fragmentation metadata is fully described by `fragmented`, `total_fragments` and
+    // `fragment_size`, and `reset` clears all three for the pooled change's next use.
+    #[test]
+    fn apply_fragmentation_then_reset_clears_fragment_metadata() {
+        let mut change = change_with_payload(10_001);
+        change.apply_fragmentation(1_000, 1_000);
+        assert!(change.is_fragmented());
+        assert_eq!(change.total_fragments(), 11, "10001 bytes in 1000-byte fragments");
+        assert_eq!(change.fragment_size(), 1_000);
+
+        change.reset(
+            ChangeKind::Alive,
+            Guid::UNKNOWN,
+            InstanceHandle::default(),
+            SequenceNumber::from_i64(2),
+            None,
+        );
+        assert!(!change.is_fragmented());
+        assert_eq!(change.total_fragments(), 0);
+        assert_eq!(change.fragment_size(), 0);
     }
 
     // A payload over fragment_size but at or below max_message_size still goes as a

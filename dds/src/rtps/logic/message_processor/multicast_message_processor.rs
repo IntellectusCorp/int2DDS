@@ -1,7 +1,10 @@
 use log::trace;
 
 use crate::rtps::{
-    common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
+    common::{
+        rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
+        time::RtpsTime,
+    },
     entities::entity::Entity as _,
     logic::common::ParticipantAccessor,
     messages::{
@@ -43,13 +46,19 @@ pub(crate) trait MulticastMessageProcessor: ParticipantAccessor {
 
         for submessage in submessages {
             match submessage {
-                TypedSubmessage::Data(_header, data) => {
-                    self.handle_multicast_data_message(&rtps_header, data, &message_receiver)?;
+                TypedSubmessage::Data(_header, data, source_timestamp) => {
+                    self.handle_multicast_data_message(
+                        &rtps_header,
+                        data,
+                        source_timestamp,
+                        &message_receiver,
+                    )?;
                 }
-                TypedSubmessage::DataFrag(_header, data_frag) => {
+                TypedSubmessage::DataFrag(_header, data_frag, source_timestamp) => {
                     self.handle_multicast_datafrag_message(
                         &rtps_header,
                         data_frag,
+                        source_timestamp,
                         &message_receiver,
                     )?;
                 }
@@ -87,6 +96,7 @@ pub(crate) trait MulticastMessageProcessor: ParticipantAccessor {
         &mut self,
         rtps_header: &Header,
         data: &Data,
+        source_timestamp: Option<RtpsTime>,
         message_receiver: &MessageReceiver,
     ) -> RtpsResult<()>;
 
@@ -94,6 +104,7 @@ pub(crate) trait MulticastMessageProcessor: ParticipantAccessor {
         &mut self,
         rtps_header: &Header,
         data_frag: &DataFrag,
+        source_timestamp: Option<RtpsTime>,
         message_receiver: &MessageReceiver,
     ) -> RtpsResult<()>;
 

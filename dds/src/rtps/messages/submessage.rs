@@ -2,7 +2,10 @@ use bytes::Bytes;
 use speedy::{Context, Error, Readable, Writable, Writer};
 
 use crate::rtps::{
-    common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
+    common::{
+        rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
+        time::RtpsTime,
+    },
     messages::{
         message_receiver::MessageReceiver,
         submessage_body::SubmessageBody,
@@ -26,6 +29,7 @@ use crate::rtps::{
 pub(crate) struct Submessage<'a> {
     pub(crate) header: SubmessageHeader,
     pub(crate) body: SubmessageBody<'a>,
+    pub(crate) source_timestamp: Option<RtpsTime>,
 }
 
 impl Submessage<'static> {
@@ -176,7 +180,8 @@ impl Submessage<'static> {
         };
 
         if let Some(body) = submessage_body {
-            Ok(Some(Submessage { header: submessage_header, body }))
+            let source_timestamp = message_receiver.get_source_timestamp();
+            Ok(Some(Submessage { header: submessage_header, body, source_timestamp }))
         } else {
             Ok(None)
         }

@@ -98,7 +98,7 @@ impl SPDPBuiltinParticipantReader {
         // self.add_change(spdp_discovered_participant_data);
     }
 
-    fn add_change(&mut self, a_change: CacheChange) {
+    fn add_change(&mut self, a_change: Arc<CacheChange>) {
         let _ = self.reader_cache.lock().unwrap().add_change(a_change, false);
     }
 }

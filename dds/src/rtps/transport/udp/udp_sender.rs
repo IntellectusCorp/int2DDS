@@ -81,6 +81,29 @@ impl UdpSender {
         result
     }
 
+    /// Sends one datagram gathered from `parts` in a single `sendmsg`. A datagram goes out whole or
+    /// not at all, but a short count is still an error rather than a silent truncation.
+    pub(crate) fn send_to_vectored(
+        &self,
+        addr: &SocketAddr,
+        parts: &[io::IoSlice<'_>],
+    ) -> io::Result<usize> {
+        let guard = self.socket.lock().map_err(|_| io::Error::other("Mutex poisoned"))?;
+        let socket = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "Socket is closed"))?;
+        let total: usize = parts.iter().map(|part| part.len()).sum();
+        let sent = socket.send_to_vectored(parts, &SockAddr::from(*addr))?;
+        debug!("UDP vectored send to {:?}: {} of {} bytes", addr, sent, total);
+        if sent != total {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                format!("UDP sent {sent} of {total} bytes"),
+            ));
+        }
+        Ok(sent)
+    }
+
     pub(crate) fn send_multicast(&self, domain_id: u32, data: &[u8]) -> io::Result<usize> {
         let guard = self.socket.lock().map_err(|_| io::Error::other("Mutex poisoned"))?;
         let socket = guard

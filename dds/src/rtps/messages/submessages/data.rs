@@ -21,6 +21,9 @@ use crate::rtps::{
 };
 use crate::serialize::pl_cdr::{InlineQosParameters, InlineQosParser};
 
+/// Zero bytes for the 0..=3 bytes of alignment padding after the serialized payload.
+const ZERO_PAD: [u8; 3] = [0; 3];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Data<'a> {
     extra_flags: u16,
@@ -243,7 +246,9 @@ impl<C: Context> Writable<C> for Data<'_> {
                 + self.serialized_data.len(),
         );
         if padding > 0 {
-            writer.write_bytes(&vec![0u8; padding as usize])?;
+            // Padding is 0..=3 bytes; write it from a static buffer instead of allocating.
+            debug_assert!(padding <= 3);
+            writer.write_bytes(&ZERO_PAD[..padding as usize])?;
         }
 
         Ok(())
@@ -279,5 +284,56 @@ mod tests {
         let parsed = Data::deserialize(&Bytes::from(buffer), &header).unwrap();
         let inline = parsed.inline_qos().unwrap();
         assert_eq!(inline.get_coherent_set(), Some(coherent));
+    }
+
+    // Every payload length 1..=8, with and without inline QoS: the body is padded to a multiple
+    // of four with zero bytes, the declared length matches what is written, and the payload
+    // survives a round trip.
+    #[test]
+    fn data_padding_bytes_are_zero_and_declared_length_matches() {
+        let reader_id = EntityId::new([0x01, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY);
+        let writer_id = EntityId::new([0x02, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        for with_qos in [false, true] {
+            for len in 1..=8usize {
+                let payload: Vec<u8> = (1..=len as u8).collect();
+                let mut data = Data::new(reader_id, writer_id, SequenceNumber::new(0, 7));
+                if with_qos {
+                    let mut param_list = ParameterList::default();
+                    param_list.set_coherent_set(SequenceNumber::new(1, 3));
+                    data.set_inline_qos_list(param_list);
+                }
+                data.add_serialized_data(SubmessagePayload::Owned(Bytes::from(payload.clone())));
+
+                let written = data.write_to_vec_with_ctx(Endianness::LittleEndian).unwrap();
+                let label = format!("len {len}, inline QoS {with_qos}");
+                assert_eq!(written.len() % 4, 0, "{label}: not 4-byte aligned");
+                assert_eq!(written.len(), data.octets_to_next_header() as usize, "{label}");
+                let pad = (4 - len % 4) % 4;
+                assert!(
+                    written[written.len() - pad..].iter().all(|b| *b == 0),
+                    "{label}: pad not zero"
+                );
+                assert_eq!(
+                    &written[written.len() - pad - len..written.len() - pad],
+                    payload.as_slice(),
+                    "{label}: payload not right before the padding"
+                );
+
+                let mut flag = SubmessageHeaderFlag::new();
+                flag.add_flag(SubmessageFlagType::EndiannessFlag, SubmessageId::DATA);
+                flag.add_flag(SubmessageFlagType::DataFlag, SubmessageId::DATA);
+                if with_qos {
+                    flag.add_flag(SubmessageFlagType::InlineQosFlag, SubmessageId::DATA);
+                }
+                let header =
+                    SubmessageHeader::new(SubmessageId::DATA, flag.flag, written.len() as u16);
+                let parsed = Data::deserialize(&Bytes::from(written), &header).unwrap();
+                assert_eq!(
+                    &parsed.serialized_data()[..len],
+                    payload.as_slice(),
+                    "{label}: round trip"
+                );
+            }
+        }
     }
 }

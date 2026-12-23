@@ -377,7 +377,8 @@ impl Participant {
         &self,
         released: Vec<PendingSample>,
     ) -> RtpsResult<Vec<(ReaderCallbackLease, Vec<Arc<CacheChange>>)>> {
-        let mut changes_per_reader: HashMap<EntityId, Vec<(CacheChange, bool)>> = HashMap::new();
+        let mut changes_per_reader: HashMap<EntityId, Vec<(Arc<CacheChange>, bool)>> =
+            HashMap::new();
         for sample in released {
             changes_per_reader
                 .entry(sample.reader_id)

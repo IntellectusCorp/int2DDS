@@ -245,7 +245,7 @@ impl DiscoveryUnicastListeningTask {
         use crate::rtps::messages::message_receiver::TypedSubmessage;
 
         for submessage in message_receiver.parse_submessages() {
-            if let TypedSubmessage::Data(_, data) = submessage {
+            if let TypedSubmessage::Data(_, data, _) = submessage {
                 if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER {
                     return true;
                 }
