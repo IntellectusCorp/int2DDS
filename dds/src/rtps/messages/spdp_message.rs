@@ -61,6 +61,7 @@ impl SpdpMessage {
                 info_ts_data.length(),
             ),
             body: SubmessageBody::InfoTimestamp(info_ts_data),
+            source_timestamp: None,
         }
     }
 
@@ -104,6 +105,7 @@ impl SpdpMessage {
         let data_submessage = Submessage {
             header: SubmessageHeader::new(SubmessageId::DATA, data_header_flag.flag, length),
             body: submessage_body,
+            source_timestamp: None,
         };
         Ok(data_submessage)
     }
