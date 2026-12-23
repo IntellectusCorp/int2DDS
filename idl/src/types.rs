@@ -246,6 +246,14 @@ pub struct ImportedTypes {
     pub direct_includes: Vec<String>,
 }
 
+/// A typedef, kept so a backend can offer its name as an alias of the resolved type.
+#[derive(Debug, Clone)]
+pub struct ResolvedTypedef {
+    pub name: String,
+    pub qualified_name: String,
+    pub resolved_type: ResolvedType,
+}
+
 /// Complete resolved IDL model.
 #[derive(Debug, Clone)]
 pub struct IdlModel {
@@ -257,6 +265,7 @@ pub struct IdlModel {
     pub interfaces: Vec<ResolvedInterface>,
     pub exceptions: Vec<ResolvedException>,
     pub constants: Vec<ResolvedConst>,
+    pub typedefs: Vec<ResolvedTypedef>,
     pub imported: ImportedTypes,
 }
 
@@ -285,6 +294,7 @@ impl IdlModel {
         self.interfaces.retain(|i| keep.contains(&i.qualified_name));
         self.exceptions.retain(|e| keep.contains(&e.qualified_name));
         self.constants.retain(|c| keep.contains(&c.qualified_name));
+        self.typedefs.retain(|t| keep.contains(&t.qualified_name));
     }
 
     /// Rewrite the qualified name of every named type through `f`.

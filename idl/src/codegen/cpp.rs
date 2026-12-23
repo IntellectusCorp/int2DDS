@@ -85,6 +85,7 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
             }
         }
     }
+    emit_typedefs(&mut out, &mut open, model);
     if traits.is_empty() {
         switch_namespace(&mut out, &mut open, &[]);
     } else {
@@ -300,6 +301,9 @@ fn included_headers(model: &IdlModel) -> std::collections::BTreeSet<String> {
     for c in &model.constants {
         collect(&c.resolved_type, &mut refs);
     }
+    for t in &model.typedefs {
+        collect(&t.resolved_type, &mut refs);
+    }
     let local = |leaf: &str| {
         model.structs.iter().any(|s| s.name == leaf)
             || model.enums.iter().any(|e| e.name == leaf)
@@ -384,6 +388,9 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
     }
     for c in &model.constants {
         declare(&c.qualified_name)?;
+    }
+    for t in &model.typedefs {
+        declare(&t.qualified_name)?;
     }
     for s in &model.structs {
         declare(&s.qualified_name)?;
@@ -546,6 +553,20 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
         ename,
         type_info_rules::enum_type_info(e)
     ));
+}
+
+/// Typedef names as aliases after every type, so an alias of a type declared later in the IDL
+/// still names a complete type. Members keep the resolved type, so aliases only serve user code.
+fn emit_typedefs(out: &mut String, open: &mut Vec<String>, model: &IdlModel) {
+    for t in &model.typedefs {
+        let segments: Vec<&str> = t.qualified_name.split("::").collect();
+        let (scope, _) = segments.split_at(segments.len() - 1);
+        let Ok(ty) = cpp_type(model, &t.resolved_type, scope) else {
+            continue;
+        };
+        switch_namespace(out, open, scope);
+        out.push_str(&format!("using {} = {};\n\n", id(&t.name), ty));
+    }
 }
 
 fn emit_constants(

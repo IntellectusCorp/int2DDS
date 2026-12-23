@@ -93,6 +93,7 @@ pub fn declared_qualified_names(defs: &[Definition]) -> Result<HashSet<String>, 
     keep.extend(r.interface_defs.iter().map(|(q, _)| q.clone()));
     keep.extend(r.exception_defs.iter().map(|(q, _)| q.clone()));
     keep.extend(r.const_defs.iter().map(|(q, _)| q.clone()));
+    keep.extend(r.typedef_defs.iter().map(|(q, _)| q.clone()));
     Ok(keep)
 }
 
@@ -106,6 +107,7 @@ struct Resolver {
     interface_defs: Vec<(String, InterfaceDef)>,
     exception_defs: Vec<(String, ExceptionDef)>,
     const_defs: Vec<(String, ConstDef)>,
+    typedef_defs: Vec<(String, TypeSpec)>,
     known_types: HashSet<String>,
 }
 
@@ -121,6 +123,7 @@ impl Resolver {
             interface_defs: Vec::new(),
             exception_defs: Vec::new(),
             const_defs: Vec::new(),
+            typedef_defs: Vec::new(),
             known_types: HashSet::new(),
         }
     }
@@ -159,8 +162,9 @@ impl Resolver {
                 }
                 Definition::Typedef(td) => {
                     let qname = Self::qualified_name(scope, &td.name);
-                    self.typedefs.insert(qname, td.type_spec.clone());
+                    self.typedefs.insert(qname.clone(), td.type_spec.clone());
                     self.typedefs.insert(td.name.clone(), td.type_spec.clone());
+                    self.typedef_defs.push((qname, td.type_spec.clone()));
                 }
                 Definition::Bitmask(b) => {
                     let qname = Self::qualified_name(scope, &b.name);
@@ -259,6 +263,18 @@ impl Resolver {
             });
         }
 
+        // A typedef may name a type no member uses, so one that does not resolve is skipped
+        // and the file still generates.
+        let typedefs = self
+            .typedef_defs
+            .iter()
+            .filter_map(|(qname, ts)| {
+                let resolved_type = self.resolve_type_spec(ts).ok()?;
+                let name = qname.rsplit("::").next().unwrap_or(qname).to_string();
+                Some(ResolvedTypedef { name, qualified_name: qname.clone(), resolved_type })
+            })
+            .collect();
+
         Ok(IdlModel {
             structs,
             enums,
@@ -268,6 +284,7 @@ impl Resolver {
             interfaces,
             exceptions,
             constants,
+            typedefs,
             imported: ImportedTypes::default(),
         })
     }
@@ -930,6 +947,32 @@ mod tests {
             &s.members[0].resolved_type,
             ResolvedType::Sequence { element, bound: None }
                 if matches!(element.as_ref(), ResolvedType::I32)
+        ));
+    }
+
+    #[test]
+    fn test_typedefs_are_kept_for_aliases() {
+        let root = parse_idl(
+            r#"
+            module dds {
+                typedef string String;
+                typedef octet Octets12[12];
+                typedef Octets12 GuidPrefix;
+                typedef Missing Broken;
+            };
+            "#,
+        )
+        .unwrap();
+        let mut all = parse_idl("module base { typedef long Inherited; };").unwrap();
+        all.extend(root.clone());
+        let model = resolve_scoped(&root, all).unwrap();
+
+        let names: Vec<_> = model.typedefs.iter().map(|t| t.qualified_name.as_str()).collect();
+        assert_eq!(names, ["dds::String", "dds::Octets12", "dds::GuidPrefix"]);
+        assert!(matches!(model.typedefs[0].resolved_type, ResolvedType::String { bound: None }));
+        assert!(matches!(
+            &model.typedefs[2].resolved_type,
+            ResolvedType::Array { element, size: 12 } if matches!(element.as_ref(), ResolvedType::U8)
         ));
     }
 
