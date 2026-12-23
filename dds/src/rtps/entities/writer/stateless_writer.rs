@@ -41,7 +41,10 @@ use crate::{
         entities::{
             endpoint::Endpoint,
             entity::Entity,
-            history::{cache_change::CacheChange, writer_history::WriterHistoryCache},
+            history::{
+                cache_change::CacheChange,
+                writer_history::{RemovalHook, WriterHistoryCache},
+            },
         },
     },
 };
@@ -115,7 +118,11 @@ impl StatelessWriter {
             heartbeat_period,
             data_max_size_serialized,
             reader_locators: Arc::new(Mutex::new(Vec::new())),
-            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(participant, endpoint_id))),
+            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
+                participant,
+                endpoint_id,
+                RemovalHook::None,
+            ))),
             callback: Arc::new(Mutex::new(callback)),
             publication_builtin_topic_data: Arc::new(Mutex::new(publication_builtin_topic_data)),
             publication_matched_status: Arc::new(Mutex::new(PublicationMatchedStatus::default())),
@@ -330,7 +337,7 @@ impl Writer for StatelessWriter {
             }
         };
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             // Create fragmented cache change for large payload
@@ -377,7 +384,7 @@ impl Writer for StatelessWriter {
 
         let data = data_fn(self.guid, last_change_sequence_number);
 
-        let max_message_size = crate::common::env::get_max_message_size();
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             CacheChange::create_fragmented(

@@ -1005,6 +1005,9 @@ mod tests {
     #[test]
     fn spdp_advertises_receive_buffer_size_between_peers() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _send_env_guard = crate::common::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe {
             std::env::set_var("INT2DDS_DATA_FRAG_SIZE", "1344");
             std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", "13440");
@@ -1013,6 +1016,8 @@ mod tests {
             std::env::remove_var("INT2DDS_UDP_SOCKET_BUFFER");
             std::env::remove_var("INT2DDS_UDP_RECV_BUFFER");
         }
+        // The send path caches INT2DDS_MAX_MESSAGE_SIZE; pick up the value set above.
+        crate::common::env::reset_send_env_cache();
 
         // Independent oracle, computed with socket2 directly (not via
         // UdpListener::new): what any fresh socket on this host is actually

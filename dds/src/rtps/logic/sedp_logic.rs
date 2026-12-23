@@ -46,7 +46,10 @@ use crate::{
         },
         entities::{
             entity::Entity,
-            history::{cache_change::CacheChange, history_cache::HistoryCache},
+            history::{
+                cache_change::CacheChange, cache_change_pool::acquired_mut,
+                history_cache::HistoryCache,
+            },
             participant::Participant,
             qos::{check_qos_compatibility, check_qos_compatibility_with_policy_id},
             reader::{Reader, RemoteWriterInfo, StatefulReader, StatelessReader, WriterProxy},
@@ -1970,7 +1973,7 @@ impl SedpLogic {
                 Ok(writer_cache) => (
                     writer_cache.get_seq_num_min().unwrap_or(last_change_sn + 1),
                     writer_cache.get_seq_num_max().unwrap_or(last_change_sn),
-                    writer.heartbeat_count(),
+                    writer.next_heartbeat_count(),
                     writer_cache.get_seq_num_max().is_some(),
                 ),
                 Err(e) => {
@@ -2067,7 +2070,6 @@ impl SedpLogic {
                             }
                         }
                     }
-                    writer.increase_heartbeat_count();
                 }
                 Err(e) => {
                     warn!("Failed to create SEDP heartbeat message: {:?}", e);
@@ -2897,14 +2899,16 @@ impl UnicastMessageProcessor for SedpLogic {
                 let reader = builtin_endpoint_pair.reader();
                 if let Ok(mut cache_guard) = reader.reader_cache().lock() {
                     let mut cache_change = cache_guard.acquire_change();
-                    cache_change.reset(
+                    // SAFETY: just acquired from the pool above and not cloned since.
+                    let change_mut = unsafe { acquired_mut(&mut cache_change) };
+                    change_mut.reset(
                         change_kind,
                         writer_guid,
                         instance_handle,
                         data.writer_sn,
                         message_receiver.get_source_timestamp(),
                     );
-                    cache_change.set_owned_payload(payload.as_ref().to_vec());
+                    change_mut.set_owned_payload(payload.as_ref().to_vec());
                     let _ = cache_guard.add_change(cache_change, false);
                 }
             };
@@ -4662,6 +4666,35 @@ mod tests {
         );
     }
 
+    /// Each periodic SEDP HEARTBEAT takes the next count, so a reader never sees a repeat.
+    #[test]
+    fn builtin_heartbeat_counts_stay_monotonic() {
+        let (sedp_logic, participant, remote_prefix, _last_sn, sends) =
+            sedp_publications_writer(false);
+        let writer = BuiltinEndpointPair::reader_writer_from_entity_id(
+            EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+            participant.clone(),
+        )
+        .unwrap()
+        .unwrap()
+        .writer();
+        writer.set_heartbeat_count_for_test(1);
+
+        for _ in 0..2 {
+            sedp_logic
+                .send_sedp_periodic_heartbeat_message(
+                    None,
+                    StdDuration::from_secs(2),
+                    Arc::new(remote_prefix),
+                    EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+                )
+                .expect("the periodic pass runs");
+        }
+
+        assert_eq!(*sends.lock().expect("send counter"), 2);
+        assert_eq!(writer.next_heartbeat_count(), 3, "the two passes used counts 1 and 2");
+    }
+
     /// The suppression above must not swallow a heartbeat that is still doing work: a reader
     /// behind the writer's last change has to keep being told what it is missing.
     #[test]
@@ -5088,7 +5121,9 @@ mod tests {
             cache
                 .add_matched_writer(reader_entity_id, matched_writer_guid, publisher_guid)
                 .expect("the writer announced a Publisher");
-            cache.add_change(reader_entity_id, change, false).expect("the sample is ordered");
+            cache
+                .add_change(reader_entity_id, Arc::new(change), false)
+                .expect("the sample is ordered");
             cache
                 .record_heartbeat_group_info(
                     matched_writer_guid,

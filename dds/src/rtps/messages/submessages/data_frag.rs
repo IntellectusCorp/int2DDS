@@ -23,6 +23,9 @@ use crate::rtps::{
     messages::submessage_header::SubmessageHeader,
 };
 
+/// Zero bytes for the 0..=3 bytes of alignment padding after the serialized payload.
+const ZERO_PAD: [u8; 3] = [0; 3];
+
 const EXTRA_FLAGS: u16 = 0; // 9.4.5.3.2 - extraFlags
 const OCTETS_TO_INLINE_QOS: u16 = 28; // 9.4.5.3.3 - octetsToInlineQos
 
@@ -314,8 +317,31 @@ impl<'a> DataFrag<'a> {
     }
 }
 
-impl<C: Context> Writable<C> for DataFrag<'_> {
+/// The part of a DATA_FRAG body before its payload: fixed fields and inline QoS. Lets a sender
+/// hand the payload over by reference instead of copying it into the message buffer.
+pub(crate) struct DataFragHead<'h, 'a>(&'h DataFrag<'a>);
+
+impl<C: Context> Writable<C> for DataFragHead<'_, '_> {
     fn write_to<T: ?Sized + Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        self.0.write_head_to(writer)
+    }
+}
+
+impl<'a> DataFrag<'a> {
+    /// The body before the payload, serializable on its own.
+    pub(crate) fn head(&self) -> DataFragHead<'_, 'a> {
+        DataFragHead(self)
+    }
+
+    /// Zero bytes written after the payload to keep the next submessage 4-byte aligned.
+    pub(crate) fn padding_len(&self) -> usize {
+        Self::alignment_padding(self.unpadded_body_length() as usize) as usize
+    }
+
+    fn write_head_to<C: Context, T: ?Sized + Writer<C>>(
+        &self,
+        writer: &mut T,
+    ) -> Result<(), C::Error> {
         writer.write_u16(EXTRA_FLAGS)?;
         writer.write_u16(OCTETS_TO_INLINE_QOS)?;
         writer.write_value(&self.reader_id)?;
@@ -328,10 +354,19 @@ impl<C: Context> Writable<C> for DataFrag<'_> {
         if let Some(ref inline_qos) = self.inline_qos {
             writer.write_value(inline_qos)?;
         }
+        Ok(())
+    }
+}
+
+impl<C: Context> Writable<C> for DataFrag<'_> {
+    fn write_to<T: ?Sized + Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        self.write_head_to(writer)?;
         writer.write_bytes(self.serialized_data.as_slice())?;
-        let padding = Self::alignment_padding(self.unpadded_body_length() as usize);
+        let padding = self.padding_len();
         if padding > 0 {
-            writer.write_bytes(&vec![0u8; padding as usize])?;
+            // Padding is 0..=3 bytes; write it from a static buffer instead of allocating.
+            debug_assert!(padding <= 3);
+            writer.write_bytes(&ZERO_PAD[..padding])?;
         }
 
         Ok(())
@@ -463,6 +498,7 @@ mod tests {
         messages::{submessage_header::SubmessageHeader, submessage_id::SubmessageId},
     };
 
+    use crate::serialize::pl_cdr::InlineQosParameters;
     use speedy::{Endianness, Writable};
 
     fn create_dummy_datafrag() -> DataFrag<'static> {
@@ -536,6 +572,42 @@ mod tests {
             assert_eq!(parsed.fragment_size, 0x0100, "{endianness:?}");
             assert_eq!(parsed.sample_size, 0x0001_0203, "{endianness:?}");
             assert_eq!(parsed.serialized_data.as_slice(), &[7u8; 600][..], "{endianness:?}");
+        }
+    }
+
+    /// The sender passes the payload by reference, so what goes before and after it must match
+    /// `write_to` exactly: the head (fixed fields and inline QoS) and the padding.
+    #[test]
+    fn head_payload_padding_equals_write_to() {
+        for len in 4..=7usize {
+            for with_qos in [false, true] {
+                for endianness in [Endianness::LittleEndian, Endianness::BigEndian] {
+                    let payload: Vec<u8> = (0..len as u8).map(|b| b + 1).collect();
+                    let mut data_frag = DataFrag {
+                        fragment_size: len as u16,
+                        sample_size: (len * 2) as u32,
+                        serialized_data: SubmessagePayload::Owned(Bytes::from(payload.clone())),
+                        ..create_dummy_datafrag()
+                    };
+                    if with_qos {
+                        let mut param_list = ParameterList::default();
+                        param_list.set_coherent_set(SequenceNumber::new(1, 3));
+                        data_frag.inline_qos = Some(param_list);
+                    }
+                    let label = format!("len {len}, inline QoS {with_qos}, {endianness:?}");
+
+                    let mut parts = data_frag.head().write_to_vec_with_ctx(endianness).unwrap();
+                    parts.extend_from_slice(&payload);
+                    parts.extend(std::iter::repeat_n(0u8, data_frag.padding_len()));
+
+                    assert_eq!(
+                        parts,
+                        data_frag.write_to_vec_with_ctx(endianness).unwrap(),
+                        "{label}"
+                    );
+                    assert_eq!(data_frag.padding_len(), (4 - len % 4) % 4, "{label}");
+                }
+            }
         }
     }
 
@@ -902,5 +974,42 @@ mod tests {
 
         let parsed = DataFrag::deserialize(&Bytes::from(buffer), &header).unwrap();
         assert_eq!(parsed.serialized_data.len(), payload_len);
+    }
+
+    // Every fragment length 1..=8, with and without inline QoS: zero padding up to a multiple of
+    // four, declared length equal to what is written, payload right before the padding.
+    #[test]
+    fn data_frag_padding_bytes_match_reference_for_len_1_to_8() {
+        for with_qos in [false, true] {
+            for len in 1..=8usize {
+                let payload: Vec<u8> = (1..=len as u8).collect();
+                let mut data_frag = DataFrag {
+                    fragment_size: len as u16,
+                    sample_size: (len * 2) as u32,
+                    serialized_data: SubmessagePayload::Owned(Bytes::from(payload.clone())),
+                    ..create_dummy_datafrag()
+                };
+                if with_qos {
+                    let mut param_list = ParameterList::default();
+                    param_list.set_coherent_set(SequenceNumber::new(1, 3));
+                    data_frag.inline_qos = Some(param_list);
+                }
+
+                let written = data_frag.write_to_vec_with_ctx(Endianness::LittleEndian).unwrap();
+                let label = format!("len {len}, inline QoS {with_qos}");
+                assert_eq!(written.len() % 4, 0, "{label}: not 4-byte aligned");
+                assert_eq!(written.len(), data_frag.octets_to_next_header() as usize, "{label}");
+                let pad = (4 - len % 4) % 4;
+                assert!(
+                    written[written.len() - pad..].iter().all(|b| *b == 0),
+                    "{label}: pad not zero"
+                );
+                assert_eq!(
+                    &written[written.len() - pad - len..written.len() - pad],
+                    payload.as_slice(),
+                    "{label}: payload not right before the padding"
+                );
+            }
+        }
     }
 }

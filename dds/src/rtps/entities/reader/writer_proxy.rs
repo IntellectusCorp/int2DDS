@@ -40,9 +40,23 @@ pub(crate) struct WriterProxy {
     last_heartbeat_count: Option<u32>,
     last_heartbeat_at: Option<Instant>,
     last_heartbeat_frag_count: Option<u32>,
-    buffered_change: BTreeSet<CacheChange>, // Changes that reader has not processed yet
+    buffered_change: BTreeSet<Arc<CacheChange>>, // Changes that reader has not processed yet
     // Payload bytes `buffered_change` holds, tracked so the bound below stays O(1) per change.
     buffered_bytes: usize,
+    // When the armed NACK_FRAG timer is due, so a heartbeat inside the response delay joins the
+    // pending request instead of pushing it back. Only touched under the `writer_proxies` lock.
+    nackfrag_due_at: Option<Instant>,
+    // Highest heartbeat `last_sn` seen while a NACK_FRAG request was pending; widens what it asks.
+    nackfrag_last_sn: SequenceNumber,
+    // When the armed delayed ACKNACK is due; cleared when it is prepared. Only touched under the
+    // `writer_proxies` lock.
+    acknack_due_at: Option<Instant>,
+    // How many entries are fragmented and still short of fragments, so a HEARTBEAT with none
+    // outstanding skips scanning its range. Kept in step at every ledger update.
+    incomplete_fragmented: usize,
+    /// How often the ACKNACK base was computed, so tests can see work done per heartbeat.
+    #[cfg(test)]
+    base_computations: std::cell::Cell<usize>,
     publication_builtin_topic_data: PublicationBuiltinTopicData,
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -83,6 +97,12 @@ impl WriterProxy {
             last_heartbeat_at: None,
             buffered_change: BTreeSet::new(),
             buffered_bytes: 0,
+            nackfrag_due_at: None,
+            nackfrag_last_sn: SequenceNumber::ZERO,
+            acknack_due_at: None,
+            incomplete_fragmented: 0,
+            #[cfg(test)]
+            base_computations: std::cell::Cell::new(0),
             publication_builtin_topic_data,
             status_callback,
         }
@@ -94,6 +114,33 @@ impl WriterProxy {
 
     pub(crate) fn acknack_count(&self) -> u32 {
         self.acknack_count
+    }
+
+    pub(crate) fn nackfrag_due_at(&self) -> Option<Instant> {
+        self.nackfrag_due_at
+    }
+
+    pub(crate) fn set_nackfrag_due_at(&mut self, due_at: Option<Instant>) {
+        self.nackfrag_due_at = due_at;
+    }
+
+    pub(crate) fn acknack_due_at(&self) -> Option<Instant> {
+        self.acknack_due_at
+    }
+
+    pub(crate) fn set_acknack_due_at(&mut self, due_at: Option<Instant>) {
+        self.acknack_due_at = due_at;
+    }
+
+    pub(crate) fn nackfrag_last_sn(&self) -> SequenceNumber {
+        self.nackfrag_last_sn
+    }
+
+    /// Raises the NACK_FRAG request bound to `last_sn`; never lowers it.
+    pub(crate) fn raise_nackfrag_last_sn(&mut self, last_sn: SequenceNumber) {
+        if last_sn > self.nackfrag_last_sn {
+            self.nackfrag_last_sn = last_sn;
+        }
     }
 
     pub(crate) fn increase_nackfrag_count(&mut self) {
@@ -154,10 +201,25 @@ impl WriterProxy {
     }
 
     pub(crate) fn add_new_changes_from_writer(&mut self, change_from_writer: ChangeFromWriter) {
-        self.changes_from_writer.insert(change_from_writer.sequence_number, change_from_writer);
+        let incomplete = Self::is_incomplete_fragmented(&change_from_writer);
+        if let Some(old) =
+            self.changes_from_writer.insert(change_from_writer.sequence_number, change_from_writer)
+        {
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&old) as usize;
+        }
+        self.incomplete_fragmented += incomplete as usize;
     }
 
-    pub(crate) fn add_buffered_change(&mut self, change: CacheChange) {
+    fn is_incomplete_fragmented(change: &ChangeFromWriter) -> bool {
+        change.fragment_info.as_ref().is_some_and(|info| !info.is_complete)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recount_incomplete_fragmented(&self) -> usize {
+        self.changes_from_writer.values().filter(|c| Self::is_incomplete_fragmented(c)).count()
+    }
+
+    pub(crate) fn add_buffered_change(&mut self, change: Arc<CacheChange>) {
         let payload_len = change.data_value().len();
         if self.buffered_change.insert(change) {
             self.buffered_bytes += payload_len;
@@ -166,7 +228,10 @@ impl WriterProxy {
 
     /// Gives up the oldest hole once the in-order buffer holds `limit_bytes`, returning what it
     /// releases. Held payloads cannot be reused, so every later sample lands on cold memory.
-    pub(crate) fn give_up_oldest_hole_if_full(&mut self, limit_bytes: usize) -> Vec<CacheChange> {
+    pub(crate) fn give_up_oldest_hole_if_full(
+        &mut self,
+        limit_bytes: usize,
+    ) -> Vec<Arc<CacheChange>> {
         if self.buffered_bytes < limit_bytes {
             return Vec::new();
         }
@@ -199,15 +264,19 @@ impl WriterProxy {
         }
     }
 
-    pub(crate) fn flush_buffered_changes(&mut self) -> Vec<CacheChange> {
+    pub(crate) fn flush_buffered_changes(&mut self) -> Vec<Arc<CacheChange>> {
         let mut flushed_changes = Vec::new();
 
         while let Some(change) = self.buffered_change.first() {
             if change.sequence_number <= self.expected_sn {
                 let change = self.buffered_change.pop_first().unwrap();
                 self.buffered_bytes -= change.data_value().len();
+                // A heartbeat or GAP may already have moved the cursor past this change, so
+                // step to just after it rather than once per change: counting every popped
+                // change pushed the cursor past samples not yet received, which were then
+                // marked Received and never delivered.
+                self.expected_sn = max(self.expected_sn, change.sequence_number.next());
                 flushed_changes.push(change);
-                self.increment_expected_sn();
             } else {
                 break;
             }
@@ -237,7 +306,7 @@ impl WriterProxy {
         first_sn: SequenceNumber,
         last_sn: SequenceNumber,
     ) -> bool {
-        if last_sn < first_sn {
+        if last_sn < first_sn || self.incomplete_fragmented == 0 {
             return false;
         }
 
@@ -256,20 +325,98 @@ impl WriterProxy {
     ) -> Vec<SequenceNumber> {
         let mut due = Vec::new();
         for (seq_num, change) in self.changes_from_writer.range_mut(..=last_sn) {
-            let Some(info) = change.fragment_info.as_mut().filter(|info| !info.is_complete) else {
-                continue;
-            };
-            let held = info.received_fragments.len();
-            if info
-                .last_nack
-                .is_some_and(|(at, then)| then == held && now.duration_since(at) < interval)
-            {
+            if !Self::nackfrag_is_due(change, now, interval) {
                 continue;
             }
-            info.last_nack = Some((now, held));
+            if let Some(info) = change.fragment_info.as_mut() {
+                info.last_nack = Some((now, info.received_fragments.len()));
+            }
             due.push(*seq_num);
         }
         due
+    }
+
+    /// An incomplete fragmented change not asked for within `interval`, or whose fragment count
+    /// moved since it was (part of the repair landed and the rest is owed).
+    fn nackfrag_is_due(
+        change: &ChangeFromWriter,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        let Some(info) = change.fragment_info.as_ref().filter(|info| !info.is_complete) else {
+            return false;
+        };
+        let held = info.received_fragments.len();
+        !info.last_nack.is_some_and(|(at, then)| then == held && now.duration_since(at) < interval)
+    }
+
+    /// A change still `Missing` with no fragment ever received, not asked for within `interval`.
+    fn whole_missing_is_due(
+        change: &ChangeFromWriter,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        change.status == ChangeFromWriterStatusKind::Missing
+            && change.fragment_info.is_none()
+            && change.last_acknack.is_none_or(|at| now.duration_since(at) >= interval)
+    }
+
+    /// Whether `take_nackfrag_due` or `take_whole_missing_due` would return anything now, without
+    /// marking it asked. A heartbeat brings a pending retry forward only when this holds.
+    pub(crate) fn has_request_due(
+        &self,
+        last_sn: SequenceNumber,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> bool {
+        if self
+            .changes_from_writer
+            .range(..=last_sn)
+            .any(|(_, change)| Self::nackfrag_is_due(change, now, interval))
+        {
+            return true;
+        }
+        last_sn >= self.expected_sn
+            && self
+                .changes_from_writer
+                .range(self.expected_sn..=last_sn)
+                .any(|(_, change)| Self::whole_missing_is_due(change, now, interval))
+    }
+
+    /// Samples up to `last_sn` the writer must resend whole: still `Missing` with no fragment
+    /// ever received, so NACK_FRAG cannot name them. A sample holding any fragment is left to
+    /// NACK_FRAG -- an ACKNACK naming it makes the writer resend it from fragment 1. Each one
+    /// returned is marked asked at `now` and skipped again until `interval` has passed.
+    pub(crate) fn take_whole_missing_due(
+        &mut self,
+        last_sn: SequenceNumber,
+        now: Instant,
+        interval: std::time::Duration,
+    ) -> Vec<SequenceNumber> {
+        let mut due = Vec::new();
+        // Nothing below `expected_sn` can still be delivered, so asking for it buys nothing.
+        // With everything up to `last_sn` delivered the range would run backwards and panic.
+        if last_sn < self.expected_sn {
+            return due;
+        }
+        for (seq_num, change) in self.changes_from_writer.range_mut(self.expected_sn..=last_sn) {
+            if !Self::whole_missing_is_due(change, now, interval) {
+                continue;
+            }
+            change.last_acknack = Some(now);
+            due.push(*seq_num);
+        }
+        due
+    }
+
+    /// Whether any sample up to `last_sn` is still wholly lost, asked for or not.
+    pub(crate) fn has_whole_missing(&self, last_sn: SequenceNumber) -> bool {
+        if last_sn < self.expected_sn {
+            return false;
+        }
+        self.changes_from_writer.range(self.expected_sn..=last_sn).any(|(_, change)| {
+            change.status == ChangeFromWriterStatusKind::Missing && change.fragment_info.is_none()
+        })
     }
 
     /// Records how far the writer says it has fragmented `seq_num`, which is all the reader has
@@ -280,6 +427,7 @@ impl WriterProxy {
             status: ChangeFromWriterStatusKind::Received,
             is_relevant: true,
             fragment_info: None,
+            last_acknack: None,
         });
         if change.fragment_info.is_none() {
             change.fragment_info = Some(FragmentInfo {
@@ -288,6 +436,7 @@ impl WriterProxy {
                 is_complete: false,
                 last_nack: None,
             });
+            self.incomplete_fragmented += 1;
         }
     }
 
@@ -391,6 +540,7 @@ impl WriterProxy {
             status: ChangeFromWriterStatusKind::Received,
             is_relevant: false,
             fragment_info: None,
+            last_acknack: None,
         });
 
         change.status = ChangeFromWriterStatusKind::Received;
@@ -413,10 +563,14 @@ impl WriterProxy {
     /// Advances past `first_available_seq_num` and forgets what is below it, reporting nothing.
     fn drop_changes_below(&mut self, first_available_seq_num: SequenceNumber) {
         self.expected_sn = max(self.expected_sn, first_available_seq_num);
-        let keys: Vec<SequenceNumber> =
-            self.changes_from_writer.range(..first_available_seq_num).map(|(k, _)| *k).collect();
-        for key in keys {
-            self.changes_from_writer.remove(&key);
+        // Pops from the front instead of `split_off`, which allocates new tree nodes on every
+        // call -- and this runs on every heartbeat, usually with nothing or one entry to drop.
+        while let Some(entry) = self.changes_from_writer.first_entry() {
+            if *entry.key() >= first_available_seq_num {
+                break;
+            }
+            let removed = entry.remove();
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
         }
     }
 
@@ -433,14 +587,26 @@ impl WriterProxy {
         first_sn: SequenceNumber,
         last_sn: SequenceNumber,
     ) -> (SequenceNumber, Vec<SequenceNumber>) {
+        let first_sn = self.fold_heartbeat(first_sn, last_sn);
+        (self.calculate_bitmap_base(), self.missing_changes_for_heartbeat(first_sn, last_sn))
+    }
+
+    /// The ledger half of `process_heartbeat`: drops what the writer no longer holds and records
+    /// every announced sequence number. Returns the first one recorded, which is where an ACKNACK
+    /// for this heartbeat starts. A caller that only schedules its ACKNACK skips the base and
+    /// missing list, which the scheduled one rebuilds from the ledger when it is prepared.
+    pub(crate) fn fold_heartbeat(
+        &mut self,
+        first_sn: SequenceNumber,
+        last_sn: SequenceNumber,
+    ) -> SequenceNumber {
         self.lost_changes_update(first_sn);
 
         // Nothing below `expected_sn` can still be delivered -- `deliver_change_to_reader` drops
         // it -- so reopening it here would only buy a retransmission the reader throws away.
         let first_sn = max(first_sn, self.expected_sn);
         self.update_changes_for_heartbeat_range(first_sn, last_sn);
-
-        (self.calculate_bitmap_base(), self.missing_changes_for_heartbeat(first_sn, last_sn))
+        first_sn
     }
 
     fn update_changes_for_heartbeat_range(
@@ -459,6 +625,7 @@ impl WriterProxy {
                 status: ChangeFromWriterStatusKind::Missing,
                 is_relevant: true,
                 fragment_info: None,
+                last_acknack: None,
             });
             if change.status == ChangeFromWriterStatusKind::Unknown {
                 change.status = ChangeFromWriterStatusKind::Missing;
@@ -499,19 +666,27 @@ impl WriterProxy {
         seq_num: SequenceNumber,
         fragment_info: Option<FragmentInfo>,
     ) {
-        self.changes_from_writer
-            .entry(seq_num)
-            .or_insert_with(|| ChangeFromWriter {
-                sequence_number: seq_num,
-                status: ChangeFromWriterStatusKind::Received,
-                is_relevant: true,
-                fragment_info,
-            })
-            .status = ChangeFromWriterStatusKind::Received;
+        match self.changes_from_writer.entry(seq_num) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().status = ChangeFromWriterStatusKind::Received;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let change = entry.insert(ChangeFromWriter {
+                    sequence_number: seq_num,
+                    status: ChangeFromWriterStatusKind::Received,
+                    is_relevant: true,
+                    fragment_info,
+                    last_acknack: None,
+                });
+                self.incomplete_fragmented += Self::is_incomplete_fragmented(change) as usize;
+            }
+        }
     }
 
     pub(crate) fn remove_change_from_writer_by_sn(&mut self, seq_num: SequenceNumber) {
-        self.changes_from_writer.remove(&seq_num);
+        if let Some(removed) = self.changes_from_writer.remove(&seq_num) {
+            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
+        }
     }
 
     /// The `readerSNState.base` an ACKNACK for this writer must carry: the lowest sequence
@@ -521,7 +696,14 @@ impl WriterProxy {
     /// and a writer acts on that by dropping those changes. So this is derived from the receive
     /// ledger and nothing else -- never from `expected_sn`, which is a delivery cursor that
     /// several paths advance for reasons unrelated to what arrived.
+    #[cfg(test)]
+    pub(crate) fn base_computations(&self) -> usize {
+        self.base_computations.get()
+    }
+
     pub(crate) fn calculate_bitmap_base(&self) -> SequenceNumber {
+        #[cfg(test)]
+        self.base_computations.set(self.base_computations.get() + 1);
         // Walk forward from the oldest sequence number still on record and stop at the first one
         // that is not settled. Three things can stop the walk, and all of them mean "not
         // received":
@@ -578,6 +760,8 @@ impl WriterProxy {
         total_fragments: u32,
         received: impl IntoIterator<Item = u32>,
     ) {
+        let was_incomplete =
+            self.changes_from_writer.get(&seq_num).is_some_and(Self::is_incomplete_fragmented);
         let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
             sequence_number: seq_num,
             status: ChangeFromWriterStatusKind::Received,
@@ -588,6 +772,7 @@ impl WriterProxy {
                 is_complete: false,
                 last_nack: None,
             }),
+            last_acknack: None,
         });
 
         // A HEARTBEAT or HEARTBEAT_FRAG may have created this change with no
@@ -612,6 +797,12 @@ impl WriterProxy {
         }
 
         info.is_complete = info.received_fragments.len() == info.total_fragments as usize;
+        let is_incomplete = !info.is_complete;
+        if is_incomplete && !was_incomplete {
+            self.incomplete_fragmented += 1;
+        } else if was_incomplete && !is_incomplete {
+            self.incomplete_fragmented -= 1;
+        }
     }
 
     /// Undo `mark_frag_received` for one change. Called whenever the buffer backing it is gone
@@ -625,6 +816,9 @@ impl WriterProxy {
             .and_then(|change| change.fragment_info.as_mut())
         {
             info.received_fragments.clear();
+            if info.is_complete {
+                self.incomplete_fragmented += 1;
+            }
             info.is_complete = false;
         }
     }
@@ -659,6 +853,9 @@ pub(crate) struct ChangeFromWriter {
     pub(crate) status: ChangeFromWriterStatusKind,
     pub(crate) is_relevant: bool,
     pub(crate) fragment_info: Option<FragmentInfo>,
+    /// When an ACKNACK last asked for this sample as wholly lost, so one riding every NACK_FRAG
+    /// round does not ask the writer for a whole resend that is already on the wire.
+    pub(crate) last_acknack: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -733,6 +930,7 @@ mod tests {
     };
     use bytes::Bytes;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
 
     fn empty_writer_proxy() -> WriterProxy {
         let pub_data = PublicationBuiltinTopicData::default();
@@ -961,6 +1159,119 @@ mod tests {
         assert!(proxy.still_missing_fragments(sn));
         assert_eq!(proxy.first_incomplete_fragmented_sn(sn, sn), Some(sn));
         assert_eq!(proxy.get_ascending_missing_fn_list(sn), vec![2, 3, 4]);
+        // Still `Missing` by status, so the plain ACKNACK list names it and the writer would
+        // resend it whole. This is why a wholly-lost request filters on `fragment_info` too.
+        assert_eq!(proxy.missing_changes_for_heartbeat(sn, sn), vec![sn]);
+    }
+
+    fn whole_missing(proxy: &mut WriterProxy, last: i64, now: Instant) -> Vec<i64> {
+        proxy
+            .take_whole_missing_due(SequenceNumber::from_i64(last), now, Duration::from_millis(100))
+            .into_iter()
+            .map(|sn| sn.to_i64())
+            .collect()
+    }
+
+    #[test]
+    fn take_whole_missing_due_names_a_heartbeat_seeded_sample_with_no_fragments() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), vec![1, 2]);
+    }
+
+    #[test]
+    fn take_whole_missing_due_skips_a_sample_with_any_fragment() {
+        let mut proxy = empty_writer_proxy();
+        let (sn1, sn2, sn3) =
+            (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2), SequenceNumber::from_i64(3));
+        // sn 1: heartbeat first, then one fragment. sn 2: one fragment and no heartbeat entry.
+        proxy.process_heartbeat(sn1, sn1);
+        proxy.mark_frag_received(sn1, 4, 1..2);
+        proxy.mark_frag_received(sn2, 4, 1..2);
+        // sn 3: heartbeat-seeded, a fragment came, then the buffer was forgotten.
+        proxy.process_heartbeat(sn1, sn3);
+        proxy.mark_frag_received(sn3, 4, 1..2);
+        proxy.forget_fragments(sn3);
+        assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn take_whole_missing_due_skips_received_and_irrelevant_samples() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        proxy.mark_change_received(SequenceNumber::from_i64(1), None);
+        proxy.irrelevant_change_set(SequenceNumber::from_i64(2));
+        assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), vec![3]);
+    }
+
+    fn request_due(proxy: &WriterProxy, last: i64, now: Instant) -> bool {
+        proxy.has_request_due(SequenceNumber::from_i64(last), now, Duration::from_millis(100))
+    }
+
+    /// `has_request_due` answers exactly what the two takes would return, without marking.
+    #[test]
+    fn a_request_is_due_for_an_unasked_hole_and_not_again_until_it_changes() {
+        let mut proxy = empty_writer_proxy();
+        let sn1 = SequenceNumber::from_i64(1);
+        proxy.mark_frag_received(sn1, 4, 1..2);
+        let now = Instant::now();
+        assert!(request_due(&proxy, 1, now), "a fragment hole nobody asked about");
+        proxy.take_nackfrag_due(sn1, now, Duration::from_millis(100));
+        assert!(!request_due(&proxy, 1, now), "asked, nothing changed");
+        proxy.mark_frag_received(sn1, 4, 2..3);
+        assert!(request_due(&proxy, 1, now), "the repair landed in part, so the rest is due");
+    }
+
+    #[test]
+    fn a_request_is_due_for_a_wholly_lost_sample_until_asked() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1));
+        let now = Instant::now();
+        assert!(request_due(&proxy, 1, now));
+        whole_missing(&mut proxy, 1, now);
+        assert!(!request_due(&proxy, 1, now + Duration::from_millis(50)));
+        assert!(request_due(&proxy, 1, now + Duration::from_millis(100)), "the interval passed");
+    }
+
+    #[test]
+    fn no_request_is_due_past_last_sn_or_below_the_cursor() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        assert!(!request_due(&proxy, 0, Instant::now()));
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        assert!(!request_due(&proxy, 2, Instant::now()), "and the backwards range must not panic");
+    }
+
+    /// Once everything up to `last_sn` is delivered the cursor sits past it. A range from the
+    /// cursor to `last_sn` is then backwards, which panics in `BTreeMap::range`.
+    #[test]
+    fn whole_missing_queries_with_the_cursor_past_last_sn_find_nothing() {
+        let mut proxy = empty_writer_proxy();
+        // An empty ledger hides the panic: `range` on an empty map returns before checking.
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), Vec::<i64>::new());
+        assert!(!proxy.has_whole_missing(SequenceNumber::from_i64(2)));
+    }
+
+    #[test]
+    fn take_whole_missing_due_stops_at_last_sn() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        assert_eq!(whole_missing(&mut proxy, 2, Instant::now()), vec![1, 2]);
+    }
+
+    #[test]
+    fn take_whole_missing_due_asks_once_per_interval() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1));
+        let now = Instant::now();
+        assert_eq!(whole_missing(&mut proxy, 1, now), vec![1]);
+        assert_eq!(
+            whole_missing(&mut proxy, 1, now + Duration::from_millis(50)),
+            Vec::<i64>::new()
+        );
+        assert_eq!(whole_missing(&mut proxy, 1, now + Duration::from_millis(100)), vec![1]);
     }
 
     #[test]
@@ -1019,6 +1330,212 @@ mod tests {
             Arc::new(Mutex::new(Some(callback))),
         );
         (proxy, lost)
+    }
+
+    // ---- Reference copies of the ledger code before it stopped re-walking per HEARTBEAT. ----
+    // The randomized test below drives one proxy through these and another through the real
+    // methods and demands the same ledger after every step.
+
+    fn drop_changes_below_reference(proxy: &mut WriterProxy, first: SequenceNumber) {
+        proxy.expected_sn = max(proxy.expected_sn, first);
+        let keys: Vec<SequenceNumber> =
+            proxy.changes_from_writer.range(..first).map(|(k, _)| *k).collect();
+        for key in keys {
+            proxy.changes_from_writer.remove(&key);
+        }
+    }
+
+    fn process_heartbeat_reference(
+        proxy: &mut WriterProxy,
+        first: SequenceNumber,
+        last: SequenceNumber,
+    ) -> (SequenceNumber, Vec<SequenceNumber>) {
+        proxy.expected_sn = max(proxy.expected_sn, first);
+        for (_, change) in proxy.changes_from_writer.range(..first) {
+            if change.status == ChangeFromWriterStatusKind::Missing {
+                proxy.on_sample_lost();
+            }
+        }
+        drop_changes_below_reference(proxy, first);
+        let first = max(first, proxy.expected_sn);
+        proxy.update_changes_for_heartbeat_range(first, last);
+        (proxy.calculate_bitmap_base(), proxy.missing_changes_for_heartbeat(first, last))
+    }
+
+    fn has_fragmented_changes_reference(
+        proxy: &WriterProxy,
+        first: SequenceNumber,
+        last: SequenceNumber,
+    ) -> bool {
+        last >= first
+            && proxy.changes_from_writer.range(first..=last).any(|(_, change)| {
+                change.fragment_info.as_ref().map(|info| !info.is_complete).unwrap_or(false)
+            })
+    }
+
+    fn give_up_reference(proxy: &mut WriterProxy, limit: usize) -> Vec<Arc<CacheChange>> {
+        if proxy.buffered_bytes < limit {
+            return Vec::new();
+        }
+        let Some(first_buffered) = proxy.buffered_change.first().map(|c| c.sequence_number) else {
+            return Vec::new();
+        };
+        if proxy.expected_sn != SequenceNumber::UNKNOWN {
+            proxy.report_abandoned_samples(first_buffered);
+        }
+        drop_changes_below_reference(proxy, first_buffered);
+        proxy.flush_buffered_changes()
+    }
+
+    /// The ledger the real methods keep must equal the one the reference copies keep, across
+    /// sliding, jumping, regressing and empty heartbeats mixed with every other ledger update.
+    #[test]
+    fn ledger_matches_the_reference_across_random_operations() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        for seed in 0..8u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let (mut real, real_lost) = counting_writer_proxy();
+            let (mut reference, reference_lost) = counting_writer_proxy();
+            let sn = SequenceNumber::from_i64;
+            let mut high = 1i64;
+            for step in 0..2_000 {
+                let label = format!("seed {seed} step {step}");
+                match rng.random_range(0..10) {
+                    0..=2 => {
+                        // HEARTBEAT: mostly sliding, sometimes jumping, regressing or empty.
+                        high += rng.random_range(0..4);
+                        let first = (high - rng.random_range(0..40)).max(1)
+                            + if rng.random_bool(0.1) { rng.random_range(0..30) } else { 0 };
+                        let last = if rng.random_bool(0.05) { first - 1 } else { high };
+                        let eff_first = real.fold_heartbeat(sn(first), sn(last));
+                        let (base, missing) =
+                            process_heartbeat_reference(&mut reference, sn(first), sn(last));
+                        assert_eq!(real.calculate_bitmap_base(), base, "{label}: base");
+                        assert_eq!(
+                            real.missing_changes_for_heartbeat(eff_first, sn(last)),
+                            missing,
+                            "{label}: missing"
+                        );
+                        assert_eq!(
+                            real.has_fragmented_changes(sn(first), sn(last)),
+                            has_fragmented_changes_reference(&reference, sn(first), sn(last)),
+                            "{label}: has_fragmented_changes"
+                        );
+                        // As the receive path does right after every heartbeat.
+                        let a: Vec<i64> = real
+                            .flush_buffered_changes()
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        let b: Vec<i64> = reference
+                            .flush_buffered_changes()
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        assert_eq!(a, b, "{label}: flush");
+                    }
+                    3 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.mark_change_received(n, None);
+                        reference.mark_change_received(n, None);
+                    }
+                    4 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        let total = rng.random_range(1..6u32);
+                        let fragment = rng.random_range(1..=total);
+                        real.mark_frag_received(n, total, [fragment]);
+                        reference.mark_frag_received(n, total, [fragment]);
+                    }
+                    5 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        let total = rng.random_range(1..6u32);
+                        real.seed_fragment_total(n, total);
+                        reference.seed_fragment_total(n, total);
+                    }
+                    6 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.forget_fragments(n);
+                        reference.forget_fragments(n);
+                    }
+                    7 => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.irrelevant_change_set(n);
+                        reference.irrelevant_change_set(n);
+                    }
+                    8 => {
+                        // The receive path buffers only what is past the cursor.
+                        let n = rng.random_range(1..=high + 2).max(real.expected_sn.to_i64() + 1);
+                        real.add_buffered_change(buffered_change(n));
+                        reference.add_buffered_change(buffered_change(n));
+                        let limit = rng.random_range(1..4) * 16;
+                        let a: Vec<i64> = real
+                            .give_up_oldest_hole_if_full(limit)
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        let b: Vec<i64> = give_up_reference(&mut reference, limit)
+                            .iter()
+                            .map(|c| c.sequence_number.to_i64())
+                            .collect();
+                        assert_eq!(a, b, "{label}: give up");
+                    }
+                    _ => {
+                        let n = sn(rng.random_range(1..=high + 2));
+                        real.remove_change_from_writer_by_sn(n);
+                        reference.remove_change_from_writer_by_sn(n);
+                    }
+                }
+                assert_eq!(real.changes_from_writer, reference.changes_from_writer, "{label}");
+                assert_eq!(real.expected_sn, reference.expected_sn, "{label}: cursor");
+                assert_eq!(
+                    real_lost.load(std::sync::atomic::Ordering::Relaxed),
+                    reference_lost.load(std::sync::atomic::Ordering::Relaxed),
+                    "{label}: SAMPLE_LOST count"
+                );
+                assert_eq!(
+                    real.incomplete_fragmented,
+                    real.recount_incomplete_fragmented(),
+                    "{label}: incomplete fragment counter"
+                );
+            }
+        }
+    }
+
+    /// A heartbeat whose first_sn jumps over buffered samples moves the cursor there first. The
+    /// flush that follows must leave the cursor one past the last sample it released, not one
+    /// step further for every sample popped, or the samples after them are never delivered.
+    #[test]
+    fn a_first_sn_jump_does_not_push_the_cursor_past_buffered_samples() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(5));
+        for seq_num in 6..=20 {
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+        proxy.process_heartbeat(SequenceNumber::from_i64(10), SequenceNumber::from_i64(20));
+
+        let flushed: Vec<i64> =
+            proxy.flush_buffered_changes().iter().map(|c| c.sequence_number.to_i64()).collect();
+
+        assert_eq!(flushed, (6..=20).collect::<Vec<_>>());
+        assert_eq!(proxy.expected_sn(), SequenceNumber::from_i64(21));
+    }
+
+    /// A GAP sets the cursor past its range before flushing, so buffered samples below the new
+    /// cursor are released too; they must not push it further.
+    #[test]
+    fn a_gap_past_buffered_samples_leaves_the_cursor_after_the_last_released() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(3));
+        for seq_num in 6..=9 {
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+        proxy.set_expected_sn(SequenceNumber::from_i64(8)); // GAP 3..=7
+
+        let flushed: Vec<i64> =
+            proxy.flush_buffered_changes().iter().map(|c| c.sequence_number.to_i64()).collect();
+
+        assert_eq!(flushed, vec![6, 7, 8, 9]);
+        assert_eq!(proxy.expected_sn(), SequenceNumber::from_i64(10));
     }
 
     /// A half-received sample sits in the ledger as `Received`, so giving it up reported
@@ -1161,16 +1678,16 @@ mod tests {
         assert!(!set.contains(&65) && !set.contains(&200));
     }
 
-    fn buffered_change(seq_num: i64) -> CacheChange {
+    fn buffered_change(seq_num: i64) -> Arc<CacheChange> {
         // 4-byte payload, so the byte bound in these tests is four changes wide.
-        CacheChange::new(
+        Arc::new(CacheChange::new(
             crate::rtps::common::types::ChangeKind::Alive,
             Guid::default(),
             crate::common::instance_handle::InstanceHandle::NIL,
             SequenceNumber::from_i64(seq_num),
             vec![0u8; 4],
             None,
-        )
+        ))
     }
 
     /// A hole the writer never fills would otherwise make the reader hold every later sample.

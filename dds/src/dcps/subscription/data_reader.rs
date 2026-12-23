@@ -25,6 +25,7 @@
 //! - **Conditions**: Read, query, and status conditions for event-driven reading
 //! - **Status Notifications**: Callbacks for data available, subscription matched, etc.
 
+use crate::utils::hash::FastHashMap;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::{
@@ -212,7 +213,7 @@ pub struct DataReader<Foo> {
     pub(crate) self_ref: Arc<Mutex<Option<Weak<DataReader<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
-    instance_infos: Arc<Mutex<HashMap<InstanceHandle, InstanceInfo>>>,
+    instance_infos: Arc<Mutex<FastHashMap<InstanceHandle, InstanceInfo>>>,
     read_samples: Arc<Mutex<HashMap<Guid, BTreeSet<SequenceNumber>>>>,
     topic: Option<Weak<Topic>>,
     content_filtered_topic: Option<Weak<ContentFilteredTopic>>,
@@ -386,12 +387,12 @@ impl<Foo: 'static + Clone + Debug> EnableChild for DataReader<Foo> {
             let status_callback = self
                 .status_callback
                 .get()
-                .ok_or(DdsError::Error("Status callback is not initialized".to_string()))?
+                .ok_or_else(|| DdsError::Error("Status callback is not initialized".to_string()))?
                 .clone();
             let change_callback = self
                 .change_callback
                 .get()
-                .ok_or(DdsError::Error("Change callback is not initialized".to_string()))?
+                .ok_or_else(|| DdsError::Error("Change callback is not initialized".to_string()))?
                 .clone();
 
             // Resolved before the bridge guard is taken, because it reaches the bridge itself.
@@ -491,7 +492,7 @@ impl<Foo: 'static + Clone + Debug> EnableChild for DataReader<Foo> {
         let dcps_bridge = participant.get_dcps_bridge()?;
         let dcps_bridge = dcps_bridge
             .as_ref()
-            .ok_or(DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
         dcps_bridge
             .update_reader(&rtps_reader, subscription_builtin_topic_data, content_filter_property)
             .map_err(|e| DdsError::Error(e.message))?;
@@ -969,7 +970,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
-    pub(crate) fn get_instance_infos(&self) -> DdsResult<HashMap<InstanceHandle, InstanceInfo>> {
+    pub(crate) fn get_instance_infos(
+        &self,
+    ) -> DdsResult<FastHashMap<InstanceHandle, InstanceInfo>> {
         match self.instance_infos.lock() {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1095,9 +1098,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             .lock()
             .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
-            .ok_or(DdsError::Error("RTPS Reader is not initialized".to_string()))?
+            .ok_or_else(|| DdsError::Error("RTPS Reader is not initialized".to_string()))?
             .upgrade()
-            .ok_or(DdsError::Error("RTPS Reader is not initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("RTPS Reader is not initialized".to_string()))?;
         Ok(rtps_reader)
     }
 
@@ -1106,11 +1109,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         &self,
     ) -> DdsResult<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>> {
         let weak_self =
-            self.self_ref
-                .lock()
-                .map_err(|e| DdsError::Error(e.to_string()))?
-                .clone()
-                .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
+            self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?.clone().ok_or_else(
+                || DdsError::Error("DataReader is not properly initialized".to_string()),
+            )?;
         Ok(Arc::new(move |status, info| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.update_status(status, info);
@@ -1541,6 +1542,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     }
 
     fn set_read_communication_status(&self, trigger_value: bool) -> DdsResult<()> {
+        if !trigger_value {
+            // A take or read clears these at every level once per call. Clearing wakes no one,
+            // so each entity clears in place without cloning its condition.
+            self.clear_communication_statuses(&[StatusKind::DATA_AVAILABLE])?;
+            let subscriber = self.subscriber_arc()?;
+            subscriber.clear_communication_statuses(&[
+                StatusKind::DATA_ON_READERS,
+                StatusKind::DATA_AVAILABLE,
+            ])?;
+            subscriber.participant_arc()?.clear_communication_statuses(&[
+                StatusKind::DATA_ON_READERS,
+                StatusKind::DATA_AVAILABLE,
+            ])?;
+            return Ok(());
+        }
+
         // 1. DataReader StatusCondition
         self.set_communication_status(&StatusKind::DATA_AVAILABLE, trigger_value)?;
 
@@ -1796,7 +1813,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     // Drain pending synthetic notifications matching the filters; clears flags.
     fn drain_pending_notifications(
         &self,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
         sample_states: &[SampleStateKind],
         view_states: &[ViewStateKind],
         instance_states: &[InstanceStateKind],
@@ -1921,9 +1938,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                     let data = self.type_support.deserialize(
                         cache_change
                             .as_ref()
-                            .ok_or(DdsError::Error(
-                                "CacheChange is not properly initialized".to_string(),
-                            ))?
+                            .ok_or_else(|| {
+                                DdsError::Error(
+                                    "CacheChange is not properly initialized".to_string(),
+                                )
+                            })?
                             .data_value(),
                         None,
                     );
@@ -2119,7 +2138,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             read_conditions: Arc::new(Mutex::new(Vec::new())),
             self_ref: Arc::new(Mutex::new(None)),
             type_support: type_support.clone(),
-            instance_infos: Arc::new(Mutex::new(HashMap::new())),
+            instance_infos: Arc::new(Mutex::new(FastHashMap::default())),
             read_samples: Arc::new(Mutex::new(HashMap::new())),
             topic: topic_weak,
             content_filtered_topic: cft_weak,
@@ -3421,11 +3440,9 @@ impl<Foo: DdsType> DataReader<Foo> {
         &self,
     ) -> DdsResult<Arc<dyn Fn(Arc<CacheChange>) + Send + Sync>> {
         let weak_self =
-            self.self_ref
-                .lock()
-                .map_err(|e| DdsError::Error(e.to_string()))?
-                .clone()
-                .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
+            self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?.clone().ok_or_else(
+                || DdsError::Error("DataReader is not properly initialized".to_string()),
+            )?;
         Ok(Arc::new(move |change| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.process_incoming_change(change);
@@ -3527,7 +3544,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        cached_instance_infos: Option<&HashMap<InstanceHandle, InstanceInfo>>,
+        cached_instance_infos: Option<&FastHashMap<InstanceHandle, InstanceInfo>>,
     ) -> DdsResult<DataSample<Foo>> {
         let owned_instance_infos;
         let instance_infos = match cached_instance_infos {
@@ -3547,7 +3564,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
     ) -> DdsResult<SampleInfo> {
         let has_valid_data = match change.kind() {
             ChangeKind::Alive | ChangeKind::AliveFiltered => true,
@@ -3557,7 +3574,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         };
         let info = instance_infos
             .get(&instance_handle)
-            .ok_or(DdsError::Error("Instance not found".to_string()))?;
+            .ok_or_else(|| DdsError::Error("Instance not found".to_string()))?;
         Ok(SampleInfo {
             sample_state,
             view_state: info.view_state,
@@ -3567,9 +3584,11 @@ impl<Foo: DdsType> DataReader<Foo> {
             sample_rank: 0,
             generation_rank: 0,
             absolute_generation_rank: 0,
-            source_timestamp: (*change.source_timestamp().as_ref().ok_or(DdsError::Error(
-                "CacheChange's source timestamp is not properly initialized".to_string(),
-            ))?)
+            source_timestamp: (*change.source_timestamp().as_ref().ok_or_else(|| {
+                DdsError::Error(
+                    "CacheChange's source timestamp is not properly initialized".to_string(),
+                )
+            })?)
             .into(),
             instance_handle,
             publication_handle: InstanceHandle::from_guid(&change.writer_guid()),
@@ -3971,7 +3990,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
             .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
             .and_then(Weak::upgrade)
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("DataReader is not properly initialized".to_string()))?;
         let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref;
         let read_condition =
             ReadCondition::new(view_states, instance_states, sample_states, &self_ref);
@@ -4005,7 +4024,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
             .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
             .and_then(Weak::upgrade)
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("DataReader is not properly initialized".to_string()))?;
         let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref;
         let query_condition = QueryCondition::new(
             view_states,
@@ -4050,16 +4069,15 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
         let _operation = self.lifecycle.begin_operation()?;
 
         if let Some(weak_cft) = &self.content_filtered_topic {
-            return Ok(weak_cft
-                .upgrade()
-                .ok_or(DdsError::Error("ContentFilteredTopic has been deleted".to_string()))?
-                as Arc<dyn TopicDescription>);
+            return Ok(weak_cft.upgrade().ok_or_else(|| {
+                DdsError::Error("ContentFilteredTopic has been deleted".to_string())
+            })? as Arc<dyn TopicDescription>);
         }
 
         if let Some(weak_topic) = &self.topic {
             return Ok(weak_topic
                 .upgrade()
-                .ok_or(DdsError::Error("Topic has been deleted".to_string()))?
+                .ok_or_else(|| DdsError::Error("Topic has been deleted".to_string()))?
                 as Arc<dyn TopicDescription>);
         }
 
@@ -7421,7 +7439,12 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let rtps_reader = reader.get_rtps_reader();
-        assert!(rtps_reader.is_err());
+        // The text is part of the contract: building it lazily must not change it.
+        assert!(
+            matches!(&rtps_reader, Err(DdsError::Error(message)) if message == "RTPS Reader is not initialized"),
+            "unexpected error: {:?}",
+            rtps_reader.err()
+        );
 
         drop(reader);
         domain_participant.delete_contained_entities().unwrap();
@@ -8195,7 +8218,7 @@ pub(crate) mod tests {
                 },
             );
 
-            change
+            Arc::new(change)
         };
 
         // A set of three members on one instance exceeds the depth of 2. The sample after it

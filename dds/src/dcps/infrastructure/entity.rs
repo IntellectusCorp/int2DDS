@@ -287,6 +287,23 @@ macro_rules! impl_dds_entity_impl {
                 <Self as BaseEntity>::get_status_changes(self)
             }
 
+            /// Clears `kinds` on this entity's status condition in place. Clearing is one atomic
+            /// update that wakes nobody, so the condition is used under its lock instead of
+            /// being cloned (four `Arc`s) for every kind, as `set_communication_status` does.
+            #[allow(dead_code)]
+            pub(crate) fn clear_communication_statuses(
+                &self,
+                kinds: &[crate::dcps::infrastructure::status::StatusKind],
+            ) -> DdsResult<()> {
+                let _operation = self.lifecycle.begin_operation()?;
+                let status_condition =
+                    self.status_condition.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+                for kind in kinds {
+                    status_condition.set_communication_status(kind, false)?;
+                }
+                Ok(())
+            }
+
             /// Wrapper for BaseEntity::enable()
             #[inline]
             pub fn enable(&self) -> DdsResult<()> {
