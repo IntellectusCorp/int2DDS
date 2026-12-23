@@ -1088,7 +1088,8 @@ fn emit_mutable_serializers(
 }
 
 /// Wire size of a MUTABLE member computable before it is written, as a C++ expression, with
-/// the LC (6 or 7) a sequence of 4- or 8-byte primitives takes; None when only writing it tells.
+/// the LC (6 or 7) a sequence of 4- or 8-byte primitives takes; None when only writing it tells,
+/// which includes every collection framed by its own DHEADER.
 fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<u32>)> {
     fn fixed(ty: &ResolvedType) -> Option<u64> {
         match ty {
@@ -1103,7 +1104,9 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
             }
             ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(8),
             ResolvedType::F128 => Some(16),
-            ResolvedType::Array { element, size } => fixed(element).map(|e| e * u64::from(*size)),
+            ResolvedType::Array { element, size } if !cdr_rules::element_needs_dheader(element) => {
+                fixed(element).map(|e| e * u64::from(*size))
+            }
             _ => None,
         }
     }
@@ -1113,7 +1116,7 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
     match ty {
         ResolvedType::String { .. } => Some((format!("4u + {expr}.size() + 1u"), None)),
         ResolvedType::WString { .. } => Some((format!("4u + {expr}.size() * 2u"), None)),
-        ResolvedType::Sequence { element, .. } => {
+        ResolvedType::Sequence { element, .. } if !cdr_rules::element_needs_dheader(element) => {
             let e = fixed(element)?;
             let lc = match **element {
                 ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 => Some(6),
@@ -2159,4 +2162,30 @@ fn cpp_type(model: &IdlModel, ty: &ResolvedType, scope: &[&str]) -> Result<Strin
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_idl;
+    use crate::resolver::resolve;
+
+    #[test]
+    fn test_mutable_collection_with_dheader_is_measured_after_writing() {
+        let precomputed = |member: &str| {
+            let idl = format!(
+                "enum Color {{ RED, GREEN }}; typedef int16 Row[3]; \
+                 @extensibility(MUTABLE) struct S {{ {member} }};"
+            );
+            let code = generate(&resolve(parse_idl(&idl).unwrap()).unwrap(), "s.idl").unwrap();
+            !code.contains("int2dds_cdr_write_emheader_begin(")
+        };
+
+        for member in ["int16 m[4][3];", "Color m[3];", "sequence<Color> m;", "sequence<Row> m;"] {
+            assert!(!precomputed(member), "length of `{member}` misses its DHEADER");
+        }
+        for member in ["int16 m[12];", "sequence<int32> m;", "Color m;"] {
+            assert!(precomputed(member), "length of `{member}` is known up front");
+        }
+    }
 }
