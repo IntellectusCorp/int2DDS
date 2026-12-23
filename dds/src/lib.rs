@@ -21,6 +21,12 @@ pub mod rtps;
 // Re-export so the ffi crate can name the SEDP discovery event type
 // (rtps::entities::participant are pub(crate)).
 pub use crate::rtps::entities::participant::EndpointDiscoveryEvent;
+/// Public wrappers around crate-private types, compiled only with the `bench-internals` feature.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support {
+    pub use crate::rtps::entities::reader::WriterProxyBench;
+}
 #[doc(hidden)]
 pub mod serialize;
 pub mod xtypes;

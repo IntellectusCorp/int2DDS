@@ -3517,24 +3517,16 @@ impl UnicastMessageProcessor for SedpLogic {
             .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
             .ok_or_else(|| RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, None))?;
 
-        let capacity =
-            (gap.gap_list.bitmap_base().to_i64() - gap.gap_start.to_i64()).max(0) as usize;
-        let mut irrelevant_changes = Vec::with_capacity(capacity);
-
-        for sn in gap.gap_start.to_i64()..gap.gap_list.bitmap_base().to_i64() {
-            irrelevant_changes.push(SequenceNumber::from_i64(sn));
-        }
-
-        irrelevant_changes.extend(gap.gap_list.extract_numbers().iter());
-
         debug!(
-            "[SEDP GAP] Marking changes as irrelevant from SN {:?}, to {:?}",
-            irrelevant_changes.first(),
-            irrelevant_changes.last()
+            "[SEDP GAP] Marking changes as irrelevant from SN {}, list {}",
+            gap.gap_start, gap.gap_list
         );
 
-        for seq_num in irrelevant_changes {
-            writer_proxy.irrelevant_change_set(seq_num);
+        writer_proxy
+            .mark_change_range_irrelevant(gap.gap_start, gap.gap_list.bitmap_base().previous());
+
+        for seq_num in gap.gap_list.extract_numbers() {
+            writer_proxy.mark_change_irrelevant(seq_num);
         }
 
         // Step over the settled run at the cursor only. Jumping to the end of the GAP would carry
@@ -3637,7 +3629,9 @@ mod tests {
             .iter()
             .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
             .expect("the proxy was added above");
-        proxy.missing_changes_for_heartbeat(seq_num, seq_num).contains(&seq_num)
+        proxy
+            .missing_changes_for_heartbeat(proxy.calculate_bitmap_base(), seq_num, seq_num)
+            .contains(&seq_num)
     }
 
     fn proxy_heartbeat(
@@ -3748,6 +3742,30 @@ mod tests {
         }
         let (_, missing) = proxy_heartbeat(&participant, remote_writer_guid, 1, 7);
         assert_eq!(missing, vec![SequenceNumber::from_i64(5)]);
+    }
+
+    /// Sample 1 is not received and the GAP covers every later sample. The ACKNACK requests only
+    /// sample 1.
+    #[test]
+    fn a_gap_range_too_wide_to_enumerate_keeps_an_earlier_announcement_requested() {
+        let (mut sedp_logic, participant, remote_writer_guid) = sedp_logic_with_matched_writer();
+        proxy_heartbeat(&participant, remote_writer_guid, 1, 3);
+        let gap = Gap::new(
+            EntityId::SEDP_BUILTIN_PUBLICATIONS_READER,
+            EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+            SequenceNumber::from_i64(2),
+            SequenceNumberSet::new_empty_with_base(SequenceNumber::from_i64((1i64 << 61) + 2)),
+            None,
+            None,
+        );
+
+        sedp_logic
+            .handle_gap_message(&Header::new(remote_writer_guid.prefix()), &gap)
+            .expect("gap handled");
+
+        let (base, missing) = proxy_heartbeat(&participant, remote_writer_guid, 1, 3);
+        assert_eq!(base, SequenceNumber::from_i64(1));
+        assert_eq!(missing, vec![SequenceNumber::from_i64(1)]);
     }
 
     /// Announcement 5 arrives before 4. While 4 is owed the answer requests it; once it arrives

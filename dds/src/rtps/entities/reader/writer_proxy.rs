@@ -3,8 +3,8 @@
 
 use crate::utils::notify::{callback_handle, notify_user};
 use std::{
-    cmp::max,
-    collections::{BTreeMap, BTreeSet},
+    cmp::{max, min},
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -16,15 +16,29 @@ use crate::{
     core::time::Duration,
     infrastructure::status::{StatusInfo, StatusKind},
     rtps::{
-        common::{entity_id::EntityId, guid::Guid, locator::Locator, sequence::SequenceNumber},
+        common::{
+            entity_id::EntityId,
+            guid::Guid,
+            locator::Locator,
+            sequence::{SequenceNumber, SequenceNumberSet},
+        },
         entities::history::cache_change::CacheChange,
         messages::submessages::data_frag::MAX_FRAGMENTS_PER_SAMPLE,
     },
 };
 
+#[cfg(feature = "bench-internals")]
+pub(super) mod bench_support;
+mod change_range_list;
+
+use change_range_list::{ChangeRange, ChangeRangeList, MissingSpan};
+
 /// How many SAMPLE_LOST callbacks one give-up may fire. Past this the listener learns nothing
 /// more, and the span it walks is bounded only by what a peer put in a sequence number field.
 const MAX_GIVE_UP_REPORTS: i64 = 4096;
+
+/// An ACKNACK bitmap covers the sequence numbers from its base to its base plus this value.
+const ACKNACK_BITMAP_LAST_OFFSET: i64 = 255;
 
 #[derive(Clone)]
 pub(crate) struct WriterProxy {
@@ -33,7 +47,12 @@ pub(crate) struct WriterProxy {
     unicast_locator_list: Vec<Locator>,
     multicast_locator_list: Vec<Locator>,
     data_max_size_serialized: u32,
-    changes_from_writer: BTreeMap<SequenceNumber, ChangeFromWriter>,
+    /// Changes received as DATA or DATA_FRAG, changes a GAP declared irrelevant, and `Missing`
+    /// changes an ACKNACK requested.
+    changes_from_writer: ChangeRangeList,
+    /// First and last sequence number announced by HEARTBEATs, both included. A sequence number
+    /// in this range that is not in `changes_from_writer` is `Missing`.
+    announced_range: Option<(SequenceNumber, SequenceNumber)>,
     acknack_count: u32,
     nackfrag_count: u32,
     expected_sn: SequenceNumber, // Expected next sequence number from writer
@@ -88,7 +107,8 @@ impl WriterProxy {
             unicast_locator_list,
             multicast_locator_list,
             data_max_size_serialized,
-            changes_from_writer: BTreeMap::new(), // Initialize with empty vector
+            changes_from_writer: ChangeRangeList::new(),
+            announced_range: None,
             acknack_count: 0,
             nackfrag_count: 0,
             expected_sn: SequenceNumber::UNKNOWN,
@@ -159,21 +179,34 @@ impl WriterProxy {
     // (DATA) or irrelevant (GAP). None if the change is not yet received.
     #[cfg(test)]
     pub(crate) fn received_change_is_relevant(&self, seq_num: SequenceNumber) -> Option<bool> {
-        self.changes_from_writer.get(&seq_num).and_then(|change| {
-            if change.status == ChangeFromWriterStatusKind::Received {
-                Some(change.is_relevant)
-            } else {
-                None
-            }
-        })
+        match self.get_change_from_writer_status_kind(seq_num) {
+            ChangeFromWriterStatusKind::Received => Some(true),
+            ChangeFromWriterStatusKind::Irrelevant => Some(false),
+            _ => None,
+        }
     }
 
-    /// Whether the DATA for `seq_num` has arrived. A GAP marks it received too, but irrelevant;
-    /// that is not an arrival.
+    /// Whether the DATA for `seq_num` was received. `false` if a GAP declared it irrelevant.
     pub(crate) fn has_received(&self, seq_num: SequenceNumber) -> bool {
-        self.changes_from_writer.get(&seq_num).is_some_and(|change| {
-            change.status == ChangeFromWriterStatusKind::Received && change.is_relevant
-        })
+        self.get_change_from_writer_status_kind(seq_num) == ChangeFromWriterStatusKind::Received
+    }
+
+    /// Returns the status stored in `changes_from_writer`. Without one, returns `Missing` if
+    /// `seq_num` is in `announced_range` and `Unknown` otherwise.
+    fn get_change_from_writer_status_kind(
+        &self,
+        seq_num: SequenceNumber,
+    ) -> ChangeFromWriterStatusKind {
+        if let Some(range) = self.changes_from_writer.get(seq_num) {
+            return range.status;
+        }
+
+        match self.announced_range {
+            Some((first_sn, last_sn)) if first_sn <= seq_num && seq_num <= last_sn => {
+                ChangeFromWriterStatusKind::Missing
+            }
+            _ => ChangeFromWriterStatusKind::Unknown,
+        }
     }
 
     pub(crate) fn last_heartbeat_count(&self) -> Option<u32> {
@@ -200,23 +233,33 @@ impl WriterProxy {
         self.last_heartbeat_at = Some(at);
     }
 
-    pub(crate) fn add_new_changes_from_writer(&mut self, change_from_writer: ChangeFromWriter) {
-        let incomplete = Self::is_incomplete_fragmented(&change_from_writer);
-        if let Some(old) =
-            self.changes_from_writer.insert(change_from_writer.sequence_number, change_from_writer)
-        {
-            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&old) as usize;
-        }
-        self.incomplete_fragmented += incomplete as usize;
+    pub(crate) fn add_new_changes_from_writer(&mut self, change_range: ChangeRange) {
+        self.incomplete_fragmented -=
+            self.count_incomplete_fragmented_between(change_range.first_sn, change_range.last_sn);
+        self.incomplete_fragmented += change_range.has_incomplete_fragments() as usize;
+        self.changes_from_writer.replace_range(change_range);
     }
 
-    fn is_incomplete_fragmented(change: &ChangeFromWriter) -> bool {
-        change.fragment_info.as_ref().is_some_and(|info| !info.is_complete)
+    /// Number of changes in `first_sn..=last_sn` whose `fragment_info` is not complete.
+    fn count_incomplete_fragmented_between(
+        &self,
+        first_sn: SequenceNumber,
+        last_sn: SequenceNumber,
+    ) -> usize {
+        if self.incomplete_fragmented == 0 {
+            return 0;
+        }
+
+        self.changes_from_writer
+            .iter_from(first_sn)
+            .take_while(|range| range.first_sn <= last_sn)
+            .filter(|range| range.has_incomplete_fragments())
+            .count()
     }
 
     #[cfg(test)]
     pub(crate) fn recount_incomplete_fragmented(&self) -> usize {
-        self.changes_from_writer.values().filter(|c| Self::is_incomplete_fragmented(c)).count()
+        self.changes_from_writer.iter().filter(|range| range.has_incomplete_fragments()).count()
     }
 
     pub(crate) fn add_buffered_change(&mut self, change: Arc<CacheChange>) {
@@ -250,16 +293,26 @@ impl WriterProxy {
     /// Reports every sample still owed below `first_buffered`. `lost_changes_update` reports only
     /// what a heartbeat marked missing, and a half-received sample is not that.
     fn report_abandoned_samples(&mut self, first_buffered: SequenceNumber) {
+        let last_abandoned = first_buffered.previous();
         let span = first_buffered.to_i64().saturating_sub(self.expected_sn.to_i64());
+
+        // Number of `Irrelevant` sequence numbers in `expected_sn..first_buffered`.
         let gapped = self
             .changes_from_writer
-            .range(self.expected_sn..first_buffered)
-            .filter(|(_, change)| !change.is_relevant)
-            .count() as i64;
+            .iter_from(self.expected_sn)
+            .take_while(|range| range.first_sn <= last_abandoned)
+            .filter(|range| range.status == ChangeFromWriterStatusKind::Irrelevant)
+            .map(|range| range.count_between(self.expected_sn, last_abandoned))
+            .fold(0, i64::saturating_add);
+
+        self.report_lost_samples(span.saturating_sub(gapped));
+    }
+
+    /// Calls `on_sample_lost` `lost_count` times, at most `MAX_GIVE_UP_REPORTS` times.
+    fn report_lost_samples(&self, lost_count: i64) {
         // Capped: a peer may name a sequence number 2^62 ahead, and one callback per sample in
         // that span would never return.
-        let lost = (span - gapped).clamp(0, MAX_GIVE_UP_REPORTS);
-        for _ in 0..lost {
+        for _ in 0..lost_count.clamp(0, MAX_GIVE_UP_REPORTS) {
             self.on_sample_lost();
         }
     }
@@ -313,9 +366,7 @@ impl WriterProxy {
             return false;
         }
 
-        self.changes_from_writer.range(first_sn..=last_sn).any(|(_, change)| {
-            change.fragment_info.as_ref().map(|info| !info.is_complete).unwrap_or(false)
-        })
+        self.first_incomplete_fragmented_sn(first_sn, last_sn).is_some()
     }
 
     /// Incomplete fragmented changes up to `last_sn` due a NACK_FRAG, each marked asked at `now`.
@@ -327,44 +378,28 @@ impl WriterProxy {
         interval: std::time::Duration,
     ) -> Vec<SequenceNumber> {
         let mut due = Vec::new();
-        for (seq_num, change) in self.changes_from_writer.range_mut(..=last_sn) {
-            if !Self::nackfrag_is_due(change, now, interval) {
+        for range in
+            self.changes_from_writer.iter_mut().take_while(|range| range.first_sn <= last_sn)
+        {
+            if !Self::nackfrag_is_due(range, now, interval) {
                 continue;
             }
-            if let Some(info) = change.fragment_info.as_mut() {
+            if let Some(info) = range.fragment_info.as_mut() {
                 info.last_nack = Some((now, info.received_fragments.len()));
             }
-            due.push(*seq_num);
+            due.push(range.first_sn);
         }
         due
     }
 
     /// An incomplete fragmented change not asked for within `interval`, or whose fragment count
     /// moved since it was (part of the repair landed and the rest is owed).
-    fn nackfrag_is_due(
-        change: &ChangeFromWriter,
-        now: Instant,
-        interval: std::time::Duration,
-    ) -> bool {
-        if !change.is_relevant {
-            return false;
-        }
-        let Some(info) = change.fragment_info.as_ref().filter(|info| !info.is_complete) else {
+    fn nackfrag_is_due(range: &ChangeRange, now: Instant, interval: std::time::Duration) -> bool {
+        let Some(info) = range.fragment_info.as_ref().filter(|info| !info.is_complete) else {
             return false;
         };
         let held = info.received_fragments.len();
         !info.last_nack.is_some_and(|(at, then)| then == held && now.duration_since(at) < interval)
-    }
-
-    /// A change still `Missing` with no fragment ever received, not asked for within `interval`.
-    fn whole_missing_is_due(
-        change: &ChangeFromWriter,
-        now: Instant,
-        interval: std::time::Duration,
-    ) -> bool {
-        change.status == ChangeFromWriterStatusKind::Missing
-            && change.fragment_info.is_none()
-            && change.last_acknack.is_none_or(|at| now.duration_since(at) >= interval)
     }
 
     /// Whether `take_nackfrag_due` or `take_whole_missing_due` would return anything now, without
@@ -377,16 +412,15 @@ impl WriterProxy {
     ) -> bool {
         if self
             .changes_from_writer
-            .range(..=last_sn)
-            .any(|(_, change)| Self::nackfrag_is_due(change, now, interval))
+            .iter()
+            .take_while(|range| range.first_sn <= last_sn)
+            .any(|range| Self::nackfrag_is_due(range, now, interval))
         {
             return true;
         }
-        last_sn >= self.expected_sn
-            && self
-                .changes_from_writer
-                .range(self.expected_sn..=last_sn)
-                .any(|(_, change)| Self::whole_missing_is_due(change, now, interval))
+
+        self.iter_missing_spans_from_expected_sn(last_sn)
+            .any(|span| span.is_due_for_acknack(now, interval))
     }
 
     /// Samples up to `last_sn` the writer must resend whole: still `Missing` with no fragment
@@ -399,67 +433,87 @@ impl WriterProxy {
         now: Instant,
         interval: std::time::Duration,
     ) -> Vec<SequenceNumber> {
+        // Numbers above the end of the ACKNACK bitmap are left out.
+        let last_requestable = SequenceNumber::from_i64(
+            self.calculate_bitmap_base().to_i64().saturating_add(ACKNACK_BITMAP_LAST_OFFSET),
+        );
+        let due_spans: Vec<MissingSpan> = self
+            .iter_missing_spans_from_expected_sn(min(last_sn, last_requestable))
+            .filter(|span| span.is_due_for_acknack(now, interval))
+            .collect();
+
         let mut due = Vec::new();
-        // Nothing below `expected_sn` can still be delivered, so asking for it buys nothing.
-        // With everything up to `last_sn` delivered the range would run backwards and panic.
-        if last_sn < self.expected_sn {
-            return due;
-        }
-        for (seq_num, change) in self.changes_from_writer.range_mut(self.expected_sn..=last_sn) {
-            if !Self::whole_missing_is_due(change, now, interval) {
-                continue;
-            }
-            change.last_acknack = Some(now);
-            due.push(*seq_num);
+        for span in due_spans {
+            due.extend(
+                (span.first_sn.to_i64()..=span.last_sn.to_i64()).map(SequenceNumber::from_i64),
+            );
+
+            // Stores the requested numbers as a `Missing` range that holds the request time.
+            self.changes_from_writer.replace_range(ChangeRange {
+                last_acknack: Some(now),
+                ..ChangeRange::new(span.first_sn, span.last_sn, ChangeFromWriterStatusKind::Missing)
+            });
         }
         due
     }
 
     /// Whether any sample up to `last_sn` is still wholly lost, asked for or not.
     pub(crate) fn has_whole_missing(&self, last_sn: SequenceNumber) -> bool {
-        if last_sn < self.expected_sn {
-            return false;
-        }
-        self.changes_from_writer.range(self.expected_sn..=last_sn).any(|(_, change)| {
-            change.status == ChangeFromWriterStatusKind::Missing && change.fragment_info.is_none()
+        self.iter_missing_spans_from_expected_sn(last_sn).any(|span| !span.has_fragment_info)
+    }
+
+    /// Iterates over the `Missing` changes in `expected_sn..=last_sn` that `announced_range`
+    /// contains.
+    fn iter_missing_spans_from_expected_sn(
+        &self,
+        last_sn: SequenceNumber,
+    ) -> impl Iterator<Item = MissingSpan> + '_ {
+        self.announced_range.into_iter().flat_map(move |(first_announced, last_announced)| {
+            self.changes_from_writer.iter_missing_spans(
+                max(first_announced, self.expected_sn),
+                min(last_announced, last_sn),
+            )
         })
     }
 
     /// Records how far the writer says it has fragmented `seq_num`, which is all the reader has
     /// when every DATA_FRAG of the sample was lost. A total the DATA_FRAGs settled wins.
     pub(crate) fn seed_fragment_total(&mut self, seq_num: SequenceNumber, last_fragment_num: u32) {
-        if self.is_closed(seq_num) {
+        self.create_fragment_info_if_absent(
+            seq_num,
+            last_fragment_num.min(MAX_FRAGMENTS_PER_SAMPLE),
+        );
+    }
+
+    /// Stores an empty `FragmentInfo` for `seq_num`. Does nothing if it already has one or if a
+    /// GAP declared it irrelevant.
+    fn create_fragment_info_if_absent(&mut self, seq_num: SequenceNumber, total_fragments: u32) {
+        if self.changes_from_writer.fragment_info_mut(seq_num).is_some() || self.is_closed(seq_num)
+        {
             return;
         }
-        let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
-            sequence_number: seq_num,
-            status: ChangeFromWriterStatusKind::Received,
-            is_relevant: true,
-            fragment_info: None,
-            last_acknack: None,
-        });
-        if change.fragment_info.is_none() {
-            change.fragment_info = Some(FragmentInfo {
-                total_fragments: last_fragment_num.min(MAX_FRAGMENTS_PER_SAMPLE),
-                received_fragments: FragmentSet::new(),
-                is_complete: false,
-                last_nack: None,
-            });
-            self.incomplete_fragmented += 1;
-        }
+
+        // `Unknown` becomes `Received`. Any other status, such as `Missing`, is kept.
+        let status = match self.get_change_from_writer_status_kind(seq_num) {
+            ChangeFromWriterStatusKind::Unknown => ChangeFromWriterStatusKind::Received,
+            status => status,
+        };
+        self.changes_from_writer.replace_range(ChangeRange::with_fragment_info(
+            seq_num,
+            status,
+            FragmentInfo::new(total_fragments),
+        ));
+        self.incomplete_fragmented += 1;
     }
 
     pub(crate) fn still_missing_fragments(&self, seq_num: SequenceNumber) -> bool {
-        self.changes_from_writer
-            .get(&seq_num)
-            .and_then(|change| change.fragment_info.as_ref())
-            .is_some_and(|info| !info.is_complete)
+        self.changes_from_writer.get(seq_num).is_some_and(ChangeRange::has_incomplete_fragments)
     }
 
     pub(crate) fn all_fragments_received(&self, seq_num: SequenceNumber) -> bool {
         self.changes_from_writer
-            .get(&seq_num)
-            .and_then(|change| change.fragment_info.as_ref())
+            .get(seq_num)
+            .and_then(|range| range.fragment_info.as_ref())
             .is_some_and(|info| info.is_complete)
     }
 
@@ -474,16 +528,18 @@ impl WriterProxy {
             return None;
         }
 
-        self.changes_from_writer.range(first_sn..=last_sn).find_map(|(seq_num, change)| {
-            change.fragment_info.as_ref().filter(|info| !info.is_complete).map(|_| *seq_num)
-        })
+        self.changes_from_writer
+            .iter_from(first_sn)
+            .take_while(|range| range.first_sn <= last_sn)
+            .find(|range| range.has_incomplete_fragments())
+            .map(|range| range.first_sn)
     }
 
     // Ascending list of not-yet-received fragment numbers for a sample.
     pub(crate) fn get_ascending_missing_fn_list(&self, seq_num: SequenceNumber) -> Vec<u32> {
         self.changes_from_writer
-            .get(&seq_num)
-            .and_then(|change| change.fragment_info.as_ref())
+            .get(seq_num)
+            .and_then(|range| range.fragment_info.as_ref())
             .filter(|info| !info.is_complete)
             .map(|info| {
                 (1..=info.total_fragments)
@@ -526,76 +582,122 @@ impl WriterProxy {
     pub(crate) fn available_changes_max(&self) -> SequenceNumber {
         self.changes_from_writer
             .iter()
-            .take_while(|(_, v)| {
-                v.status == ChangeFromWriterStatusKind::Received
-                    || v.status == ChangeFromWriterStatusKind::NotAvailable(NotAvailable::Removed)
+            .take_while(|range| {
+                matches!(
+                    range.status,
+                    ChangeFromWriterStatusKind::Received
+                        | ChangeFromWriterStatusKind::Irrelevant
+                        | ChangeFromWriterStatusKind::NotAvailable(NotAvailable::Removed)
+                )
             })
             .last()
-            .map(|(k, _)| *k)
+            .map(|range| range.last_sn)
             .unwrap_or(SequenceNumber::UNKNOWN)
     }
 
-    /// Get the maximum sequence number from changes_from_writer (regardless of status).
+    /// Get the maximum sequence number in `changes_from_writer` and `announced_range`.
     pub(crate) fn changes_from_writer_max(&self) -> SequenceNumber {
-        self.changes_from_writer
-            .last_key_value()
-            .map(|(k, _)| *k)
-            .unwrap_or(SequenceNumber::UNKNOWN)
+        let last_recorded = self.changes_from_writer.last().map(|range| range.last_sn);
+        let last_announced = self.announced_range.map(|(_, last_sn)| last_sn);
+
+        max(last_recorded, last_announced).unwrap_or(SequenceNumber::UNKNOWN)
     }
 
-    pub(crate) fn process_gap(&mut self, changes: Vec<SequenceNumber>) -> Vec<Arc<CacheChange>> {
-        for sn in changes {
-            if sn >= self.expected_sn {
-                self.irrelevant_change_set(sn);
+    /// Marks the sequence numbers of a GAP that are `expected_sn` or higher as irrelevant.
+    /// Returns the buffered changes that can now be delivered.
+    pub(crate) fn process_gap(
+        &mut self,
+        gap_start: SequenceNumber,
+        gap_list: &SequenceNumberSet,
+    ) -> Vec<Arc<CacheChange>> {
+        // `gap_start..bitmap_base` is stored as one range.
+        let first_sn = max(gap_start, self.expected_sn);
+        self.mark_change_range_irrelevant(first_sn, gap_list.bitmap_base().previous());
+
+        // The numbers set in the bitmap are stored one at a time.
+        for seq_num in gap_list.extract_numbers() {
+            if seq_num >= self.expected_sn {
+                self.mark_change_irrelevant(seq_num);
             }
         }
+
         self.flush_buffered_changes()
     }
 
-    pub(crate) fn irrelevant_change_set(&mut self, a_seq_num: SequenceNumber) {
-        let change = self.changes_from_writer.entry(a_seq_num).or_insert(ChangeFromWriter {
-            sequence_number: a_seq_num,
-            status: ChangeFromWriterStatusKind::Received,
-            is_relevant: false,
-            fragment_info: None,
-            last_acknack: None,
-        });
+    /// Sets the status of `first_sn..=last_sn` to `Irrelevant` and removes their `fragment_info`.
+    /// Does nothing if `first_sn` is higher than `last_sn`.
+    pub(crate) fn mark_change_range_irrelevant(
+        &mut self,
+        first_sn: SequenceNumber,
+        last_sn: SequenceNumber,
+    ) {
+        if first_sn > last_sn {
+            return;
+        }
 
-        let was_incomplete = Self::is_incomplete_fragmented(change);
+        debug!("Marking changes irrelevant from {} to {}", first_sn.to_i64(), last_sn.to_i64());
 
-        change.status = ChangeFromWriterStatusKind::Received;
-        change.is_relevant = false;
-        // The writer owes nothing for this sample, so fragments that had arrived are not owed
-        // the rest: no NACK_FRAG for it and nothing left to hold the cursor or the base.
-        change.fragment_info = None;
-        self.incomplete_fragmented -= was_incomplete as usize;
+        self.incomplete_fragmented -= self.count_incomplete_fragmented_between(first_sn, last_sn);
+        self.changes_from_writer.replace_range(ChangeRange::new(
+            first_sn,
+            last_sn,
+            ChangeFromWriterStatusKind::Irrelevant,
+        ));
+    }
+
+    pub(crate) fn mark_change_irrelevant(&mut self, seq_num: SequenceNumber) {
+        self.mark_change_range_irrelevant(seq_num, seq_num);
     }
 
     pub(crate) fn lost_changes_update(&mut self, first_available_seq_num: SequenceNumber) {
-        self.expected_sn = max(self.expected_sn, first_available_seq_num);
-
-        for (_, change_from_writer) in self.changes_from_writer.range(..first_available_seq_num) {
-            if change_from_writer.status == ChangeFromWriterStatusKind::Missing {
-                debug!("Sample Lost!: {}", change_from_writer.sequence_number);
-                self.on_sample_lost();
-            }
+        let lost_count = self.count_missing_below(first_available_seq_num);
+        if lost_count > 0 {
+            debug!("{} samples lost below {}", lost_count, first_available_seq_num.to_i64());
+            self.report_lost_samples(lost_count);
         }
 
         self.drop_changes_below(first_available_seq_num);
     }
 
+    /// Number of `Missing` sequence numbers from `expected_sn` to `seq_num`, `seq_num` excluded.
+    fn count_missing_below(&self, seq_num: SequenceNumber) -> i64 {
+        let Some((first_announced, last_announced)) = self.announced_range else {
+            return 0;
+        };
+        let first_sn = max(first_announced, self.expected_sn);
+        let last_sn = min(last_announced, seq_num.previous());
+        if first_sn > last_sn {
+            return 0;
+        }
+
+        // Counts all of `first_sn..=last_sn`, then subtracts the numbers whose stored status is
+        // not `Missing`.
+        let announced_count = last_sn.to_i64().saturating_sub(first_sn.to_i64()).saturating_add(1);
+
+        self.changes_from_writer
+            .iter_from(first_sn)
+            .take_while(|range| range.first_sn <= last_sn)
+            .filter(|range| range.status != ChangeFromWriterStatusKind::Missing)
+            .map(|range| range.count_between(first_sn, last_sn))
+            .fold(announced_count, i64::saturating_sub)
+    }
+
     /// Advances past `first_available_seq_num` and forgets what is below it, reporting nothing.
     fn drop_changes_below(&mut self, first_available_seq_num: SequenceNumber) {
         self.expected_sn = max(self.expected_sn, first_available_seq_num);
-        // Pops from the front instead of `split_off`, which allocates new tree nodes on every
-        // call -- and this runs on every heartbeat, usually with nothing or one entry to drop.
-        while let Some(entry) = self.changes_from_writer.first_entry() {
-            if *entry.key() >= first_available_seq_num {
-                break;
-            }
-            let removed = entry.remove();
-            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
+        if let Some(first_recorded) = self.changes_from_writer.first().map(|range| range.first_sn) {
+            self.incomplete_fragmented -= self.count_incomplete_fragmented_between(
+                first_recorded,
+                first_available_seq_num.previous(),
+            );
         }
+        self.changes_from_writer.remove_below(first_available_seq_num);
+
+        // `announced_range` starts at `first_available_seq_num` or higher, or becomes `None`.
+        self.announced_range = self
+            .announced_range
+            .map(|(first_sn, last_sn)| (max(first_sn, first_available_seq_num), last_sn))
+            .filter(|(first_sn, last_sn)| first_sn <= last_sn);
     }
 
     /// Fold a heartbeat into the ledger and answer with everything an ACKNACK for it needs:
@@ -612,7 +714,9 @@ impl WriterProxy {
         last_sn: SequenceNumber,
     ) -> (SequenceNumber, Vec<SequenceNumber>) {
         let first_sn = self.fold_heartbeat(first_sn, last_sn);
-        (self.calculate_bitmap_base(), self.missing_changes_for_heartbeat(first_sn, last_sn))
+        let bitmap_base = self.calculate_bitmap_base();
+
+        (bitmap_base, self.missing_changes_for_heartbeat(bitmap_base, first_sn, last_sn))
     }
 
     /// The ledger half of `process_heartbeat`: drops what the writer no longer holds and records
@@ -629,59 +733,45 @@ impl WriterProxy {
         // Nothing below `expected_sn` can still be delivered -- `deliver_change_to_reader` drops
         // it -- so reopening it here would only buy a retransmission the reader throws away.
         let first_sn = max(first_sn, self.expected_sn);
-        self.update_changes_for_heartbeat_range(first_sn, last_sn);
+        self.extend_announced_range(first_sn, last_sn);
         first_sn
     }
 
-    fn update_changes_for_heartbeat_range(
-        &mut self,
-        first_sn: SequenceNumber,
-        last_sn: SequenceNumber,
-    ) {
+    /// Extends `announced_range` so that it also contains `first_sn..=last_sn`.
+    fn extend_announced_range(&mut self, first_sn: SequenceNumber, last_sn: SequenceNumber) {
         if last_sn < first_sn {
             return;
         }
 
-        let mut current_sn = first_sn;
-        while current_sn <= last_sn {
-            let change = self.changes_from_writer.entry(current_sn).or_insert(ChangeFromWriter {
-                sequence_number: current_sn,
-                status: ChangeFromWriterStatusKind::Missing,
-                is_relevant: true,
-                fragment_info: None,
-                last_acknack: None,
-            });
-            if change.status == ChangeFromWriterStatusKind::Unknown {
-                change.status = ChangeFromWriterStatusKind::Missing;
+        self.announced_range = match self.announced_range {
+            Some((first_announced, last_announced)) => {
+                Some((min(first_announced, first_sn), max(last_announced, last_sn)))
             }
-            current_sn = current_sn.next();
-        }
+            None => Some((first_sn, last_sn)),
+        };
     }
 
+    /// Lists the sequence numbers in `first_sn..=last_sn` to request in an ACKNACK whose base is
+    /// `bitmap_base`. Numbers above the end of its bitmap are left out.
     pub(crate) fn missing_changes_for_heartbeat(
         &self,
+        bitmap_base: SequenceNumber,
         first_sn: SequenceNumber,
         last_sn: SequenceNumber,
     ) -> Vec<SequenceNumber> {
+        let last_requestable = SequenceNumber::from_i64(
+            bitmap_base.to_i64().saturating_add(ACKNACK_BITMAP_LAST_OFFSET),
+        );
+        let last_sn = min(last_sn, last_requestable);
         if last_sn < first_sn {
             return Vec::new();
         }
 
-        let mut missing = Vec::new();
-        let mut current_sn = first_sn;
-
-        while current_sn <= last_sn {
-            // Check change state for the corresponding sequence number
-            match self.changes_from_writer.get(&current_sn) {
-                Some(change) if change.status != ChangeFromWriterStatusKind::Missing => {}
-                _ => {
-                    missing.push(current_sn);
-                }
-            }
-            current_sn = current_sn.next();
-        }
-
-        missing
+        self.changes_from_writer
+            .iter_missing_spans(first_sn, last_sn)
+            .flat_map(|span| span.first_sn.to_i64()..=span.last_sn.to_i64())
+            .map(SequenceNumber::from_i64)
+            .collect()
     }
 
     /// Update change state to Received when Data submessage is received. Returns `false`, and
@@ -691,41 +781,26 @@ impl WriterProxy {
         seq_num: SequenceNumber,
         fragment_info: Option<FragmentInfo>,
     ) -> bool {
-        match self.changes_from_writer.entry(seq_num) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                // A GAP closed this number: new input changes nothing while the entry exists.
-                // The entry was fetched for the mark anyway, so the in-order path pays no
-                // second lookup.
-                if !entry.get().is_relevant {
-                    return false;
-                }
-                entry.get_mut().status = ChangeFromWriterStatusKind::Received;
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let change = entry.insert(ChangeFromWriter {
-                    sequence_number: seq_num,
-                    status: ChangeFromWriterStatusKind::Received,
-                    is_relevant: true,
-                    fragment_info,
-                    last_acknack: None,
-                });
-                self.incomplete_fragmented += Self::is_incomplete_fragmented(change) as usize;
-            }
-        }
-        true
+        // `mark_received` stores `fragment_info` only if `seq_num` has no stored status.
+        let stores_incomplete_fragments =
+            fragment_info.as_ref().is_some_and(|info| !info.is_complete)
+                && self.changes_from_writer.get(seq_num).is_none();
+
+        let is_marked = self.changes_from_writer.mark_received(seq_num, fragment_info);
+        self.incomplete_fragmented += stores_incomplete_fragments as usize;
+
+        is_marked
     }
 
-    /// Whether a GAP has declared `seq_num` irrelevant and its ledger entry still exists. Such a
-    /// number takes no new input from this writer: DATA, fragments and fragment announcements
-    /// for it are ignored.
+    /// Whether a GAP declared `seq_num` irrelevant. DATA, DATA_FRAG and HEARTBEAT_FRAG for such a
+    /// number are ignored.
     pub(crate) fn is_closed(&self, seq_num: SequenceNumber) -> bool {
-        self.changes_from_writer.get(&seq_num).is_some_and(|change| !change.is_relevant)
+        self.get_change_from_writer_status_kind(seq_num) == ChangeFromWriterStatusKind::Irrelevant
     }
 
     pub(crate) fn remove_change_from_writer_by_sn(&mut self, seq_num: SequenceNumber) {
-        if let Some(removed) = self.changes_from_writer.remove(&seq_num) {
-            self.incomplete_fragmented -= Self::is_incomplete_fragmented(&removed) as usize;
-        }
+        self.incomplete_fragmented -= self.count_incomplete_fragmented_between(seq_num, seq_num);
+        self.changes_from_writer.remove_range(seq_num, seq_num);
     }
 
     /// The `readerSNState.base` an ACKNACK for this writer must carry: the lowest sequence
@@ -760,38 +835,28 @@ impl WriterProxy {
         // writer still holds: `lost_changes_update` drops what the writer discarded, and
         // reporting 1 there would name a sequence number that no longer exists while claiming
         // nothing at all had arrived.
-        let Some((first_seq_num, _)) = self.changes_from_writer.first_key_value() else {
+        let first_recorded = self.changes_from_writer.first().map(|range| range.first_sn);
+        let first_announced = self.announced_range.map(|(first_sn, _)| first_sn);
+        let Some(first_seq_num) = first_recorded.into_iter().chain(first_announced).min() else {
             return SequenceNumber::new(0, 1);
         };
 
-        self.first_unsettled_from(*first_seq_num)
+        self.first_unsettled_from(first_seq_num)
     }
 
-    /// Whether the writer owes nothing more for `change`: it arrived whole, it was declared
-    /// irrelevant by a GAP, or the writer declared it removed. A change stamped `Received` on its
-    /// first fragment is not settled until the rest arrive.
-    fn is_settled(change: &ChangeFromWriter) -> bool {
-        match change.status {
-            ChangeFromWriterStatusKind::Received => {
-                !change.is_relevant
-                    || change.fragment_info.as_ref().map(|info| info.is_complete).unwrap_or(true)
-            }
-            ChangeFromWriterStatusKind::NotAvailable(NotAvailable::Removed) => true,
-            _ => false,
-        }
-    }
-
-    /// The first sequence number at or after `start` that is not settled. A sequence number the
-    /// ledger has no entry for is not settled either.
+    /// Returns the first sequence number from `start` that is not in a settled range of
+    /// `changes_from_writer`.
     fn first_unsettled_from(&self, start: SequenceNumber) -> SequenceNumber {
-        let mut next = start;
-        for (seq_num, change) in self.changes_from_writer.range(start..) {
-            if *seq_num != next || !Self::is_settled(change) {
-                return next;
+        let mut next_sn = start;
+
+        for range in self.changes_from_writer.iter_from(start) {
+            if range.first_sn > next_sn || !range.is_settled() {
+                break;
             }
-            next = seq_num.next();
+            next_sn = range.last_sn.next();
         }
-        next
+
+        next_sn
     }
 
     pub(crate) fn mark_frag_received(
@@ -800,32 +865,11 @@ impl WriterProxy {
         total_fragments: u32,
         received: impl IntoIterator<Item = u32>,
     ) {
-        if self.is_closed(seq_num) {
+        self.create_fragment_info_if_absent(seq_num, total_fragments);
+        let Some(info) = self.changes_from_writer.fragment_info_mut(seq_num) else {
             return;
-        }
-        let was_incomplete =
-            self.changes_from_writer.get(&seq_num).is_some_and(Self::is_incomplete_fragmented);
-        let change = self.changes_from_writer.entry(seq_num).or_insert_with(|| ChangeFromWriter {
-            sequence_number: seq_num,
-            status: ChangeFromWriterStatusKind::Received,
-            is_relevant: true,
-            fragment_info: Some(FragmentInfo {
-                total_fragments,
-                received_fragments: FragmentSet::new(),
-                is_complete: false,
-                last_nack: None,
-            }),
-            last_acknack: None,
-        });
-
-        // A HEARTBEAT or HEARTBEAT_FRAG may have created this change with no
-        // fragment_info, so ensure it exists before merging received fragments.
-        let info = change.fragment_info.get_or_insert_with(|| FragmentInfo {
-            total_fragments,
-            received_fragments: FragmentSet::new(),
-            is_complete: false,
-            last_nack: None,
-        });
+        };
+        let was_incomplete = !info.is_complete;
 
         // Only a DATA_FRAG carries the sample's true total, so it may lower one a HEARTBEAT_FRAG
         // seeded -- and fragments above the new total go with it, or the count never settles.
@@ -853,11 +897,7 @@ impl WriterProxy {
     /// gone, so the ledger must go back to reporting nothing received, or the reader would only
     /// re-ask for the fragments it happened to see before the buffer was lost.
     pub(crate) fn forget_fragments(&mut self, seq_num: SequenceNumber) {
-        if let Some(info) = self
-            .changes_from_writer
-            .get_mut(&seq_num)
-            .and_then(|change| change.fragment_info.as_mut())
-        {
+        if let Some(info) = self.changes_from_writer.fragment_info_mut(seq_num) {
             info.received_fragments.clear();
             if info.is_complete {
                 self.incomplete_fragmented += 1;
@@ -880,6 +920,8 @@ pub(crate) enum ChangeFromWriterStatusKind {
     Unknown,
     Missing,
     Received,
+    /// Declared irrelevant by a GAP.
+    Irrelevant,
     NotAvailable(NotAvailable),
 }
 
@@ -891,17 +933,6 @@ pub(crate) enum NotAvailable {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChangeFromWriter {
-    pub(crate) sequence_number: SequenceNumber,
-    pub(crate) status: ChangeFromWriterStatusKind,
-    pub(crate) is_relevant: bool,
-    pub(crate) fragment_info: Option<FragmentInfo>,
-    /// When an ACKNACK last asked for this sample as wholly lost, so one riding every NACK_FRAG
-    /// round does not ask the writer for a whole resend that is already on the wire.
-    pub(crate) last_acknack: Option<Instant>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FragmentInfo {
     pub(crate) total_fragments: u32,
     pub(crate) received_fragments: FragmentSet,
@@ -909,6 +940,17 @@ pub(crate) struct FragmentInfo {
     /// When a NACK_FRAG last asked for this sample and how many fragments it held then. Asked
     /// again only once that count moved (the repair landed) or the retry delay passed.
     pub(crate) last_nack: Option<(Instant, usize)>,
+}
+
+impl FragmentInfo {
+    fn new(total_fragments: u32) -> Self {
+        Self {
+            total_fragments,
+            received_fragments: FragmentSet::new(),
+            is_complete: false,
+            last_nack: None,
+        }
+    }
 }
 
 /// Fragment numbers received for one sample, one bit each. The numbers are dense from 1, so a
@@ -988,6 +1030,152 @@ mod tests {
         )
     }
 
+    /// Processes a GAP for `start..end` with an empty `gap_list`.
+    fn gap_range(proxy: &mut WriterProxy, start: i64, end: i64) -> Vec<Arc<CacheChange>> {
+        proxy.process_gap(
+            SequenceNumber::from_i64(start),
+            &SequenceNumberSet::new_empty_with_base(SequenceNumber::from_i64(end)),
+        )
+    }
+
+    /// `(first_sn, last_sn)` of each `Irrelevant` range.
+    fn irrelevant_ranges(proxy: &WriterProxy) -> Vec<(i64, i64)> {
+        proxy
+            .changes_from_writer
+            .iter()
+            .filter(|range| range.status == ChangeFromWriterStatusKind::Irrelevant)
+            .map(|range| (range.first_sn.to_i64(), range.last_sn.to_i64()))
+            .collect()
+    }
+
+    #[test]
+    fn a_wide_gap_is_recorded_as_one_range() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        let end = (1i64 << 20) + 1;
+
+        gap_range(&mut proxy, 1, end);
+
+        assert_eq!(proxy.changes_from_writer.iter().count(), 1);
+        assert_eq!(irrelevant_ranges(&proxy), vec![(1, end - 1)]);
+        assert_eq!(proxy.expected_sn().to_i64(), end);
+        assert_eq!(proxy.calculate_bitmap_base().to_i64(), end);
+        assert_eq!(proxy.changes_from_writer_max().to_i64(), end - 1);
+    }
+
+    #[test]
+    fn a_gap_with_listed_numbers_stops_the_cursor_between_them() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        let listed = SequenceNumberSet::from_vec(
+            SequenceNumber::from_i64(1001),
+            vec![SequenceNumber::from_i64(1003), SequenceNumber::from_i64(1007)],
+        );
+
+        proxy.process_gap(SequenceNumber::from_i64(1), &listed);
+        let (base, missing) =
+            proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1007));
+
+        assert_eq!(proxy.expected_sn().to_i64(), 1001);
+        assert_eq!(base.to_i64(), 1001);
+        assert_eq!(
+            missing.iter().map(|sn| sn.to_i64()).collect::<Vec<_>>(),
+            vec![1001, 1002, 1004, 1005, 1006]
+        );
+    }
+
+    #[test]
+    fn ranges_that_overlap_or_touch_are_merged_and_separate_ones_are_not() {
+        let mut proxy = empty_writer_proxy();
+        for (first, last) in [(10, 19), (30, 39), (50, 59), (20, 24), (35, 44), (12, 14), (7, 6)] {
+            proxy.mark_change_range_irrelevant(
+                SequenceNumber::from_i64(first),
+                SequenceNumber::from_i64(last),
+            );
+        }
+        assert_eq!(irrelevant_ranges(&proxy), vec![(10, 24), (30, 44), (50, 59)]);
+
+        proxy.mark_change_range_irrelevant(
+            SequenceNumber::from_i64(5),
+            SequenceNumber::from_i64(49),
+        );
+        assert_eq!(irrelevant_ranges(&proxy), vec![(5, 59)]);
+    }
+
+    #[test]
+    fn a_heartbeat_keeps_only_the_part_of_a_range_the_writer_still_announces() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        gap_range(&mut proxy, 2, 5);
+        gap_range(&mut proxy, 7, 12);
+
+        proxy.process_heartbeat(SequenceNumber::from_i64(9), SequenceNumber::from_i64(12));
+
+        assert_eq!(irrelevant_ranges(&proxy), vec![(9, 11)]);
+        assert_eq!(proxy.calculate_bitmap_base().to_i64(), 12);
+    }
+
+    #[test]
+    fn the_cursor_crosses_received_changes_and_ranges_in_turn() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        for seq_num in [2, 5] {
+            proxy.mark_change_received(SequenceNumber::from_i64(seq_num), None);
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+        gap_range(&mut proxy, 3, 5);
+        gap_range(&mut proxy, 6, 9);
+        assert_eq!(proxy.expected_sn().to_i64(), 1);
+
+        let released = gap_range(&mut proxy, 1, 2);
+
+        assert_eq!(
+            released.iter().map(|c| c.sequence_number().to_i64()).collect::<Vec<_>>(),
+            vec![2, 5]
+        );
+        assert_eq!(proxy.expected_sn().to_i64(), 9);
+    }
+
+    #[test]
+    fn giving_up_a_hole_does_not_report_the_numbers_a_range_covers() {
+        let (mut proxy, lost) = counting_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        gap_range(&mut proxy, 3, 9);
+        for seq_num in 10..=13 {
+            proxy.add_buffered_change(buffered_change(seq_num));
+        }
+
+        proxy.give_up_oldest_hole_if_full(16);
+
+        // Samples 1, 2 and 9 are lost.
+        assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_heartbeat_range_too_wide_to_enumerate_lists_one_acknack_window() {
+        let mut proxy = empty_writer_proxy();
+
+        let (base, missing) =
+            proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1 << 20));
+
+        assert_eq!(base.to_i64(), 1);
+        assert_eq!(
+            missing.iter().map(|sn| sn.to_i64()).collect::<Vec<_>>(),
+            (1..=256).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_caps_how_many_losses_it_reports() {
+        let (mut proxy, lost) = counting_writer_proxy();
+        let last = 1i64 << 20;
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(last));
+
+        proxy.process_heartbeat(SequenceNumber::from_i64(last + 1), SequenceNumber::from_i64(last));
+
+        assert_eq!(lost.load(std::sync::atomic::Ordering::Relaxed), MAX_GIVE_UP_REPORTS as usize);
+    }
+
     /// GAP says the sequence number will never carry data, so it must not hold the base back --
     /// otherwise the reader re-requests it for as long as the writer keeps heartbeating.
     #[test]
@@ -995,8 +1183,8 @@ mod tests {
         let mut proxy = empty_writer_proxy();
         proxy.process_heartbeat(SequenceNumber::new(0, 1), SequenceNumber::new(0, 4));
 
-        proxy.irrelevant_change_set(SequenceNumber::new(0, 1));
-        proxy.irrelevant_change_set(SequenceNumber::new(0, 2));
+        proxy.mark_change_irrelevant(SequenceNumber::new(0, 1));
+        proxy.mark_change_irrelevant(SequenceNumber::new(0, 2));
         proxy.mark_change_received(SequenceNumber::new(0, 3), None);
 
         assert_eq!(proxy.calculate_bitmap_base(), SequenceNumber::new(0, 4));
@@ -1031,7 +1219,7 @@ mod tests {
     fn a_gapped_sequence_number_is_not_received() {
         let mut proxy = empty_writer_proxy();
         let sn = SequenceNumber::new(0, 1);
-        proxy.irrelevant_change_set(sn);
+        proxy.mark_change_irrelevant(sn);
         assert!(!proxy.has_received(sn));
     }
 
@@ -1052,7 +1240,11 @@ mod tests {
             "the base must not run past a sequence number the ledger can no longer vouch for"
         );
         assert!(proxy
-            .missing_changes_for_heartbeat(SequenceNumber::new(0, 1), SequenceNumber::new(0, 3))
+            .missing_changes_for_heartbeat(
+                proxy.calculate_bitmap_base(),
+                SequenceNumber::new(0, 1),
+                SequenceNumber::new(0, 3)
+            )
             .contains(&SequenceNumber::new(0, 2)));
     }
 
@@ -1086,7 +1278,7 @@ mod tests {
         proxy.mark_change_received(SequenceNumber::from_i64(2), None);
         proxy.add_buffered_change(buffered_change(2));
 
-        let released = proxy.process_gap(vec![one]);
+        let released = gap_range(&mut proxy, 1, 2);
 
         assert_eq!(
             released.iter().map(|c| c.sequence_number().to_i64()).collect::<Vec<_>>(),
@@ -1105,7 +1297,7 @@ mod tests {
         let mut proxy = empty_writer_proxy();
         let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
         proxy.set_expected_sn(one);
-        proxy.process_gap(vec![one]);
+        gap_range(&mut proxy, 1, 2);
 
         proxy.seed_fragment_total(one, 4);
 
@@ -1120,7 +1312,7 @@ mod tests {
         let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
         proxy.set_expected_sn(one);
         proxy.process_heartbeat(one, two);
-        proxy.process_gap(vec![two]);
+        gap_range(&mut proxy, 2, 3);
 
         assert!(!proxy.mark_change_received(two, None), "2 is closed");
         assert!(proxy.mark_change_received(one, None), "1 is still open");
@@ -1134,7 +1326,7 @@ mod tests {
         let (one, two) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2));
         proxy.set_expected_sn(one);
         proxy.process_heartbeat(one, two);
-        proxy.process_gap(vec![two]);
+        gap_range(&mut proxy, 2, 3);
 
         proxy.mark_frag_received(two, 4, [1, 2]);
         proxy.seed_fragment_total(two, 4);
@@ -1150,10 +1342,9 @@ mod tests {
     #[test]
     fn a_heartbeat_naming_the_hole_below_a_gapped_number_keeps_the_base_at_the_hole() {
         let mut proxy = empty_writer_proxy();
-        let (one, two, three) =
-            (SequenceNumber::from_i64(1), SequenceNumber::from_i64(2), SequenceNumber::from_i64(3));
+        let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
         proxy.set_expected_sn(one);
-        proxy.process_gap(vec![two]);
+        gap_range(&mut proxy, 2, 3);
 
         let (base, missing) = proxy.process_heartbeat(one, three);
 
@@ -1168,7 +1359,7 @@ mod tests {
         let mut proxy = empty_writer_proxy();
         let one = SequenceNumber::INIT;
         proxy.set_expected_sn(one);
-        proxy.process_gap(vec![one.next()]);
+        gap_range(&mut proxy, 2, 3);
 
         let (base, _) = proxy.process_heartbeat(one, SequenceNumber::ZERO);
 
@@ -1185,7 +1376,7 @@ mod tests {
         let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
         proxy.set_expected_sn(one);
         proxy.mark_frag_received(one, 4, [1]);
-        proxy.process_gap(vec![one]);
+        gap_range(&mut proxy, 1, 2);
         proxy.process_heartbeat(three, three);
         assert_eq!(proxy.calculate_bitmap_base(), three);
 
@@ -1203,7 +1394,7 @@ mod tests {
         let (one, three) = (SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
         proxy.set_expected_sn(one);
         proxy.mark_frag_received(one, 4, [1]);
-        proxy.process_gap(vec![one]);
+        gap_range(&mut proxy, 1, 2);
         proxy.process_heartbeat(three, three);
 
         proxy.seed_fragment_total(one, 4);
@@ -1342,7 +1533,8 @@ mod tests {
         assert_eq!(proxy.get_ascending_missing_fn_list(sn), vec![2, 3, 4]);
         // Still `Missing` by status, so the plain ACKNACK list names it and the writer would
         // resend it whole. This is why a wholly-lost request filters on `fragment_info` too.
-        assert_eq!(proxy.missing_changes_for_heartbeat(sn, sn), vec![sn]);
+        let bitmap_base = proxy.calculate_bitmap_base();
+        assert_eq!(proxy.missing_changes_for_heartbeat(bitmap_base, sn, sn), vec![sn]);
     }
 
     fn whole_missing(proxy: &mut WriterProxy, last: i64, now: Instant) -> Vec<i64> {
@@ -1381,7 +1573,7 @@ mod tests {
         let mut proxy = empty_writer_proxy();
         proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
         proxy.mark_change_received(SequenceNumber::from_i64(1), None);
-        proxy.irrelevant_change_set(SequenceNumber::from_i64(2));
+        proxy.mark_change_irrelevant(SequenceNumber::from_i64(2));
         assert_eq!(whole_missing(&mut proxy, 3, Instant::now()), vec![3]);
     }
 
@@ -1456,6 +1648,31 @@ mod tests {
     }
 
     #[test]
+    fn take_whole_missing_due_stops_at_the_end_of_the_acknack_bitmap() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(1000));
+
+        assert_eq!(whole_missing(&mut proxy, 1000, Instant::now()), (1..=256).collect::<Vec<_>>());
+        assert_eq!(proxy.changes_from_writer.iter().count(), 1);
+    }
+
+    #[test]
+    fn a_sample_received_after_a_request_leaves_the_request_time_of_the_others() {
+        let mut proxy = empty_writer_proxy();
+        proxy.process_heartbeat(SequenceNumber::from_i64(1), SequenceNumber::from_i64(3));
+        let now = Instant::now();
+        assert_eq!(whole_missing(&mut proxy, 3, now), vec![1, 2, 3]);
+
+        proxy.mark_change_received(SequenceNumber::from_i64(2), None);
+
+        assert_eq!(
+            whole_missing(&mut proxy, 3, now + Duration::from_millis(50)),
+            Vec::<i64>::new()
+        );
+        assert_eq!(whole_missing(&mut proxy, 3, now + Duration::from_millis(100)), vec![1, 3]);
+    }
+
+    #[test]
     fn fragment_set_counts_each_fragment_once_across_word_boundaries() {
         let mut set = FragmentSet::new();
         assert_eq!(set.len(), 0);
@@ -1483,8 +1700,8 @@ mod tests {
 
         let total = proxy
             .changes_from_writer
-            .get(&seq_num)
-            .and_then(|change| change.fragment_info.as_ref())
+            .get(seq_num)
+            .and_then(|range| range.fragment_info.as_ref())
             .map(|info| info.total_fragments);
         assert_eq!(total, Some(MAX_FRAGMENTS_PER_SAMPLE));
     }
@@ -1513,70 +1730,166 @@ mod tests {
         (proxy, lost)
     }
 
-    // ---- Reference copies of the ledger code before it stopped re-walking per HEARTBEAT. ----
-    // The randomized test below drives one proxy through these and another through the real
-    // methods and demands the same ledger after every step.
+    type Status = ChangeFromWriterStatusKind;
 
-    fn drop_changes_below_reference(proxy: &mut WriterProxy, first: SequenceNumber) {
-        proxy.expected_sn = max(proxy.expected_sn, first);
-        let keys: Vec<SequenceNumber> =
-            proxy.changes_from_writer.range(..first).map(|(k, _)| *k).collect();
-        for key in keys {
-            proxy.changes_from_writer.remove(&key);
-        }
+    /// Status and fragments of a writer's changes, kept per sequence number.
+    #[derive(Default)]
+    struct ReferenceLedger {
+        statuses: std::collections::BTreeMap<i64, Status>,
+        /// Total and received fragment numbers of each sequence number with a `fragment_info`.
+        fragments: std::collections::BTreeMap<i64, (u32, BTreeSet<u32>)>,
+        announced_range: Option<(i64, i64)>,
     }
 
-    fn process_heartbeat_reference(
-        proxy: &mut WriterProxy,
-        first: SequenceNumber,
-        last: SequenceNumber,
-    ) -> (SequenceNumber, Vec<SequenceNumber>) {
-        proxy.expected_sn = max(proxy.expected_sn, first);
-        for (_, change) in proxy.changes_from_writer.range(..first) {
-            if change.status == ChangeFromWriterStatusKind::Missing {
-                proxy.on_sample_lost();
+    impl ReferenceLedger {
+        fn status(&self, seq_num: i64) -> Status {
+            match (self.statuses.get(&seq_num), self.announced_range) {
+                (Some(status), _) => *status,
+                (None, Some((first, last))) if first <= seq_num && seq_num <= last => {
+                    Status::Missing
+                }
+                _ => Status::Unknown,
             }
         }
-        drop_changes_below_reference(proxy, first);
-        let first = max(first, proxy.expected_sn);
-        proxy.update_changes_for_heartbeat_range(first, last);
-        (proxy.calculate_bitmap_base(), proxy.missing_changes_for_heartbeat(first, last))
-    }
 
-    fn has_fragmented_changes_reference(
-        proxy: &WriterProxy,
-        first: SequenceNumber,
-        last: SequenceNumber,
-    ) -> bool {
-        last >= first
-            && proxy.changes_from_writer.range(first..=last).any(|(_, change)| {
-                change.fragment_info.as_ref().map(|info| !info.is_complete).unwrap_or(false)
-            })
-    }
-
-    fn give_up_reference(proxy: &mut WriterProxy, limit: usize) -> Vec<Arc<CacheChange>> {
-        if proxy.buffered_bytes < limit {
-            return Vec::new();
+        fn has_incomplete_fragments(&self, seq_num: i64) -> bool {
+            self.fragments
+                .get(&seq_num)
+                .is_some_and(|(total, received)| received.len() != *total as usize)
         }
-        let Some(first_buffered) = proxy.buffered_change.first().map(|c| c.sequence_number) else {
-            return Vec::new();
-        };
-        if proxy.expected_sn != SequenceNumber::UNKNOWN {
-            proxy.report_abandoned_samples(first_buffered);
+
+        fn is_settled(&self, seq_num: i64) -> bool {
+            match self.statuses.get(&seq_num) {
+                Some(Status::Received) => !self.has_incomplete_fragments(seq_num),
+                Some(Status::Irrelevant) => true,
+                _ => false,
+            }
         }
-        drop_changes_below_reference(proxy, first_buffered);
-        proxy.flush_buffered_changes()
+
+        fn count_status_between(&self, first: i64, last: i64, status: Status) -> usize {
+            (first..=last).filter(|seq_num| self.status(*seq_num) == status).count()
+        }
+
+        fn drop_below(&mut self, first: i64) {
+            self.statuses = self.statuses.split_off(&first);
+            self.fragments = self.fragments.split_off(&first);
+            self.announced_range = self
+                .announced_range
+                .map(|(first_announced, last_announced)| {
+                    (first_announced.max(first), last_announced)
+                })
+                .filter(|(first_announced, last_announced)| first_announced <= last_announced);
+        }
+
+        /// Applies a HEARTBEAT received while the cursor is at `expected`. Returns the number of
+        /// `Missing` sequence numbers it drops.
+        fn fold_heartbeat(&mut self, first: i64, last: i64, expected: i64) -> usize {
+            let lost_count = match self.announced_range {
+                Some((first_announced, last_announced)) => self.count_status_between(
+                    first_announced.max(expected),
+                    last_announced.min(first - 1),
+                    Status::Missing,
+                ),
+                None => 0,
+            };
+            self.drop_below(first);
+
+            let first = first.max(expected);
+            if first <= last {
+                self.announced_range = Some(match self.announced_range {
+                    Some((first_announced, last_announced)) => {
+                        (first_announced.min(first), last_announced.max(last))
+                    }
+                    None => (first, last),
+                });
+            }
+
+            lost_count
+        }
+
+        fn mark_received(&mut self, seq_num: i64) {
+            if self.status(seq_num) != Status::Irrelevant {
+                self.statuses.insert(seq_num, Status::Received);
+            }
+        }
+
+        fn create_fragments_if_absent(&mut self, seq_num: i64, total: u32) {
+            let status = self.status(seq_num);
+            if self.fragments.contains_key(&seq_num) || status == Status::Irrelevant {
+                return;
+            }
+
+            let status = if status == Status::Unknown { Status::Received } else { status };
+            self.statuses.insert(seq_num, status);
+            self.fragments.insert(seq_num, (total, BTreeSet::new()));
+        }
+
+        fn mark_frag_received(&mut self, seq_num: i64, total: u32, fragment: u32) {
+            self.create_fragments_if_absent(seq_num, total);
+            let Some((stored_total, received)) = self.fragments.get_mut(&seq_num) else {
+                return;
+            };
+
+            if *stored_total != total {
+                *stored_total = total;
+                received.retain(|fragment| *fragment <= total);
+            }
+            if (1..=total).contains(&fragment) {
+                received.insert(fragment);
+            }
+        }
+
+        fn forget_fragments(&mut self, seq_num: i64) {
+            if let Some((_, received)) = self.fragments.get_mut(&seq_num) {
+                received.clear();
+            }
+        }
+
+        fn mark_irrelevant(&mut self, seq_num: i64) {
+            self.statuses.insert(seq_num, Status::Irrelevant);
+            self.fragments.remove(&seq_num);
+        }
+
+        fn remove(&mut self, seq_num: i64) {
+            self.statuses.remove(&seq_num);
+            self.fragments.remove(&seq_num);
+        }
+
+        fn bitmap_base(&self) -> i64 {
+            let first_recorded = self.statuses.keys().next().copied();
+            let first_announced = self.announced_range.map(|(first, _)| first);
+            let Some(mut next) = first_recorded.into_iter().chain(first_announced).min() else {
+                return 1;
+            };
+
+            while self.is_settled(next) {
+                next += 1;
+            }
+            next
+        }
+
+        /// The sequence numbers in `first..=last` an ACKNACK requests.
+        fn missing(&self, first: i64, last: i64) -> Vec<i64> {
+            let last = last.min(self.bitmap_base() + ACKNACK_BITMAP_LAST_OFFSET);
+
+            (first..=last)
+                .filter(|seq_num| {
+                    matches!(self.statuses.get(seq_num), None | Some(Status::Missing))
+                })
+                .collect()
+        }
     }
 
-    /// The ledger the real methods keep must equal the one the reference copies keep, across
-    /// sliding, jumping, regressing and empty heartbeats mixed with every other ledger update.
+    /// Applies random operations to a `WriterProxy` and to a `ReferenceLedger`, and compares
+    /// both after each operation.
     #[test]
     fn ledger_matches_the_reference_across_random_operations() {
         use rand::{rngs::StdRng, Rng, SeedableRng};
         for seed in 0..8u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let (mut real, real_lost) = counting_writer_proxy();
-            let (mut reference, reference_lost) = counting_writer_proxy();
+            let mut reference = ReferenceLedger::default();
+            let mut reference_lost = 0usize;
             let sn = SequenceNumber::from_i64;
             let mut high = 1i64;
             for step in 0..2_000 {
@@ -1588,89 +1901,110 @@ mod tests {
                         let first = (high - rng.random_range(0..40)).max(1)
                             + if rng.random_bool(0.1) { rng.random_range(0..30) } else { 0 };
                         let last = if rng.random_bool(0.05) { first - 1 } else { high };
+                        let expected = real.expected_sn.to_i64();
                         let eff_first = real.fold_heartbeat(sn(first), sn(last));
-                        let (base, missing) =
-                            process_heartbeat_reference(&mut reference, sn(first), sn(last));
-                        assert_eq!(real.calculate_bitmap_base(), base, "{label}: base");
+                        reference_lost += reference.fold_heartbeat(first, last, expected);
+                        let bitmap_base = real.calculate_bitmap_base();
+                        assert_eq!(bitmap_base.to_i64(), reference.bitmap_base(), "{label}: base");
+                        let missing: Vec<i64> = real
+                            .missing_changes_for_heartbeat(bitmap_base, eff_first, sn(last))
+                            .iter()
+                            .map(|seq_num| seq_num.to_i64())
+                            .collect();
                         assert_eq!(
-                            real.missing_changes_for_heartbeat(eff_first, sn(last)),
                             missing,
+                            reference.missing(eff_first.to_i64(), last),
                             "{label}: missing"
                         );
                         assert_eq!(
                             real.has_fragmented_changes(sn(first), sn(last)),
-                            has_fragmented_changes_reference(&reference, sn(first), sn(last)),
+                            (first..=last).any(|n| reference.has_incomplete_fragments(n)),
                             "{label}: has_fragmented_changes"
                         );
                         // As the receive path does right after every heartbeat.
-                        let a: Vec<i64> = real
-                            .flush_buffered_changes()
-                            .iter()
-                            .map(|c| c.sequence_number.to_i64())
-                            .collect();
-                        let b: Vec<i64> = reference
-                            .flush_buffered_changes()
-                            .iter()
-                            .map(|c| c.sequence_number.to_i64())
-                            .collect();
-                        assert_eq!(a, b, "{label}: flush");
+                        real.flush_buffered_changes();
                     }
                     3 => {
-                        let n = sn(rng.random_range(1..=high + 2));
-                        real.mark_change_received(n, None);
-                        reference.mark_change_received(n, None);
+                        let n = rng.random_range(1..=high + 2);
+                        real.mark_change_received(sn(n), None);
+                        reference.mark_received(n);
                     }
                     4 => {
-                        let n = sn(rng.random_range(1..=high + 2));
+                        let n = rng.random_range(1..=high + 2);
                         let total = rng.random_range(1..6u32);
                         let fragment = rng.random_range(1..=total);
-                        real.mark_frag_received(n, total, [fragment]);
-                        reference.mark_frag_received(n, total, [fragment]);
+                        real.mark_frag_received(sn(n), total, [fragment]);
+                        reference.mark_frag_received(n, total, fragment);
                     }
                     5 => {
-                        let n = sn(rng.random_range(1..=high + 2));
+                        let n = rng.random_range(1..=high + 2);
                         let total = rng.random_range(1..6u32);
-                        real.seed_fragment_total(n, total);
-                        reference.seed_fragment_total(n, total);
+                        real.seed_fragment_total(sn(n), total);
+                        reference.create_fragments_if_absent(n, total);
                     }
                     6 => {
-                        let n = sn(rng.random_range(1..=high + 2));
-                        real.forget_fragments(n);
+                        let n = rng.random_range(1..=high + 2);
+                        real.forget_fragments(sn(n));
                         reference.forget_fragments(n);
                     }
                     7 => {
-                        let n = sn(rng.random_range(1..=high + 2));
-                        real.irrelevant_change_set(n);
-                        reference.irrelevant_change_set(n);
+                        let n = rng.random_range(1..=high + 2);
+                        real.mark_change_irrelevant(sn(n));
+                        reference.mark_irrelevant(n);
                     }
                     8 => {
                         // The receive path buffers only what is past the cursor.
                         let n = rng.random_range(1..=high + 2).max(real.expected_sn.to_i64() + 1);
                         real.add_buffered_change(buffered_change(n));
-                        reference.add_buffered_change(buffered_change(n));
                         let limit = rng.random_range(1..4) * 16;
-                        let a: Vec<i64> = real
-                            .give_up_oldest_hole_if_full(limit)
-                            .iter()
-                            .map(|c| c.sequence_number.to_i64())
-                            .collect();
-                        let b: Vec<i64> = give_up_reference(&mut reference, limit)
-                            .iter()
-                            .map(|c| c.sequence_number.to_i64())
-                            .collect();
-                        assert_eq!(a, b, "{label}: give up");
+                        let expected = real.expected_sn;
+                        let released = real.give_up_oldest_hole_if_full(limit);
+
+                        // A give-up releases the oldest buffered change and drops what is below it.
+                        if let Some(first_buffered) = released.first().map(|c| c.sequence_number) {
+                            let first_buffered = first_buffered.to_i64();
+                            if expected != SequenceNumber::UNKNOWN {
+                                let expected = expected.to_i64();
+                                let gapped = reference.count_status_between(
+                                    expected,
+                                    first_buffered - 1,
+                                    Status::Irrelevant,
+                                );
+                                let lost = (first_buffered - expected) as usize - gapped;
+                                reference_lost += lost.min(MAX_GIVE_UP_REPORTS as usize);
+                            }
+                            reference.drop_below(first_buffered);
+                        }
                     }
                     _ => {
-                        let n = sn(rng.random_range(1..=high + 2));
-                        real.remove_change_from_writer_by_sn(n);
-                        reference.remove_change_from_writer_by_sn(n);
+                        let n = rng.random_range(1..=high + 2);
+                        real.remove_change_from_writer_by_sn(sn(n));
+                        reference.remove(n);
                     }
                 }
-                assert_eq!(real.changes_from_writer, reference.changes_from_writer, "{label}");
-                assert_eq!(real.expected_sn, reference.expected_sn, "{label}: cursor");
+
+                for n in 1..=high + 3 {
+                    assert_eq!(
+                        real.get_change_from_writer_status_kind(sn(n)),
+                        reference.status(n),
+                        "{label}: status of {n}"
+                    );
+                    let real_fragments = real
+                        .changes_from_writer
+                        .get(sn(n))
+                        .and_then(|range| range.fragment_info.as_ref())
+                        .map(|info| {
+                            (info.total_fragments, info.received_fragments.len(), info.is_complete)
+                        });
+                    let reference_fragments =
+                        reference.fragments.get(&n).map(|(total, received)| {
+                            (*total, received.len(), !reference.has_incomplete_fragments(n))
+                        });
+                    assert_eq!(real_fragments, reference_fragments, "{label}: fragments of {n}");
+                }
                 assert_eq!(
                     real_lost.load(std::sync::atomic::Ordering::Relaxed),
-                    reference_lost.load(std::sync::atomic::Ordering::Relaxed),
+                    reference_lost,
                     "{label}: SAMPLE_LOST count"
                 );
                 assert_eq!(
@@ -1726,8 +2060,8 @@ mod tests {
         let (mut proxy, lost) = counting_writer_proxy();
         proxy.set_expected_sn(SequenceNumber::from_i64(1));
         proxy.mark_frag_received(SequenceNumber::from_i64(1), 4, [1]); // a loss: half received
-        proxy.irrelevant_change_set(SequenceNumber::from_i64(2)); // not a loss: gapped
-                                                                  // 3 is never heard of at all, which is still a loss.
+        proxy.mark_change_irrelevant(SequenceNumber::from_i64(2)); // not a loss: gapped
+                                                                   // 3 is never heard of at all, which is still a loss.
         for seq_num in 4..=7 {
             proxy.add_buffered_change(buffered_change(seq_num));
         }
@@ -1933,8 +2267,8 @@ mod tests {
     fn holds_fragment(proxy: &WriterProxy, seq_num: SequenceNumber, fragment: u32) -> bool {
         proxy
             .changes_from_writer
-            .get(&seq_num)
-            .and_then(|change| change.fragment_info.as_ref())
+            .get(seq_num)
+            .and_then(|range| range.fragment_info.as_ref())
             .is_some_and(|info| info.received_fragments.contains(&fragment))
     }
 
@@ -2054,7 +2388,9 @@ mod tests {
 
         // And the ACKNACK branch could not have recovered SN 1 anyway.
         assert!(
-            !proxy.missing_changes_for_heartbeat(sn1, sn2).contains(&sn1),
+            !proxy
+                .missing_changes_for_heartbeat(proxy.calculate_bitmap_base(), sn1, sn2)
+                .contains(&sn1),
             "SN 1 is marked Received once any fragment arrives, so an ACKNACK never lists it; \
              taking the ACKNACK branch here loses the sample outright"
         );

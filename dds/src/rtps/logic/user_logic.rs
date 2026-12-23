@@ -2286,7 +2286,10 @@ impl UserLogic {
         } else {
             let bitmap_base = writer_proxy.calculate_bitmap_base();
             let last_sn = writer_proxy.changes_from_writer_max();
-            (writer_proxy.missing_changes_for_heartbeat(bitmap_base, last_sn), bitmap_base)
+            let missing_changes =
+                writer_proxy.missing_changes_for_heartbeat(bitmap_base, bitmap_base, last_sn);
+
+            (missing_changes, bitmap_base)
         };
 
         if missing_changes.is_empty() && reply.final_flag && !reply.is_preemptive {
@@ -3483,8 +3486,11 @@ impl UnicastMessageProcessor for UserLogic {
                     // reader. A failed ACKNACK only costs one ACKNACK; the next heartbeat
                     // retries it.
                     let bitmap_base = writer_proxy.calculate_bitmap_base();
-                    let missing_changes =
-                        writer_proxy.missing_changes_for_heartbeat(ack_first_sn, heartbeat.last_sn);
+                    let missing_changes = writer_proxy.missing_changes_for_heartbeat(
+                        bitmap_base,
+                        ack_first_sn,
+                        heartbeat.last_sn,
+                    );
                     acknack_result = self.send_acknack_to_writer_proxy_inner(
                         writer_proxy,
                         stateful_reader,
@@ -4229,18 +4235,7 @@ impl UnicastMessageProcessor for UserLogic {
                     .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
                     .ok_or_else(|| RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, None))?;
 
-                // Collect irrelevant changes from GAP message
-                let capacity =
-                    (gap.gap_list.bitmap_base().to_i64() - gap.gap_start.to_i64()).max(0) as usize;
-                let mut irrelevant_changes = Vec::with_capacity(capacity);
-
-                for sn in gap.gap_start.to_i64()..gap.gap_list.bitmap_base().to_i64() {
-                    irrelevant_changes.push(SequenceNumber::from_i64(sn));
-                }
-
-                irrelevant_changes.extend(gap.gap_list.extract_numbers().iter());
-
-                let pending_delivery = writer_proxy.process_gap(irrelevant_changes);
+                let pending_delivery = writer_proxy.process_gap(gap.gap_start, &gap.gap_list);
 
                 drop(writer_proxies);
 
@@ -8016,8 +8011,35 @@ mod tests {
         logic.handle_gap_message(&Header::new(writer.prefix()), &gap).unwrap();
     }
 
+    fn gap_over(logic: &mut UserLogic, writer: Guid, start: i64, base: i64, members: &[i64]) {
+        let listed = SequenceNumberSet::from_vec(
+            SequenceNumber::from_i64(base),
+            members.iter().map(|member| SequenceNumber::from_i64(*member)).collect(),
+        );
+        let gap = Gap::new(
+            EntityId::UNKNOWN,
+            writer.entity_id(),
+            SequenceNumber::from_i64(start),
+            listed,
+            None,
+            None,
+        );
+        logic.handle_gap_message(&Header::new(writer.prefix()), &gap).unwrap();
+    }
+
     fn delivery_cursor(reader: &StatefulReader) -> SequenceNumber {
         reader.writer_proxies().lock().unwrap()[0].expected_sn()
+    }
+
+    #[test]
+    fn a_gap_range_too_wide_to_enumerate_moves_the_cursor_to_its_end() {
+        let (_participant, mut logic, reader, _, writer, _) =
+            two_readers_matched_to_one_fragmented_writer();
+        let range_end = (1i64 << 61) + 1;
+
+        gap_over(&mut logic, writer, 1, range_end, &[range_end + 1]);
+
+        assert_eq!(delivery_cursor(&reader), SequenceNumber::from_i64(range_end));
     }
 
     #[test]
