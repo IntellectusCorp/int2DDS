@@ -1427,6 +1427,7 @@ impl UnicastMessageProcessor for WlpLogic {
         rtps_header: &Header,
         _submessage_header: &SubmessageHeader,
         data: &Data,
+        _source_timestamp: Option<RtpsTime>,
         _message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         if data.writer_id == EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER {

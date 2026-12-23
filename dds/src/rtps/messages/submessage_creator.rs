@@ -37,6 +37,7 @@ impl SubmessageCreator {
                 info_ts_data.length(),
             ),
             body: SubmessageBody::InfoTimestamp(info_ts_data),
+            source_timestamp: None,
         }
     }
 
@@ -52,6 +53,7 @@ impl SubmessageCreator {
                 info_dst_data.length(),
             ),
             body: SubmessageBody::InfoDestination(info_dst_data),
+            source_timestamp: None,
         }
     }
 
@@ -92,6 +94,7 @@ impl SubmessageCreator {
                 heartbeat_data.octets_to_next_header(),
             ),
             body: SubmessageBody::Heartbeat(heartbeat_data),
+            source_timestamp: None,
         };
         Ok(heartbeat_submessage)
     }
@@ -138,6 +141,7 @@ impl SubmessageCreator {
                 acknack_data.octets_to_next_header(),
             ),
             body: SubmessageBody::AckNack(acknack_data),
+            source_timestamp: None,
         };
         Ok(acknack_submessage)
     }
@@ -179,6 +183,7 @@ impl SubmessageCreator {
                 gap_data.octets_to_next_header(),
             ),
             body: SubmessageBody::Gap(gap_data),
+            source_timestamp: None,
         };
         Ok(gap_submessage)
     }
@@ -216,6 +221,7 @@ impl SubmessageCreator {
                 gap_data.octets_to_next_header(),
             ),
             body: SubmessageBody::Gap(gap_data),
+            source_timestamp: None,
         };
         Ok(gap_submessage)
     }
@@ -245,6 +251,7 @@ impl SubmessageCreator {
                 nackfrag_data.octets_to_next_header(),
             ),
             body: SubmessageBody::NackFrag(nackfrag_data),
+            source_timestamp: None,
         };
 
         Ok(nackfrag_submessage)

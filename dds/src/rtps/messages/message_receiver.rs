@@ -59,8 +59,8 @@ use std::sync::Arc;
 pub enum TypedSubmessage<'a> {
     Heartbeat(&'a SubmessageHeader, &'a Heartbeat),
     AckNack(&'a SubmessageHeader, &'a AckNack),
-    Data(&'a SubmessageHeader, &'a Data<'static>),
-    DataFrag(&'a SubmessageHeader, &'a DataFrag<'static>),
+    Data(&'a SubmessageHeader, &'a Data<'static>, Option<RtpsTime>),
+    DataFrag(&'a SubmessageHeader, &'a DataFrag<'static>, Option<RtpsTime>),
     NackFrag(&'a SubmessageHeader, &'a NackFrag),
     HeartbeatFrag(&'a SubmessageHeader, &'a HeartbeatFrag),
     Gap(&'a SubmessageHeader, &'a Gap),
@@ -812,10 +812,18 @@ impl MessageReceiver {
                         submessages.push(TypedSubmessage::AckNack(&submessage.header, an));
                     }
                     SubmessageBody::Data(data) => {
-                        submessages.push(TypedSubmessage::Data(&submessage.header, data));
+                        submessages.push(TypedSubmessage::Data(
+                            &submessage.header,
+                            data,
+                            submessage.source_timestamp,
+                        ));
                     }
                     SubmessageBody::DataFrag(data_frag) => {
-                        submessages.push(TypedSubmessage::DataFrag(&submessage.header, data_frag));
+                        submessages.push(TypedSubmessage::DataFrag(
+                            &submessage.header,
+                            data_frag,
+                            submessage.source_timestamp,
+                        ));
                     }
                     SubmessageBody::NackFrag(nack_frag) => {
                         submessages.push(TypedSubmessage::NackFrag(&submessage.header, nack_frag));
