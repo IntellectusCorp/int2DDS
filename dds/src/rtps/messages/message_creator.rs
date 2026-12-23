@@ -347,7 +347,7 @@ mod tests {
             receiver.init(&Bytes::copy_from_slice(&send_buffer)).unwrap();
 
             receiver.parse_submessages().into_iter().find_map(|submessage| match submessage {
-                TypedSubmessage::DataFrag(_, data_frag) => Some(data_frag.inline_qos()),
+                TypedSubmessage::DataFrag(_, data_frag, _) => Some(data_frag.inline_qos()),
                 _ => None,
             })
         };
@@ -818,6 +818,7 @@ impl MessageCreator {
                 data.octets_to_next_header(),
             ),
             body: SubmessageBody::Data(data),
+            source_timestamp: None,
         }
     }
 
@@ -902,6 +903,7 @@ impl MessageCreator {
                 data_frag.octets_to_next_header(),
             ),
             body: SubmessageBody::DataFrag(data_frag),
+            source_timestamp: None,
         };
 
         rtps_message.add_submessage(data_frag_submessage);

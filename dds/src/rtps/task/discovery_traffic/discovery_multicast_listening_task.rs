@@ -136,7 +136,7 @@ impl DiscoveryMulticastListeningTask {
         // participant announcement and not a parse error.
         let carries_spdp_data = message_receiver.parse_submessages().into_iter().any(|submessage| {
             matches!(submessage,
-                crate::rtps::messages::message_receiver::TypedSubmessage::Data(_, data)
+                crate::rtps::messages::message_receiver::TypedSubmessage::Data(_, data, _)
                     if data.writer_id == crate::rtps::common::entity_id::EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
         });
         if !carries_spdp_data {

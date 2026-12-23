@@ -19,6 +19,7 @@ use crate::rtps::common::locator::Locator;
 use crate::rtps::common::parameters::ParameterList;
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
 use crate::rtps::common::sequence::SequenceNumber;
+use crate::rtps::common::time::RtpsTime;
 use crate::rtps::common::types::ChangeKind;
 use crate::rtps::common::types::DomainId;
 use crate::rtps::entities::endpoint::Endpoint;
@@ -3286,7 +3287,8 @@ impl UnicastMessageProcessor for UserLogic {
         rtps_header: &Header,
         _submessage_header: &SubmessageHeader,
         data: &Data,
-        message_receiver: &MessageReceiver,
+        source_timestamp: Option<RtpsTime>,
+        _message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data.writer_id);
 
@@ -3322,7 +3324,7 @@ impl UnicastMessageProcessor for UserLogic {
                 remote_writer_guid,
                 InstanceHandle::NIL,
                 data.writer_sn,
-                message_receiver.get_source_timestamp(),
+                source_timestamp,
             );
             // Every matched reader shares the one detached copy made above, so
             // fanning out costs a refcount bump per reader, not a payload copy.
@@ -3845,9 +3847,9 @@ impl UnicastMessageProcessor for UserLogic {
         &mut self,
         rtps_header: &Header,
         data_frag: &DataFrag,
-        message_receiver: &MessageReceiver,
+        source_timestamp: Option<RtpsTime>,
+        _message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
-        let source_timestamp = message_receiver.get_source_timestamp();
         let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data_frag.writer_id);
         let total_size = data_frag.sample_size;
 
@@ -3985,22 +3987,7 @@ impl UnicastMessageProcessor for UserLogic {
                 continue;
             };
             let assembled_inline_qos = buffer.inline_qos.take();
-            // Use timestamp from first fragment, fallback to current message
-            let assembled_timestamp = buffer.source_timestamp.or(source_timestamp);
-            if assembled_timestamp.is_none() {
-                // Nothing to stamp the change with. The buffer is already gone, so retract the
-                // ledger too and move on to the next reader rather than aborting the datagram --
-                // an interop peer that never sends INFO_TS would otherwise strand every reader
-                // this loop has not reached yet.
-                debug!(
-                    "[UserLogic] No source timestamp for assembled DataFrag sn={:?} reader={}; \
-                     retracting its ledger instead of delivering",
-                    data_frag.writer_sn,
-                    reader.guid()
-                );
-                Self::forget_reader_frag_ledger(reader, remote_writer_guid, data_frag.writer_sn);
-                continue;
-            }
+            let assembled_timestamp = buffer.source_timestamp;
 
             let mut ownership_strength = None;
             if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
@@ -6279,8 +6266,9 @@ mod tests {
     use crate::rtps::builtin::data::spdp_discovered_participant_data::SPDPDiscoveredParticipantData;
     use crate::rtps::common::entity_kind::EntityKind;
     use crate::rtps::common::types::{SubmessagePayload, TopicKind};
+    use crate::rtps::messages::submessage_creator::SubmessageCreator;
     use crate::rtps::messages::submessage_id::SubmessageId;
-    use crate::rtps::messages::submessages::info::InfoTimestamp;
+    use speedy::Writable;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     struct NullTransport;
@@ -6440,45 +6428,16 @@ mod tests {
 
         let rtps_header = Header::new(writer_guid.prefix());
         let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
-        let mut message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
-        let ts_header = SubmessageHeader::new(SubmessageId::INFO_TS, 0, 0);
-        message_receiver.from_timestamp(&ts_header, &InfoTimestamp::new(Utc::now()));
-
-        user_logic
-            .handle_datafrag_message(&rtps_header, &data_frag, &message_receiver)
-            .expect("handle_datafrag_message must not error");
-    }
-
-    /// Like `feed_fragment`, but the datagram carries no INFO_TS -- the interop case Finding 1
-    /// is about. Returns the result instead of asserting success, since bailing without
-    /// delivering is exactly the behavior under test.
-    #[allow(clippy::too_many_arguments)]
-    fn feed_fragment_without_timestamp(
-        user_logic: &mut UserLogic,
-        participant_prefix: GuidPrefix,
-        writer_guid: Guid,
-        sn: SequenceNumber,
-        reader_id: EntityId,
-        fragment_starting_num: u32,
-        fragments_in_submessage: u16,
-        payload: Vec<u8>,
-    ) -> RtpsResult<()> {
-        let mut data_frag = DataFrag::new(
-            reader_id,
-            writer_guid.entity_id(),
-            sn,
-            fragment_starting_num,
-            fragments_in_submessage,
-            FRAG_TEST_FRAGMENT_SIZE,
-            FRAG_TEST_SAMPLE_SIZE,
-        );
-        data_frag.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(payload)));
-
-        let rtps_header = Header::new(writer_guid.prefix());
-        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
         let message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
 
-        user_logic.handle_datafrag_message(&rtps_header, &data_frag, &message_receiver)
+        user_logic
+            .handle_datafrag_message(
+                &rtps_header,
+                &data_frag,
+                Some(RtpsTime::now()),
+                &message_receiver,
+            )
+            .expect("handle_datafrag_message must not error");
     }
 
     /// The payload of the whole four-fragment sample the tests below assemble.
@@ -6498,6 +6457,21 @@ mod tests {
             .expect("cache lock")
             .get_change(sn, writer_guid)
             .map(|c| c.data_value().to_vec())
+    }
+
+    fn held_source_seconds(
+        reader: &Arc<StatefulReader>,
+        writer_guid: Guid,
+        sn: SequenceNumber,
+    ) -> Option<u32> {
+        reader
+            .reader_cache()
+            .lock()
+            .expect("cache lock")
+            .get_change(sn, writer_guid)
+            .expect("the sample must be delivered")
+            .source_timestamp()
+            .map(|timestamp| timestamp.seconds())
     }
 
     /// The inline QoS the assembled sample at `sn` kept, if this reader holds it.
@@ -7033,43 +7007,20 @@ mod tests {
         );
     }
 
-    // --- Fragment reassembly: a bail between completion and delivery must not leave the ---
-    // --- ledger claiming the sample arrived                                             ---
-
     #[test]
-    fn a_reader_that_bails_on_a_missing_timestamp_does_not_end_up_with_a_complete_ledger() {
+    fn a_fragmented_sample_without_a_timestamp_is_delivered() {
         let (participant, mut user_logic, reader_a, _reader_b, writer_guid, sn) =
             two_readers_matched_to_one_fragmented_writer();
-        let prefix = participant.guid().prefix();
-        let reader_a_id = reader_a.guid().entity_id();
 
-        // No INFO_TS anywhere in this datagram, directed so reader A is the only one it
-        // completes for.
-        let result = feed_fragment_without_timestamp(
+        receive_datagram(
             &mut user_logic,
-            prefix,
+            participant.guid().prefix(),
             writer_guid,
-            sn,
-            reader_a_id,
-            1,
-            4,
-            whole_sample(),
+            &[whole_sample_data_frag_bytes(writer_guid, sn)],
         );
 
-        assert!(result.is_ok(), "a missing timestamp must not abort the datagram: {result:?}");
-        assert!(
-            held_sample(&reader_a, writer_guid, sn).is_none(),
-            "delivery must not have happened with no timestamp to stamp the change with"
-        );
-        assert!(
-            !ledger_reads_complete(&reader_a, writer_guid, sn),
-            "a bailed delivery must not leave the ledger claiming the sample was received"
-        );
-        assert_eq!(
-            ledger_missing(&reader_a, writer_guid, sn),
-            vec![1, 2, 3, 4],
-            "the reader must ask for the whole sample again"
-        );
+        assert_eq!(held_sample(&reader_a, writer_guid, sn), Some(whole_sample()));
+        assert_eq!(held_source_seconds(&reader_a, writer_guid, sn), None);
     }
 
     #[test]
@@ -7379,6 +7330,7 @@ mod tests {
                 .handle_datafrag_message(
                     &Header::new(writer_guid.prefix()),
                     &data_frag,
+                    None,
                     &message_receiver,
                 )
                 .expect("handle_datafrag_message must not error");
@@ -9071,12 +9023,16 @@ mod tests {
         let rtps_header = Header::new(writer_guid.prefix());
         let submessage_header = SubmessageHeader::new(SubmessageId::DATA, 0, 0);
         let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
-        let mut message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
-        let ts_header = SubmessageHeader::new(SubmessageId::INFO_TS, 0, 0);
-        message_receiver.from_timestamp(&ts_header, &InfoTimestamp::new(Utc::now()));
+        let message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
 
         user_logic
-            .handle_data_message(&rtps_header, &submessage_header, &data, &message_receiver)
+            .handle_data_message(
+                &rtps_header,
+                &submessage_header,
+                &data,
+                Some(RtpsTime::now()),
+                &message_receiver,
+            )
             .expect("handle_data_message must not error");
     }
 
@@ -9259,5 +9215,120 @@ mod tests {
         }
 
         assert_eq!(stored_group_seq_nums(&reader), vec![1]);
+    }
+
+    fn info_ts_bytes(seconds: i64) -> Vec<u8> {
+        let timestamp = DateTime::from_timestamp(seconds, 0).unwrap();
+        SubmessageCreator::create_info_ts_submessage(timestamp).write_to_vec().unwrap()
+    }
+
+    fn info_src_bytes(source_prefix: GuidPrefix) -> Vec<u8> {
+        let mut bytes = vec![0x0c, 0x01, 20, 0, 0, 0, 0, 0, 2, 3, 0, 0];
+        bytes.extend_from_slice(&source_prefix);
+        bytes
+    }
+
+    fn submessage_bytes(id: SubmessageId, flags: u8, body: Vec<u8>) -> Vec<u8> {
+        let mut bytes = SubmessageHeader::new(id, flags, body.len() as u16).write_to_vec().unwrap();
+        bytes.extend(body);
+        bytes
+    }
+
+    fn data_bytes(writer_guid: Guid, sn: SequenceNumber) -> Vec<u8> {
+        let mut data = Data::new(EntityId::UNKNOWN, writer_guid.entity_id(), sn);
+        data.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(vec![0u8; 4])));
+        submessage_bytes(SubmessageId::DATA, 0x05, data.write_to_vec().unwrap())
+    }
+
+    fn whole_sample_data_frag_bytes(writer_guid: Guid, sn: SequenceNumber) -> Vec<u8> {
+        let mut data_frag = DataFrag::new(
+            EntityId::UNKNOWN,
+            writer_guid.entity_id(),
+            sn,
+            1,
+            4,
+            FRAG_TEST_FRAGMENT_SIZE,
+            FRAG_TEST_SAMPLE_SIZE,
+        );
+        data_frag.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(whole_sample())));
+        submessage_bytes(SubmessageId::DATA_FRAG, 0x01, data_frag.write_to_vec().unwrap())
+    }
+
+    fn receive_datagram(
+        user_logic: &mut UserLogic,
+        participant_prefix: GuidPrefix,
+        writer_guid: Guid,
+        submessages: &[Vec<u8>],
+    ) {
+        let mut datagram = Header::new(writer_guid.prefix()).write_to_vec().unwrap();
+        datagram.extend(submessages.concat());
+
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut message_receiver = MessageReceiver::new(participant_prefix, &from_addr);
+        message_receiver.init(&bytes::Bytes::from(datagram)).expect("the datagram parses");
+        user_logic.handle_rtps_message(message_receiver).expect("the datagram is handled");
+    }
+
+    #[test]
+    fn each_data_keeps_the_timestamp_that_precedes_it() {
+        let (participant, mut user_logic, reader, _reader_b, writer_guid, first_sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let second_sn = SequenceNumber::new(0, 2);
+
+        receive_datagram(
+            &mut user_logic,
+            participant.guid().prefix(),
+            writer_guid,
+            &[
+                info_ts_bytes(1_000_000),
+                data_bytes(writer_guid, first_sn),
+                info_ts_bytes(1_000_060),
+                data_bytes(writer_guid, second_sn),
+            ],
+        );
+
+        assert_eq!(held_source_seconds(&reader, writer_guid, first_sn), Some(1_000_000));
+        assert_eq!(held_source_seconds(&reader, writer_guid, second_sn), Some(1_000_060));
+    }
+
+    #[test]
+    fn each_data_frag_keeps_the_timestamp_that_precedes_it() {
+        let (participant, mut user_logic, reader, _reader_b, writer_guid, first_sn) =
+            two_readers_matched_to_one_fragmented_writer();
+        let second_sn = SequenceNumber::new(0, 2);
+
+        receive_datagram(
+            &mut user_logic,
+            participant.guid().prefix(),
+            writer_guid,
+            &[
+                info_ts_bytes(1_000_000),
+                whole_sample_data_frag_bytes(writer_guid, first_sn),
+                info_ts_bytes(1_000_060),
+                whole_sample_data_frag_bytes(writer_guid, second_sn),
+            ],
+        );
+
+        assert_eq!(held_source_seconds(&reader, writer_guid, first_sn), Some(1_000_000));
+        assert_eq!(held_source_seconds(&reader, writer_guid, second_sn), Some(1_000_060));
+    }
+
+    #[test]
+    fn an_info_src_leaves_the_timestamp_of_the_data_before_it_alone() {
+        let (participant, mut user_logic, reader, _reader_b, writer_guid, sn) =
+            two_readers_matched_to_one_fragmented_writer();
+
+        receive_datagram(
+            &mut user_logic,
+            participant.guid().prefix(),
+            writer_guid,
+            &[
+                info_ts_bytes(1_000_000),
+                data_bytes(writer_guid, sn),
+                info_src_bytes(writer_guid.prefix()),
+            ],
+        );
+
+        assert_eq!(held_source_seconds(&reader, writer_guid, sn), Some(1_000_000));
     }
 }
