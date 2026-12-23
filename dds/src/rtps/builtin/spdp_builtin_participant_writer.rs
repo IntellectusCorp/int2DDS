@@ -16,7 +16,7 @@ use crate::common::builtin::topic::publication_builtin_topic_data::PublicationBu
 use crate::common::builtin::topic::subscription_builtin_topic_data::SubscriptionBuiltinTopicData;
 use crate::infrastructure::qos_policy::LivelinessQosPolicy;
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
-use crate::rtps::entities::history::writer_history::WriterHistoryCache;
+use crate::rtps::entities::history::writer_history::{RemovalHook, WriterHistoryCache};
 use crate::{
     common::instance_handle::InstanceHandle,
     core::time::Duration as DcpsDuration,
@@ -56,7 +56,6 @@ pub(crate) struct SPDPbuiltinParticipantWriter {
     last_change_sequence_number: Arc<Mutex<SequenceNumber>>,
     heartbeat_period: RtpsDuration,
     data_max_size_serialized: i32,
-    max_message_size: usize,
     reader_locators: Arc<Mutex<Vec<ReaderLocator>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>,
     in_flight_callbacks: AtomicUsize,
@@ -91,11 +90,11 @@ impl SPDPbuiltinParticipantWriter {
             last_change_sequence_number: Arc::new(Mutex::new(SequenceNumber::new(0, 0))), // Assuming SequenceNumber has a new method
             heartbeat_period,
             data_max_size_serialized,
-            max_message_size: crate::common::env::get_max_message_size(),
             reader_locators: Arc::new(Mutex::new(Vec::new())),
             writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
                 std::sync::Weak::new(),
                 endpoint_id,
+                RemovalHook::None,
             ))),
             in_flight_callbacks: AtomicUsize::new(0),
         }
@@ -240,9 +239,6 @@ impl Writer for SPDPbuiltinParticipantWriter {
 
     fn data_max_size_serialized(&self) -> i32 {
         self.data_max_size_serialized
-    }
-    fn max_message_size(&self) -> usize {
-        self.max_message_size
     }
     fn heartbeat_period(&self) -> RtpsDuration {
         self.heartbeat_period

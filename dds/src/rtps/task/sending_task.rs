@@ -222,16 +222,6 @@ impl SendingTask {
                 }])?;
                 Ok(())
             }
-
-            MessageType::OnUserCacheChangeRemoval(is_writer, sequence_number, entity_id) => {
-                if is_writer {
-                    user_logic.on_writer_cache_change_removal(entity_id, sequence_number)?;
-                } else {
-                    // user_logic
-                    //     .on_reader_cache_change_removal(entity_id, sequence_number);
-                }
-                Ok(())
-            }
         }
     }
 

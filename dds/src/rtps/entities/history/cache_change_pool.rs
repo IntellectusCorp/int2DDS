@@ -74,6 +74,56 @@ impl CacheChangePool {
     }
 }
 
+/// Pool of unique `Arc<CacheChange>` (strong 1, weak 0). Hands out the pointer
+/// so the Arc block is reused instead of malloc'd per sample.
+#[derive(Debug)]
+pub(crate) struct ArcChangePool {
+    idle_changes: Vec<Arc<CacheChange>>,
+    cap: usize, // upper bound on retained changes;
+}
+
+impl ArcChangePool {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self { idle_changes: Vec::new(), cap: usize::MAX }
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let mut idle_changes = Vec::with_capacity(capacity);
+        for _ in 0..capacity {
+            idle_changes.push(Arc::new(CacheChange::empty()));
+        }
+        Self { idle_changes, cap: capacity }
+    }
+
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+
+    pub(crate) fn acquire(&mut self) -> Arc<CacheChange> {
+        self.idle_changes.pop().unwrap_or_else(|| Arc::new(CacheChange::empty()))
+    }
+
+    pub(crate) fn try_release(&mut self, mut evicted: Arc<CacheChange>) {
+        if self.idle_changes.len() < self.cap && Arc::get_mut(&mut evicted).is_some() {
+            self.idle_changes.push(evicted);
+        }
+    }
+}
+
+/// Mutable access to a change just taken from `ArcChangePool::acquire`, without the
+/// `Arc::get_mut` uniqueness check (one atomic CAS).
+///
+/// # Safety
+/// `change` must come straight from `ArcChangePool::acquire` and must not have been
+/// cloned or downgraded since (strong 1, weak 0).
+pub(crate) unsafe fn acquired_mut(change: &mut Arc<CacheChange>) -> &mut CacheChange {
+    debug_assert!(Arc::strong_count(change) == 1 && Arc::weak_count(change) == 0);
+    // SAFETY: the caller guarantees no other Arc or Weak points at this change, and
+    // `Arc::as_ptr` keeps write provenance (std alloc/src/sync.rs `as_ptr`).
+    unsafe { &mut *(Arc::as_ptr(change) as *mut CacheChange) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +143,51 @@ mod tests {
         pool.release(CacheChange::empty());
         pool.release(CacheChange::empty());
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn arc_pool_reacquire_returns_same_arc_block() {
+        let mut pool = ArcChangePool::new();
+        pool.set_cap(1);
+
+        let change = pool.acquire();
+        let ptr = Arc::as_ptr(&change);
+        pool.try_release(change);
+
+        // The block released last comes back instead of a fresh allocation.
+        assert_eq!(Arc::as_ptr(&pool.acquire()), ptr);
+    }
+
+    #[test]
+    fn arc_pool_release_beyond_cap_drops_excess() {
+        let mut pool = ArcChangePool::new();
+        pool.set_cap(2);
+
+        let changes: Vec<_> = (0..3).map(|_| pool.acquire()).collect();
+        for change in changes {
+            pool.try_release(change);
+        }
+
+        assert_eq!(pool.idle_changes.len(), 2);
+    }
+
+    #[test]
+    fn arc_pool_keeps_nothing_still_shared() {
+        let mut pool = ArcChangePool::new();
+        pool.set_cap(1);
+
+        // Another holder (e.g. the DCPS instance map) still has the change.
+        let change = pool.acquire();
+        let other_holder = Arc::clone(&change);
+        pool.try_release(change);
+        assert_eq!(pool.idle_changes.len(), 0);
+
+        // A weak reference also blocks reuse.
+        let change = pool.acquire();
+        let weak = Arc::downgrade(&change);
+        pool.try_release(change);
+        assert_eq!(pool.idle_changes.len(), 0);
+
+        drop((other_holder, weak));
     }
 }

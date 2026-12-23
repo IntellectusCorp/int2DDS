@@ -5,7 +5,7 @@ use crate::utils::notify::{callback_handle, notify_user};
 use std::{
     fmt::Debug,
     sync::{
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock, Weak,
     },
     thread,
@@ -46,8 +46,9 @@ use crate::{
             endpoint::Endpoint,
             entity::Entity,
             history::{
-                cache_change::CacheChange, history_cache::HistoryCache as _,
-                writer_history::WriterHistoryCache,
+                cache_change::CacheChange,
+                history_cache::HistoryCache as _,
+                writer_history::{RemovalHook, WriterHistoryCache},
             },
         },
         messages::submessages::{gap, heartbeat},
@@ -71,10 +72,10 @@ pub(crate) struct StatefulWriter {
     last_change_sequence_number: Arc<Mutex<SequenceNumber>>,
     periodic_heartbeat_timer_id: TimerId,
     data_max_size_serialized: i32,
-    max_message_size: usize,
     matched_readers: Arc<Mutex<Vec<ReaderProxy>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>,
-    heartbeat_count: Arc<Mutex<u32>>,
+    // Each HEARTBEAT takes its count with one fetch_add, so concurrent senders never repeat a count.
+    heartbeat_count: AtomicU32,
     #[allow(clippy::type_complexity)]
     callback:
         Arc<Mutex<Option<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>>>>,
@@ -118,6 +119,14 @@ impl StatefulWriter {
             *publication_builtin_topic_data.writer_reliability_extension();
         let is_group_access_scope = publication_builtin_topic_data.presentation().access_scope
             == PresentationQosAccessScopeKind::Group;
+        let matched_readers = Arc::new(Mutex::new(Vec::new()));
+        // Only user writers track repair requests that a removed change must leave; built-in
+        // writers never had this cleanup and their removal paths were not reviewed for it.
+        let removal_hook = if endpoint_id.entity_kind().is_user_defined() {
+            RemovalHook::ReaderProxies(Arc::downgrade(&matched_readers))
+        } else {
+            RemovalHook::None
+        };
 
         Self {
             guid,
@@ -129,10 +138,13 @@ impl StatefulWriter {
             last_change_sequence_number: Arc::new(Mutex::new(SequenceNumber::new(0, 0))),
             periodic_heartbeat_timer_id: TimerId::PeriodicHeartbeat { entity_id: guid.entity_id() },
             data_max_size_serialized,
-            max_message_size: crate::common::env::get_max_message_size(),
-            matched_readers: Arc::new(Mutex::new(Vec::new())),
-            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(participant, endpoint_id))),
-            heartbeat_count: Arc::new(Mutex::new(1)),
+            matched_readers,
+            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
+                participant,
+                endpoint_id,
+                removal_hook,
+            ))),
+            heartbeat_count: AtomicU32::new(1),
             callback: Arc::new(Mutex::new(callback)),
             all_acked_callback: Arc::new(Mutex::new(None)),
             all_acked_callback_set: Arc::new(AtomicBool::new(false)),
@@ -433,25 +445,16 @@ impl StatefulWriter {
         }
     }
 
-    pub(crate) fn increase_heartbeat_count(&self) {
-        match self.heartbeat_count.lock() {
-            Ok(mut heartbeat_count) => {
-                *heartbeat_count = heartbeat_count.wrapping_add(1);
-            }
-            Err(e) => {
-                error!("Failed to acquire heartbeat_count lock: {}", e);
-            }
-        }
+    /// The count for the HEARTBEAT about to be built. One `fetch_add` both reads and advances
+    /// it, so two senders never put the same count on the wire. Wraps from `u32::MAX` to 0,
+    /// which receivers accept as an increase.
+    pub(crate) fn next_heartbeat_count(&self) -> u32 {
+        self.heartbeat_count.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub(crate) fn heartbeat_count(&self) -> u32 {
-        match self.heartbeat_count.lock() {
-            Ok(heartbeat_count) => *heartbeat_count,
-            Err(e) => {
-                error!("Failed to acquire heartbeat_count lock: {}", e);
-                0
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn set_heartbeat_count_for_test(&self, count: u32) {
+        self.heartbeat_count.store(count, Ordering::Relaxed);
     }
 
     /// Check if all readers have acked the latest change
@@ -756,7 +759,7 @@ impl Writer for StatefulWriter {
             }
         };
 
-        let max_message_size = self.max_message_size;
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             // Create fragmented cache change for large payload
@@ -803,7 +806,7 @@ impl Writer for StatefulWriter {
 
         let data = data_fn(self.guid, last_change_sequence_number);
 
-        let max_message_size = self.max_message_size;
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             CacheChange::create_fragmented(
@@ -830,10 +833,6 @@ impl Writer for StatefulWriter {
 
     fn data_max_size_serialized(&self) -> i32 {
         self.data_max_size_serialized
-    }
-
-    fn max_message_size(&self) -> usize {
-        self.max_message_size
     }
 
     fn heartbeat_period(&self) -> RtpsDuration {
@@ -1079,6 +1078,64 @@ mod tests {
         topic::qos::TopicQos,
     };
     use std::thread;
+
+    fn heartbeat_test_writer() -> StatefulWriter {
+        let id = EntityId::new([0, 0, 2], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        StatefulWriter::new(
+            Guid::new([0; 12], id),
+            vec![],
+            vec![],
+            ReliabilityQosPolicyKind::Reliable,
+            TopicKind::NoKey,
+            id,
+            65000,
+            None,
+            PublicationBuiltinTopicData::default(),
+            Weak::new(),
+        )
+    }
+
+    #[test]
+    fn heartbeat_count_starts_at_one_and_increments() {
+        let writer = heartbeat_test_writer();
+        assert_eq!(writer.next_heartbeat_count(), 1, "the first HEARTBEAT carries count 1");
+        assert_eq!(writer.next_heartbeat_count(), 2);
+        assert_eq!(writer.next_heartbeat_count(), 3);
+    }
+
+    #[test]
+    fn heartbeat_count_wraps_at_u32_max() {
+        let writer = heartbeat_test_writer();
+        writer.set_heartbeat_count_for_test(u32::MAX);
+        assert_eq!(writer.next_heartbeat_count(), u32::MAX);
+        assert_eq!(writer.next_heartbeat_count(), 0);
+        // The receiver treats the wrapped count as newer than u32::MAX.
+        let now = std::time::Instant::now();
+        assert!(crate::rtps::common::count_filter::should_accept_count(
+            "test",
+            0,
+            Some(u32::MAX),
+            None,
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn next_heartbeat_count_is_unique_under_contention() {
+        let writer = Arc::new(heartbeat_test_writer());
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let writer = writer.clone();
+                thread::spawn(move || {
+                    (0..10_000).map(|_| writer.next_heartbeat_count()).collect::<Vec<u32>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<u32> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_unstable();
+        assert_eq!(all, (1..=80_000).collect::<Vec<u32>>(), "every count handed out once");
+    }
 
     #[test]
     fn test_wait_for_all_acked_success() {

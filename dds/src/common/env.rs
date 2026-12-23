@@ -4,6 +4,8 @@
 //! int2DDS behavior, including transport type, logging, network interface
 //! selection, and performance monitoring features.
 
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
 use crate::{
     common::log::{setting_log, LogLevel, LogType},
     core::types::DomainId,
@@ -427,13 +429,108 @@ pub fn get_max_message_size_override() -> Option<i32> {
 pub fn set_max_message_size(size: i32) {
     log::info!("Environment variable set: INT2DDS_MAX_MESSAGE_SIZE = {}", size);
     unsafe { std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", size.to_string()) };
+    MAX_MSG_CACHE.store(resolve_max_message_size(Some(size)), Ordering::Relaxed);
 }
 
 // Resolve INT2DDS_MAX_MESSAGE_SIZE to a concrete size, clamped to 1..=65000, default 65000.
 pub fn get_max_message_size() -> usize {
-    get_max_message_size_override().filter(|&size| (1..=65000).contains(&size)).unwrap_or(65000)
-        as usize
+    resolve_max_message_size(get_max_message_size_override())
 }
+
+fn resolve_max_message_size(size: Option<i32>) -> usize {
+    size.filter(|&size| (1..=65000).contains(&size)).unwrap_or(65000) as usize
+}
+
+// The send path reads INT2DDS_MAX_MESSAGE_SIZE, INT2DDS_ENABLE_SEND_WINDOW and
+// INT2DDS_SEND_CREDIT_BACKSTOP_MS on every write. Reading the process environment each time
+// takes the std env lock, scans the environment and allocates the value, so the send path reads
+// these caches instead. Each resolves from the environment on first use and the `set_*` helpers
+// refresh it, so a value set through them still applies to the next sample written. A value
+// written straight into the process environment after the first send is not picked up.
+const UNRESOLVED_USIZE: usize = usize::MAX;
+const UNRESOLVED_U8: u8 = u8::MAX;
+const UNRESOLVED_U64: u64 = u64::MAX;
+// Backstop cache value for "no valid override": callers fall back to the default backstop.
+const BACKSTOP_NONE: u64 = u64::MAX - 1;
+
+static MAX_MSG_CACHE: AtomicUsize = AtomicUsize::new(UNRESOLVED_USIZE);
+static SEND_WINDOW_CACHE: AtomicU8 = AtomicU8::new(UNRESOLVED_U8);
+static BACKSTOP_CACHE: AtomicU64 = AtomicU64::new(UNRESOLVED_U64);
+
+// Each reader returns the cached value, resolving it from the environment on first use. The
+// compare_exchange keeps a value a setter stored meanwhile instead of overwriting it with what
+// was read from the environment.
+
+/// INT2DDS_MAX_MESSAGE_SIZE for the send path: same resolution as [`get_max_message_size`].
+pub(crate) fn send_max_message_size() -> usize {
+    let cached = MAX_MSG_CACHE.load(Ordering::Relaxed);
+    if cached != UNRESOLVED_USIZE {
+        return cached;
+    }
+    let resolved = get_max_message_size();
+    match MAX_MSG_CACHE.compare_exchange(
+        UNRESOLVED_USIZE,
+        resolved,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => resolved,
+        Err(current) => current,
+    }
+}
+
+/// INT2DDS_ENABLE_SEND_WINDOW for the send path: same resolution as [`get_enable_send_window`].
+pub(crate) fn send_window_enabled() -> bool {
+    let cached = SEND_WINDOW_CACHE.load(Ordering::Relaxed);
+    if cached != UNRESOLVED_U8 {
+        return cached == 1;
+    }
+    let resolved = u8::from(get_enable_send_window());
+    match SEND_WINDOW_CACHE.compare_exchange(
+        UNRESOLVED_U8,
+        resolved,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => resolved == 1,
+        Err(current) => current == 1,
+    }
+}
+
+/// INT2DDS_SEND_CREDIT_BACKSTOP_MS for the send path: same resolution as
+/// [`get_send_credit_backstop_ms_override`].
+pub(crate) fn send_credit_backstop_ms() -> Option<u32> {
+    let mut encoded = BACKSTOP_CACHE.load(Ordering::Relaxed);
+    if encoded == UNRESOLVED_U64 {
+        let resolved = encode_backstop(get_send_credit_backstop_ms_override());
+        encoded = match BACKSTOP_CACHE.compare_exchange(
+            UNRESOLVED_U64,
+            resolved,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => resolved,
+            Err(current) => current,
+        };
+    }
+    (encoded != BACKSTOP_NONE).then_some(encoded as u32)
+}
+
+fn encode_backstop(ms: Option<u32>) -> u64 {
+    ms.map_or(BACKSTOP_NONE, u64::from)
+}
+
+/// Forget the cached send-path values so the next read resolves from the environment again.
+#[cfg(test)]
+pub(crate) fn reset_send_env_cache() {
+    MAX_MSG_CACHE.store(UNRESOLVED_USIZE, Ordering::Relaxed);
+    SEND_WINDOW_CACHE.store(UNRESOLVED_U8, Ordering::Relaxed);
+    BACKSTOP_CACHE.store(UNRESOLVED_U64, Ordering::Relaxed);
+}
+
+/// Serializes the tests that change process environment variables read by the send path.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Read the disable_piggyback_heartbeat QoS default from
 // `INT2DDS_DISABLE_PIGGYBACK_HEARTBEAT_DEFAULT`.
@@ -616,6 +713,7 @@ pub fn get_send_credit_backstop_ms_override() -> Option<u32> {
 pub fn set_send_credit_backstop_ms(ms: u32) {
     log::info!("Environment variable set: INT2DDS_SEND_CREDIT_BACKSTOP_MS = {}", ms);
     unsafe { std::env::set_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS", ms.to_string()) };
+    BACKSTOP_CACHE.store(encode_backstop(Some(ms)), Ordering::Relaxed);
 }
 
 // Read the send-window gate from `INT2DDS_ENABLE_SEND_WINDOW`. Off, a writer puts every fragment
@@ -628,6 +726,7 @@ pub fn get_enable_send_window() -> bool {
 pub fn set_enable_send_window(is_enabled: bool) {
     log::info!("Environment variable set: INT2DDS_ENABLE_SEND_WINDOW = {}", is_enabled);
     unsafe { std::env::set_var("INT2DDS_ENABLE_SEND_WINDOW", is_enabled.to_string()) };
+    SEND_WINDOW_CACHE.store(u8::from(is_enabled), Ordering::Relaxed);
 }
 
 // Read `INT2DDS_XTYPES_RTI_KEY_COMPAT`. On, type matching skips the Table 19 key member rules
@@ -790,6 +889,7 @@ mod tests {
 
     #[test]
     fn send_window_gate_env_round_trips_and_rejects_invalid() {
+        let _g = clean_send_env();
         const KEY: &str = "INT2DDS_ENABLE_SEND_WINDOW";
         unsafe { std::env::remove_var(KEY) };
         assert!(!get_enable_send_window(), "unset sends every fragment in one go");
@@ -808,6 +908,7 @@ mod tests {
 
     #[test]
     fn send_credit_backstop_env_round_trips_and_rejects_invalid() {
+        let _g = clean_send_env();
         const KEY: &str = "INT2DDS_SEND_CREDIT_BACKSTOP_MS";
         unsafe { std::env::remove_var(KEY) };
         assert_eq!(get_send_credit_backstop_ms_override(), None, "unset → None");
@@ -822,5 +923,126 @@ mod tests {
         assert_eq!(get_send_credit_backstop_ms_override(), None, "negative → None");
 
         unsafe { std::env::remove_var(KEY) };
+    }
+
+    // Every test that changes one of the three send-path variables, or reads them through
+    // the cache, holds this lock and starts from an unresolved cache.
+    fn clean_send_env() -> std::sync::MutexGuard<'static, ()> {
+        let guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            std::env::remove_var("INT2DDS_MAX_MESSAGE_SIZE");
+            std::env::remove_var("INT2DDS_ENABLE_SEND_WINDOW");
+            std::env::remove_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS");
+        }
+        super::reset_send_env_cache();
+        guard
+    }
+
+    #[test]
+    fn send_env_defaults_when_unset() {
+        let _g = clean_send_env();
+        assert_eq!(super::send_max_message_size(), 65_000);
+        assert_eq!(super::send_max_message_size(), super::get_max_message_size());
+        assert!(!super::send_window_enabled());
+        assert_eq!(super::send_credit_backstop_ms(), None);
+    }
+
+    #[test]
+    fn send_max_message_size_accepts_1_to_65000_else_default() {
+        let _g = clean_send_env();
+        for (raw, expected) in [
+            ("1", 1),
+            ("65000", 65_000),
+            ("14720", 14_720),
+            ("0", 65_000),
+            ("65001", 65_000),
+            ("-5", 65_000),
+            ("abc", 65_000),
+            ("", 65_000),
+        ] {
+            unsafe { std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", raw) };
+            super::reset_send_env_cache();
+            assert_eq!(super::send_max_message_size(), expected, "raw {raw:?}");
+            assert_eq!(
+                super::send_max_message_size(),
+                super::get_max_message_size(),
+                "raw {raw:?}"
+            );
+        }
+        unsafe { std::env::remove_var("INT2DDS_MAX_MESSAGE_SIZE") };
+    }
+
+    #[test]
+    fn send_window_parses_true_1_false_0() {
+        let _g = clean_send_env();
+        for (raw, expected) in [
+            (Some("true"), true),
+            (Some("TRUE"), true),
+            (Some("1"), true),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("neither"), false),
+            (None, false),
+        ] {
+            match raw {
+                Some(v) => unsafe { std::env::set_var("INT2DDS_ENABLE_SEND_WINDOW", v) },
+                None => unsafe { std::env::remove_var("INT2DDS_ENABLE_SEND_WINDOW") },
+            }
+            super::reset_send_env_cache();
+            assert_eq!(super::send_window_enabled(), expected, "raw {raw:?}");
+        }
+        unsafe { std::env::remove_var("INT2DDS_ENABLE_SEND_WINDOW") };
+    }
+
+    #[test]
+    fn send_backstop_accepts_any_u32() {
+        let _g = clean_send_env();
+        for (raw, expected) in [("750", Some(750)), ("0", Some(0)), ("-1", None), ("abc", None)] {
+            unsafe { std::env::set_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS", raw) };
+            super::reset_send_env_cache();
+            assert_eq!(super::send_credit_backstop_ms(), expected, "raw {raw:?}");
+        }
+        unsafe { std::env::remove_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS") };
+    }
+
+    #[test]
+    fn setter_takes_effect_on_next_send_read() {
+        let _g = clean_send_env();
+        // Resolve once so the setters must overwrite an already cached value.
+        assert_eq!(super::send_max_message_size(), 65_000);
+        assert!(!super::send_window_enabled());
+        assert_eq!(super::send_credit_backstop_ms(), None);
+
+        super::set_max_message_size(14_720);
+        assert_eq!(super::send_max_message_size(), 14_720);
+        super::set_max_message_size(70_000);
+        assert_eq!(super::send_max_message_size(), 65_000, "out of range falls back to 65000");
+        set_enable_send_window(true);
+        assert!(super::send_window_enabled());
+        set_send_credit_backstop_ms(750);
+        assert_eq!(super::send_credit_backstop_ms(), Some(750));
+
+        clean_send_env_inner();
+    }
+
+    // Leaves the three variables unset and the cache unresolved for the next test.
+    fn clean_send_env_inner() {
+        unsafe {
+            std::env::remove_var("INT2DDS_MAX_MESSAGE_SIZE");
+            std::env::remove_var("INT2DDS_ENABLE_SEND_WINDOW");
+            std::env::remove_var("INT2DDS_SEND_CREDIT_BACKSTOP_MS");
+        }
+        super::reset_send_env_cache();
+    }
+
+    #[test]
+    fn raw_set_var_after_resolve_is_not_seen_until_reset() {
+        let _g = clean_send_env();
+        assert_eq!(super::send_max_message_size(), 65_000);
+        unsafe { std::env::set_var("INT2DDS_MAX_MESSAGE_SIZE", "1000") };
+        assert_eq!(super::send_max_message_size(), 65_000, "cached until a setter or reset");
+        super::reset_send_env_cache();
+        assert_eq!(super::send_max_message_size(), 1000);
+        clean_send_env_inner();
     }
 }

@@ -41,7 +41,10 @@ use crate::{
         entities::{
             endpoint::Endpoint,
             entity::Entity,
-            history::{cache_change::CacheChange, writer_history::WriterHistoryCache},
+            history::{
+                cache_change::CacheChange,
+                writer_history::{RemovalHook, WriterHistoryCache},
+            },
         },
     },
 };
@@ -64,7 +67,6 @@ pub(crate) struct StatelessWriter {
     last_change_sequence_number: Arc<Mutex<SequenceNumber>>,
     heartbeat_period: RtpsDuration,
     data_max_size_serialized: i32,
-    max_message_size: usize,
     reader_locators: Arc<Mutex<Vec<ReaderLocator>>>,
     writer_cache: Arc<Mutex<WriterHistoryCache>>, // Subject to change to Rc, Mutex, etc. in the future
     #[allow(clippy::type_complexity)]
@@ -115,9 +117,12 @@ impl StatelessWriter {
             last_change_sequence_number: Arc::new(Mutex::new(SequenceNumber::new(0, 0))), // Assuming SequenceNumber has a new method
             heartbeat_period,
             data_max_size_serialized,
-            max_message_size: crate::common::env::get_max_message_size(),
             reader_locators: Arc::new(Mutex::new(Vec::new())),
-            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(participant, endpoint_id))),
+            writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
+                participant,
+                endpoint_id,
+                RemovalHook::None,
+            ))),
             callback: Arc::new(Mutex::new(callback)),
             publication_builtin_topic_data: Arc::new(Mutex::new(publication_builtin_topic_data)),
             publication_matched_status: Arc::new(Mutex::new(PublicationMatchedStatus::default())),
@@ -332,7 +337,7 @@ impl Writer for StatelessWriter {
             }
         };
 
-        let max_message_size = self.max_message_size;
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             // Create fragmented cache change for large payload
@@ -379,7 +384,7 @@ impl Writer for StatelessWriter {
 
         let data = data_fn(self.guid, last_change_sequence_number);
 
-        let max_message_size = self.max_message_size;
+        let max_message_size = crate::common::env::send_max_message_size();
 
         if data.len() > max_message_size {
             CacheChange::create_fragmented(
@@ -406,10 +411,6 @@ impl Writer for StatelessWriter {
 
     fn data_max_size_serialized(&self) -> i32 {
         self.data_max_size_serialized
-    }
-
-    fn max_message_size(&self) -> usize {
-        self.max_message_size
     }
 
     fn heartbeat_period(&self) -> RtpsDuration {

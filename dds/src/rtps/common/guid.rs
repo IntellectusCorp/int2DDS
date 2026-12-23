@@ -17,11 +17,23 @@ use crate::rtps::common::entity_kind::EntityKind;
 pub const GUIDPREFIX_UNKNOWN: GuidPrefix = [0x00; 12];
 pub type GuidPrefix = [u8; 12];
 
-#[derive(DdsType, Copy, Eq, PartialOrd, Ord, Hash)]
+#[derive(DdsType, Copy, Eq, PartialOrd, Ord)]
 #[dds_type(crate_path = "crate")]
 pub struct Guid {
     prefix: GuidPrefix,  // [u8; 12]
     entity_id: EntityId, // [u8; 4]
+}
+
+// One write instead of the derive's five: receive-path maps hash a GUID per sample. DdsType's
+// PartialEq compares every field, so equal GUIDs feed equal bytes.
+impl Hash for Guid {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut bytes = [0u8; 16];
+        bytes[..12].copy_from_slice(&self.prefix);
+        bytes[12..15].copy_from_slice(&self.entity_id.entity_key);
+        bytes[15] = self.entity_id.entity_kind.0;
+        state.write_u128(u128::from_ne_bytes(bytes));
+    }
 }
 
 impl Guid {
@@ -419,5 +431,25 @@ mod tests {
 
         assert_eq!(&first[0..2], &[0x01, 0x19]);
         assert_ne!(first[2..12], second[2..12]);
+    }
+
+    #[test]
+    fn a_guid_hashes_in_one_write() {
+        use crate::rtps::common::hash_probe::probe;
+        let guid = Guid::new(
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            EntityId::new([13, 14, 15], EntityKind(16)),
+        );
+        let probe = probe(&guid);
+        assert_eq!(probe.writes, 1);
+        assert_eq!(probe.bytes, (1..=16).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn equal_guids_hash_equal() {
+        use crate::rtps::common::hash_probe::std_hash;
+        let a = Guid::new([7; 12], EntityId::new([1, 2, 3], EntityKind(4)));
+        let b = Guid::new([7; 12], EntityId::new([1, 2, 3], EntityKind(4)));
+        assert_eq!(std_hash(&a), std_hash(&b));
     }
 }
