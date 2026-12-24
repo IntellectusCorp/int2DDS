@@ -2,6 +2,7 @@ use quote::quote;
 use syn::DeriveInput;
 
 use crate::codegen::type_config::DdsTypeConfig;
+use crate::codegen::utils::parse_variant_attributes;
 
 /// Generate DdsType implementation for bitmask enum types.
 /// Bitmask enums represent bit flags with @position annotations.
@@ -20,26 +21,10 @@ pub fn derive_bitmask_impl(
     let crate_path = &type_config.crate_path;
     let bit_bound = type_config.bit_bound.unwrap_or(32);
 
-    // Validate positions
-    let mut positions: Vec<(String, u8)> = Vec::new();
-    for variant in variants.iter() {
-        let variant_name = variant.ident.to_string();
-        // Parse position from #[dds(position = N)] on variant
-        let fc = parse_variant_attributes(variant);
-        let pos = fc.unwrap_or_else(|| {
-            panic!("Bitmask variant '{}' must have #[dds(position = N)] attribute", variant_name);
-        });
-        if pos >= bit_bound {
-            panic!(
-                "Bitmask variant '{}' position {} exceeds bit_bound {}",
-                variant_name, pos, bit_bound
-            );
-        }
-        if positions.iter().any(|(_, p)| *p == pos) {
-            panic!("Duplicate position {} in bitmask variant '{}'", pos, variant_name);
-        }
-        positions.push((variant_name, pos));
-    }
+    let positions: Vec<u8> = variants
+        .iter()
+        .map(|variant| parse_variant_attributes(variant).position.unwrap())
+        .collect();
 
     // Determine wire type
     let (wire_type, wire_ser, wire_deser) = if bit_bound <= 8 {
@@ -60,7 +45,7 @@ pub fn derive_bitmask_impl(
         .iter()
         .map(|variant| {
             let variant_ident = &variant.ident;
-            let pos = parse_variant_attributes(variant).unwrap();
+            let pos = parse_variant_attributes(variant).position.unwrap();
             let shift: proc_macro2::TokenStream = format!(
                 "1{}_{}",
                 if bit_bound <= 8 {
@@ -88,7 +73,7 @@ pub fn derive_bitmask_impl(
         .iter()
         .map(|variant| {
             let variant_ident = &variant.ident;
-            let pos = parse_variant_attributes(variant).unwrap();
+            let pos = parse_variant_attributes(variant).position.unwrap();
             quote! {
                 #name::#variant_ident => #value_name(1 << #pos),
             }
@@ -96,7 +81,7 @@ pub fn derive_bitmask_impl(
         .collect();
 
     // Mask of every declared flag bit, used to reject unknown bits in `from_bits`.
-    let valid_mask: u64 = positions.iter().map(|(_, p)| 1u64 << *p).fold(0, |a, b| a | b);
+    let valid_mask: u64 = positions.iter().map(|p| 1u64 << *p).fold(0, |a, b| a | b);
     let valid_mask_lit: proc_macro2::TokenStream =
         format!("{}_{}", valid_mask, quote!(#wire_type)).parse().unwrap();
 
@@ -251,15 +236,15 @@ pub fn derive_bitmask_impl(
         }
 
         #[automatically_derived]
-        impl<C: speedy::Context> speedy::Writable<C> for #value_name {
-            fn write_to<T: ?Sized + speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
+        impl<C: #crate_path::speedy::Context> #crate_path::speedy::Writable<C> for #value_name {
+            fn write_to<T: ?Sized + #crate_path::speedy::Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
                 writer.write_value(&self.0)
             }
         }
 
         #[automatically_derived]
-        impl<'a, C: speedy::Context> speedy::Readable<'a, C> for #value_name {
-            fn read_from<R: speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+        impl<'a, C: #crate_path::speedy::Context> #crate_path::speedy::Readable<'a, C> for #value_name {
+            fn read_from<R: #crate_path::speedy::Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
                 Ok(Self(reader.read_value()?))
             }
         }
@@ -268,25 +253,4 @@ pub fn derive_bitmask_impl(
 
         #has_type_object_impl
     }
-}
-
-/// Parse variant-level #[dds(position = N)] attribute
-fn parse_variant_attributes(variant: &syn::Variant) -> Option<u8> {
-    for attr in &variant.attrs {
-        if attr.path().is_ident("dds") {
-            let mut position = None;
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("position") {
-                    let value = meta.value()?;
-                    let lit: syn::LitInt = value.parse()?;
-                    position = Some(lit.base10_parse::<u8>()?);
-                }
-                Ok(())
-            });
-            if position.is_some() {
-                return position;
-            }
-        }
-    }
-    None
 }

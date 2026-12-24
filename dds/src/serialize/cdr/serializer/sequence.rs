@@ -7,7 +7,7 @@ use crate::serialize::cdr::prim_bulk::{extend_prim_slice, NativeBytes};
 use crate::serialize::cdr::{CdrError, CdrSerializer, Xcdr2Serializer};
 use crate::serialize::SerializationError;
 
-fn checked_length(len: usize) -> Result<u32, CdrError> {
+pub(in crate::serialize::cdr) fn checked_length(len: usize) -> Result<u32, CdrError> {
     u32::try_from(len).map_err(|_| {
         SerializationError::SerializationError("Sequence length exceeds u32::MAX".to_string())
     })

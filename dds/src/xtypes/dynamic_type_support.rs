@@ -18,8 +18,9 @@ use crate::{
 
 use super::dynamic_data::{DynamicData, DynamicValue};
 use super::dynamic_serialization::{
-    deserialize_dynamic_data, deserialize_key_cdr, key_holder_max_size, serialize_dynamic_data,
-    serialize_key_cdr,
+    deserialize_dynamic_data, deserialize_key_cdr, deserialize_key_payload_cdr,
+    deserialize_key_payload_xcdr2, key_holder_max_size, serialize_dynamic_data, serialize_key_cdr,
+    serialize_key_payload_cdr, serialize_key_payload_xcdr2,
 };
 use super::dynamic_type::DynamicType;
 
@@ -41,6 +42,8 @@ pub struct DynamicTypeSupport {
     /// advertise dependencies for cross-participant TypeLookup. Empty when built
     /// without a registry.
     dependencies: Vec<(TypeIdentifier, TypeObject)>,
+    /// Key holder maximum serialized size (KeyHash raw/MD5 threshold).
+    key_max_size: Option<usize>,
 }
 
 impl DynamicTypeSupport {
@@ -88,6 +91,7 @@ impl DynamicTypeSupport {
         let type_name = Self::extract_type_name(&complete_type_object);
 
         let dynamic_type = build(complete_type_object, &type_identifier)?;
+        let key_max_size = key_holder_max_size(&dynamic_type);
 
         Ok(Self {
             dynamic_type: Arc::new(dynamic_type),
@@ -95,6 +99,7 @@ impl DynamicTypeSupport {
             type_identifier,
             type_object,
             dependencies: Vec::new(),
+            key_max_size,
         })
     }
 
@@ -163,6 +168,7 @@ impl Default for DynamicTypeSupport {
                     crate::xtypes::CompleteStructType::default(),
                 )),
                 dependencies: Vec::new(),
+                key_max_size: None,
             }
         })
     }
@@ -245,37 +251,31 @@ impl TypeSupport for DynamicTypeSupport {
         Ok(Box::new(key_data))
     }
 
+    fn deserialize_key_payload(&self, payload: &[u8]) -> DdsResult<Box<dyn Any + Send + Sync>> {
+        if payload.len() < 4 {
+            return self.deserialize_key(payload);
+        }
+        let key_data = match u16::from_be_bytes([payload[0], payload[1]]) {
+            0x0006..=0x000B => deserialize_key_payload_xcdr2(payload, &self.dynamic_type)?,
+            _ => deserialize_key_payload_cdr(payload, &self.dynamic_type)?,
+        };
+        Ok(Box::new(key_data))
+    }
+
     fn serialize_key_payload(
         &self,
         data: &dyn Any,
         format: &SerializationFormat,
     ) -> DdsResult<SerializedData> {
-        // Wrap the canonical KeyHash body (big-endian, max-align-4, headerless FINAL
-        // key-holder projection) as a wire serializedKey with the representation-correct
-        // encapsulation id, so peers frame it as the topic's representation instead of
-        // the default's always-CDR_BE. This is the raw/dynamic path used when no typed
-        // value is available (e.g. FFI dispose from stored key bytes). Byte-exact XCDR1
-        // 8-byte alignment and nested DELIMITED framing are deferred; the reader's
-        // primary instance match is the 16-byte KeyHash inline QoS, not this body.
-        let body = self.serialize_key(data)?;
-        let mut payload = Vec::with_capacity(body.len() + 8);
+        let dynamic_data = data
+            .downcast_ref::<DynamicData>()
+            .ok_or_else(|| DdsError::Error("Expected DynamicData type".to_string()))?;
         match format {
-            SerializationFormat::Cdr => {
-                payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // CDR_BE
-                payload.extend_from_slice(&body);
-            }
+            SerializationFormat::Cdr => serialize_key_payload_cdr(dynamic_data),
             SerializationFormat::Xcdr { extensibility_kind, .. } => {
-                if matches!(extensibility_kind, ExtensibilityKind::Final) {
-                    payload.extend_from_slice(&[0x00, 0x06, 0x00, 0x00]); // PLAIN_CDR2_BE
-                    payload.extend_from_slice(&body);
-                } else {
-                    payload.extend_from_slice(&[0x00, 0x08, 0x00, 0x00]); // DELIMITED_CDR2_BE
-                    payload.extend_from_slice(&(body.len() as u32).to_be_bytes()); // DHEADER
-                    payload.extend_from_slice(&body);
-                }
+                serialize_key_payload_xcdr2(dynamic_data, *extensibility_kind)
             }
         }
-        Ok(Arc::from(payload.into_boxed_slice()))
     }
 
     fn compute_key(&self, data: &dyn Any) -> InstanceHandle {
@@ -285,15 +285,24 @@ impl TypeSupport for DynamicTypeSupport {
         };
 
         match serialize_key_cdr(dynamic_data) {
-            Ok((key_cdr, _single)) if !key_cdr.is_empty() => {
-                // RTPS KeyHash step 5: the raw-vs-MD5 decision is made on the key
-                // holder's *maximum* serialized size, not the actual length.
-                match key_holder_max_size(&self.dynamic_type) {
-                    Some(n) if n <= 16 => InstanceHandle::from_key_cdr(&key_cdr),
-                    _ => InstanceHandle::from_key_cdr_hashed(&key_cdr),
-                }
-            }
-            _ => InstanceHandle::NIL,
+            Ok((key_cdr, _single)) => self.compute_key_from_serialized_key(data, &key_cdr),
+            Err(_) => InstanceHandle::NIL,
+        }
+    }
+
+    fn compute_key_from_serialized_key(
+        &self,
+        _data: &dyn Any,
+        serialized_key: &[u8],
+    ) -> InstanceHandle {
+        if serialized_key.is_empty() {
+            return InstanceHandle::NIL;
+        }
+        // RTPS KeyHash step 5: the raw-vs-MD5 decision is made on the key
+        // holder's *maximum* serialized size, not the actual length.
+        match self.key_max_size {
+            Some(n) if n <= 16 => InstanceHandle::from_key_cdr(serialized_key),
+            _ => InstanceHandle::from_key_cdr_hashed(serialized_key),
         }
     }
 

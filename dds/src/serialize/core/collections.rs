@@ -3,6 +3,7 @@ use super::endianness::{from_bytes, to_bytes, EndianConvertible};
 use super::errors::SerializationError;
 use speedy::Endianness;
 
+#[deprecated(note = "use CdrSerialize/XcdrSerialize; to be removed in the next minor release")]
 pub fn serialize_array_common<T, E, F>(items: &[T], serialize_fn: F) -> Result<(), E>
 where
     F: Fn(&T) -> Result<(), E>,
@@ -14,6 +15,7 @@ where
 }
 
 /// Generic helper for serializing aligned arrays of EndianConvertible types
+#[deprecated(note = "use CdrSerialize/XcdrSerialize; to be removed in the next minor release")]
 pub fn serialize_aligned_array<T>(
     buffer: &mut Vec<u8>,
     data: &[T],
@@ -33,6 +35,8 @@ where
 }
 
 /// Generic helper for serializing aligned sequences of EndianConvertible types (with length prefix)
+#[deprecated(note = "use CdrSerialize/XcdrSerialize; to be removed in the next minor release")]
+#[allow(deprecated)]
 pub fn serialize_aligned_sequence<T>(
     buffer: &mut Vec<u8>,
     data: &[T],
@@ -48,6 +52,7 @@ where
     serialize_aligned_array(buffer, data, alignment, endianness)
 }
 
+#[deprecated(note = "use CdrSerialize/XcdrSerialize; to be removed in the next minor release")]
 pub fn serialize_sequence_common<T, E, F>(
     items: &[T],
     mut write_length_fn: impl FnMut(u32) -> Result<(), E>,
@@ -64,6 +69,7 @@ where
     Ok(())
 }
 
+#[deprecated(note = "use CdrSerialize/XcdrSerialize; to be removed in the next minor release")]
 pub fn serialize_optional_common<T, E, F>(
     value: &Option<T>,
     mut write_bool_fn: impl FnMut(bool) -> Result<(), E>,
@@ -84,6 +90,7 @@ where
     Ok(())
 }
 
+#[deprecated(note = "use CdrDeserialize/XcdrDeserialize; to be removed in the next minor release")]
 pub fn deserialize_array_common<T, E, F>(size: usize, mut deserialize_fn: F) -> Result<Vec<T>, E>
 where
     F: FnMut() -> Result<T, E>,
@@ -95,6 +102,7 @@ where
     Ok(result)
 }
 
+#[deprecated(note = "use CdrDeserialize/XcdrDeserialize; to be removed in the next minor release")]
 pub fn deserialize_sequence_common<T, E, F>(
     mut read_length_fn: impl FnMut() -> Result<u32, E>,
     mut deserialize_fn: F,
@@ -111,6 +119,7 @@ where
     Ok(result)
 }
 
+#[deprecated(note = "use CdrDeserialize/XcdrDeserialize; to be removed in the next minor release")]
 pub fn deserialize_optional_common<T, E, F>(
     mut read_bool_fn: impl FnMut() -> Result<bool, E>,
     mut deserialize_fn: F,
@@ -127,6 +136,7 @@ where
 }
 
 /// Generic helper for deserializing aligned arrays of EndianConvertible types
+#[deprecated(note = "use CdrDeserialize/XcdrDeserialize; to be removed in the next minor release")]
 pub fn deserialize_aligned_array<T>(
     data: &[u8],
     position: &mut usize,
@@ -159,6 +169,8 @@ where
 }
 
 /// Generic helper for deserializing aligned sequences of EndianConvertible types (with length prefix)
+#[deprecated(note = "use CdrDeserialize/XcdrDeserialize; to be removed in the next minor release")]
+#[allow(deprecated)]
 pub fn deserialize_aligned_sequence<T>(
     data: &[u8],
     position: &mut usize,

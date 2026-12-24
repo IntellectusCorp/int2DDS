@@ -27,6 +27,7 @@ pub trait BufferManager {
 }
 
 /// Deserialize data payload using derive-based DdsType
+#[deprecated(note = "use DdsType::deserialize; to be removed in the next minor release")]
 pub fn deserialize_data_payload<T>(payload: &[u8]) -> Result<T, String>
 where
     T: crate::dcps::topic::type_support::DdsType,

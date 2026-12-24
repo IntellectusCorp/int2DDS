@@ -1213,7 +1213,10 @@ impl<'a> CGen<'a> {
             "            if (!int2dds_cdr_read_pid_header(&r, &mid, &dlen, &sen) || sen)\n                break;\n",
         );
         self.raw("            size_t mstart = int2dds_cdr_reader_position(&r);\n");
+        self.raw("            size_t morg;\n");
+        self.raw("            int2dds_cdr_read_pid_begin(&r, &morg);\n");
         self.emit_mutable_member_switch(s, prefix, "            ");
+        self.raw("            int2dds_cdr_read_pid_end(&r, morg);\n");
         self.raw("            size_t mused = int2dds_cdr_reader_position(&r) - mstart;\n");
         self.raw("            if (mused < dlen) {\n");
         self.raw("                int2dds_cdr_skip_bytes(&r, dlen - mused);\n");

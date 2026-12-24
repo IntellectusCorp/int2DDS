@@ -39,7 +39,7 @@ namespace Int2Dds.Cdr
 
         private byte[] _buffer;
         private int _pos;
-        private int _headerSize;
+        private int _origin;
         private readonly bool _littleEndian;
         private readonly bool _xcdr2;
         // False once ToBytes has handed _buffer out: the next write copies it first.
@@ -57,7 +57,7 @@ namespace Int2Dds.Cdr
             _xcdr2 = xcdr2;
             _buffer = TakeSpare();
             _pos = 0;
-            _headerSize = 0;
+            _origin = 0;
 
             WriteEncapsulationHeader(extensibility);
         }
@@ -71,7 +71,7 @@ namespace Int2Dds.Cdr
             _xcdr2 = xcdr2;
             _buffer = TakeSpare();
             _pos = 0;
-            _headerSize = headerSize;
+            _origin = headerSize;
         }
 
         /// <summary>Current number of bytes written.</summary>
@@ -112,7 +112,7 @@ namespace Int2Dds.Cdr
             _buffer[_pos + 2] = 0; // options
             _buffer[_pos + 3] = 0;
             _pos += 4;
-            _headerSize = 4;
+            _origin = 4;
         }
 
         // ---- Guards ---------------------------------------------------------
@@ -132,7 +132,7 @@ namespace Int2Dds.Cdr
             if (alignment <= 1) return;
 
             int actual = _xcdr2 ? Math.Min(alignment, 4) : alignment;
-            int streamPos = _pos - _headerSize;
+            int streamPos = _pos - _origin;
             int aligned = (streamPos + actual - 1) & ~(actual - 1);
             int padding = aligned - streamPos;
 
@@ -474,21 +474,24 @@ namespace Int2Dds.Cdr
             if (memberId > 0x0FFFFFFFu)
                 throw new ArgumentOutOfRangeException(nameof(memberId), $"member_id exceeds 28 bits: 0x{memberId:X}");
             Align(4);
-            int headerPos = _pos;
             int reserve = memberId <= MaxShortMemberId ? 4 : 12;
             EnsureCapacity(reserve);
             _buffer.AsSpan(_pos, reserve).Clear();
             _pos += reserve;
-            return headerPos;
+            int token = _origin;
+            _origin = _pos;
+            return token;
         }
 
         /// <summary>Backpatch a PL_CDR v1 member header, promoting to long form if needed.</summary>
-        public void MemberV1Finalize(int headerPos, uint memberId, bool mustUnderstand)
+        public void MemberV1Finalize(int token, uint memberId, bool mustUnderstand)
         {
             EnsureCapacity(0);
             ushort flags = mustUnderstand ? MuFlag : (ushort)0;
             bool shortReserved = memberId <= MaxShortMemberId;
-            int contentStart = headerPos + (shortReserved ? 4 : 12);
+            int contentStart = _origin;
+            int headerPos = contentStart - (shortReserved ? 4 : 12);
+            _origin = token;
             int contentLen = _pos - contentStart;
             if (shortReserved && contentLen <= MaxShortLength)
             {

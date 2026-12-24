@@ -110,11 +110,9 @@ class WritePathEndToEndTest {
      * {@code int2dds_datareader_take_serialized} hands back 1-3 extra trailing zero bytes whenever
      * the true payload length is not already a multiple of 4 — 38 bytes for this test's own record,
      * so 2 padding bytes land in {@code received} every time. {@code SampleInfo} carries no
-     * independent length field that could be used instead, and no fix at the RTPS framing layer is
-     * possible in general without becoming CDR-aware: nothing on the wire records the true unpadded
-     * length separately from the padded submessage boundary for a payload with no self-describing
-     * frame of its own (this record is XCDR1 APPENDABLE, which — unlike XCDR2 — has no DHEADER).
-     * See the task report for the full trace.
+     * independent length field that could be used instead. The writer records the padding count in
+     * the low two bits of the encapsulation options (byte 3, XTypes 1.3 §7.6.3.1.2), so that byte
+     * differs from the encoder's output by exactly that count.
      *
      * <p>None of this is visible to a type-aware decoder: {@link ConformanceRecord#deserializeCdr}
      * and the core's own {@code dynamic_sample_get_*} family both read exactly as many bytes as the
@@ -137,7 +135,9 @@ class WritePathEndToEndTest {
                         + "RTPS 4-byte DATA-submessage alignment padding (0-3 bytes)");
         byte[] receivedContent = new byte[expected.length];
         System.arraycopy(received, 0, receivedContent, 0, expected.length);
-        assertArrayEquals(expected, receivedContent, "transport must not alter the payload");
+        byte[] onWire = expected.clone();
+        onWire[3] = (byte) pad;
+        assertArrayEquals(onWire, receivedContent, "transport must not alter the payload");
         for (int i = expected.length; i < received.length; i++) {
             assertEquals(
                     (byte) 0,

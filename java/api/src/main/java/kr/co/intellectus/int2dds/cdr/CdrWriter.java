@@ -62,7 +62,7 @@ public final class CdrWriter implements AutoCloseable {
 
     private Pooled pooled;
     private int pos;
-    private int headerSize;
+    private int origin;
     private final boolean littleEndian;
     private final boolean xcdr2;
 
@@ -72,7 +72,7 @@ public final class CdrWriter implements AutoCloseable {
         this.pooled = take(DEFAULT_CAPACITY);
         this.pooled.buffer.order(littleEndian ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN);
         this.pos = 0;
-        this.headerSize = 0;
+        this.origin = 0;
     }
 
     /** A writer that starts with the 4-byte encapsulation header. */
@@ -220,7 +220,7 @@ public final class CdrWriter implements AutoCloseable {
             return;
         }
         int actual = xcdr2 ? Math.min(alignment, 4) : alignment;
-        int streamPos = pos - headerSize;
+        int streamPos = pos - origin;
         int aligned = (streamPos + actual - 1) & ~(actual - 1);
         int padding = aligned - streamPos;
         if (padding > 0) {
@@ -432,7 +432,7 @@ public final class CdrWriter implements AutoCloseable {
         b.put(pos + 2, (byte) 0);
         b.put(pos + 3, (byte) 0);
         pos += 4;
-        headerSize = 4;
+        origin = 4;
     }
 
     // ---- XCDR2 aggregates ------------------------------------------------
@@ -527,8 +527,8 @@ public final class CdrWriter implements AutoCloseable {
     private static final int MU_FLAG = 0x4000;
 
     /**
-     * Begins a PL_CDR member: aligns to 4 and reserves the header. Returns the header position for
-     * {@link #memberV1Finalize(int, int, boolean)}.
+     * Begins a PL_CDR member: aligns to 4 and reserves the header. Returns a token for {@link
+     * #memberV1Finalize(int, int, boolean)}.
      *
      * <p>Reserves 4 bytes for an id that fits the short form, 12 otherwise. If the content later
      * overruns the short form's 16-bit length, finalize promotes it.
@@ -541,16 +541,19 @@ public final class CdrWriter implements AutoCloseable {
     public int memberV1Begin(int memberId) {
         requireMemberId(memberId);
         align(4);
-        int headerPos = pos;
         zeroFill(memberId <= MAX_SHORT_MEMBER_ID ? 4 : 12);
-        return headerPos;
+        int token = origin;
+        origin = pos;
+        return token;
     }
 
     /** Back-patches a PL_CDR member header, promoting to the long form if needed. */
-    public void memberV1Finalize(int headerPos, int memberId, boolean mustUnderstand) {
+    public void memberV1Finalize(int token, int memberId, boolean mustUnderstand) {
         int flags = mustUnderstand ? MU_FLAG : 0;
         boolean shortReserved = memberId <= MAX_SHORT_MEMBER_ID;
-        int contentStart = headerPos + (shortReserved ? 4 : 12);
+        int contentStart = origin;
+        int headerPos = contentStart - (shortReserved ? 4 : 12);
+        origin = token;
         int contentLen = pos - contentStart;
 
         if (shortReserved && contentLen <= MAX_SHORT_LENGTH) {

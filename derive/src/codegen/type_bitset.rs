@@ -27,19 +27,13 @@ pub fn derive_bitset_impl(
 
     for field in fields.iter() {
         let field_name = field.ident.as_ref().unwrap();
-        let field_config = parse_field_attributes(field);
-        let bit_width = field_config.bitfield.unwrap_or_else(|| {
-            panic!("Bitset field '{}' must have #[dds(bitfield = N)] attribute", field_name);
-        });
+        let bit_width = parse_field_attributes(field).bitfield.unwrap();
 
         field_info.push((field_name, &field.ty, bit_width, bit_offset));
         bit_offset += bit_width;
     }
 
     let total_bits = bit_offset;
-    if total_bits > 64 {
-        panic!("Bitset '{}' total bits {} exceeds maximum 64", name, total_bits);
-    }
 
     // Determine wire type
     let (wire_type, wire_ser, wire_deser) = if total_bits <= 8 {

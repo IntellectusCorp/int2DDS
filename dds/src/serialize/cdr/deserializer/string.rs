@@ -40,6 +40,7 @@ impl<'a> CdrDeserializer<'a> {
     }
 
     /// Deserialize wide character (UTF-32)
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn deserialize_wchar32(&mut self) -> Result<char, CdrError> {
         let code_point = self.read_u32()?;
 
@@ -47,6 +48,9 @@ impl<'a> CdrDeserializer<'a> {
     }
 
     /// Deserialize character array (8-bit Latin-1)
+    #[deprecated(
+        note = "use Vec<char> CdrDeserialize/XcdrDeserialize; to be removed in the next minor release"
+    )]
     pub fn deserialize_char_array(&mut self) -> Result<Vec<char>, CdrError> {
         let length = self.read_u32()? as usize;
 
@@ -153,12 +157,16 @@ impl<'a> Xcdr2Deserializer<'a> {
     }
 
     /// Deserialize wide character (UTF-32)
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn deserialize_wchar32(&mut self) -> Result<char, CdrError> {
         let code_point = self.read_u32()?;
         char::from_u32(code_point).ok_or(CdrError::InvalidWideCharacter)
     }
 
     /// Deserialize character array (8-bit Latin-1)
+    #[deprecated(
+        note = "use Vec<char> CdrDeserialize/XcdrDeserialize; to be removed in the next minor release"
+    )]
     pub fn deserialize_char_array(&mut self) -> Result<Vec<char>, CdrError> {
         let length = self.read_u32()? as usize;
         self.check_available(length)?;
