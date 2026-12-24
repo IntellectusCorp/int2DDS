@@ -84,6 +84,7 @@ impl SEDPMessage<DiscoveredWriterData> {
         Submessage {
             header: SubmessageHeader::new(SubmessageId::DATA, data_header_flag.flag, length),
             body: submessage_body,
+            source_timestamp: None,
         }
     }
 
@@ -164,6 +165,7 @@ impl SEDPMessage<DiscoveredReaderData> {
         Submessage {
             header: SubmessageHeader::new(SubmessageId::DATA, data_header_flag.flag, length),
             body: submessage_body,
+            source_timestamp: None,
         }
     }
 

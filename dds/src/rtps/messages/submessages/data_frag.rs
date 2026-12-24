@@ -122,7 +122,7 @@ impl<'a> DataFrag<'a> {
          + 4  /* sample_size */
          + match &self.inline_qos {
             Some(param_list) => {
-                param_list.length() as u16
+                param_list.length()
             },
             None => 0,
          }  /* inline_qos */

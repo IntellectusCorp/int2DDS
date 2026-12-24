@@ -8,7 +8,7 @@ use std::{io, mem};
 
 use bytes::Bytes;
 use chrono::{DateTime, TimeZone, Utc};
-use speedy::{Context, Error, Readable, Reader, Writable, Writer};
+use speedy::{Context, Endianness, Error, Readable, Reader, Writable, Writer};
 
 use crate::rtps::{
     common::{
@@ -96,21 +96,13 @@ impl InfoReply {
         buffer: &Bytes,
         submessage_header: &SubmessageHeader,
     ) -> RtpsResult<Self> {
-        let mut cursor = io::Cursor::new(&buffer);
-        let map_speedy_err = |p: Error| RtpsError::new(RtpsErrorCode::Io, p.to_string());
+        let mut cursor = io::Cursor::new(buffer.as_ref());
 
         let endianness = submessage_header
             .endianness_flag()
             .ok_or_else(|| RtpsError::new(RtpsErrorCode::UnsupportedSubmessageType, None))?;
 
-        let num_locators = u32::read_from_stream_unbuffered_with_ctx(endianness, &mut cursor)
-            .map_err(map_speedy_err)?;
-        let mut unicast_locator_list: Vec<Locator> = Vec::with_capacity(num_locators as usize);
-        for _i in 0..num_locators {
-            let locator = Locator::read_from_stream_unbuffered_with_ctx(endianness, &mut cursor)
-                .map_err(map_speedy_err)?;
-            unicast_locator_list.push(locator);
-        }
+        let unicast_locator_list = read_locator_list(&mut cursor, endianness)?;
 
         // 8.3.7.8.4 Only present when the MulticastFlag is set
         let mut multicast_locator_list: Vec<Locator> = Vec::new();
@@ -118,19 +110,41 @@ impl InfoReply {
             .multicast_flag()
             .ok_or_else(|| RtpsError::new(RtpsErrorCode::UnsupportedSubmessageType, None))?
         {
-            let num_locators = u32::read_from_stream_unbuffered_with_ctx(endianness, &mut cursor)
-                .map_err(map_speedy_err)?;
-            multicast_locator_list = Vec::with_capacity(num_locators as usize);
-            for _i in 0..num_locators {
-                let locator =
-                    Locator::read_from_stream_unbuffered_with_ctx(endianness, &mut cursor)
-                        .map_err(map_speedy_err)?;
-                multicast_locator_list.push(locator);
-            }
+            multicast_locator_list = read_locator_list(&mut cursor, endianness)?;
         }
 
         Ok(Self { unicast_locator_list, multicast_locator_list })
     }
+}
+
+const LOCATOR_WIRE_SIZE: usize = 24;
+
+fn read_locator_list(
+    cursor: &mut io::Cursor<&[u8]>,
+    endianness: Endianness,
+) -> RtpsResult<Vec<Locator>> {
+    let map_speedy_err = |p: Error| RtpsError::new(RtpsErrorCode::Io, p.to_string());
+
+    let num_locators = u32::read_from_stream_unbuffered_with_ctx(endianness, &mut *cursor)
+        .map_err(map_speedy_err)?;
+
+    let remaining = cursor.get_ref().len().saturating_sub(cursor.position() as usize);
+    if num_locators as usize > remaining / LOCATOR_WIRE_SIZE {
+        return Err(RtpsError::new(
+            RtpsErrorCode::InvalidSubmessageBody,
+            format!("locator count {num_locators} exceeds the {remaining} bytes remaining"),
+        ));
+    }
+
+    // Reserve only about as many locators as the received bytes actually hold.
+    let mut locators = Vec::with_capacity(num_locators as usize);
+    for _ in 0..num_locators {
+        locators.push(
+            Locator::read_from_stream_unbuffered_with_ctx(endianness, &mut *cursor)
+                .map_err(map_speedy_err)?,
+        );
+    }
+    Ok(locators)
 }
 
 impl<C: Context> Writable<C> for InfoReply {
