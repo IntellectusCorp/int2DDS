@@ -19,7 +19,7 @@ use crate::{
         // parameters::ParameterList,
         sequence::SequenceNumber,
         time::RtpsTime,
-        types::ChangeKind,
+        types::{ChangeKind, SerializedData},
     },
 };
 
@@ -138,6 +138,8 @@ pub(crate) struct CacheChange {
     writer_ownership_strength: Option<i32>, // Set only when it's writer cache && Ownership QoS is EXCLUSIVE, CacheChange should be split to reader & writer cache in the future
     lifespan_duration: Option<Duration>,
     decoded: DecodedCell,
+    // Reader side: serialized key of a new instance whose handle was computed from the payload.
+    instance_key: Option<SerializedData>,
     // Writer side: the one reader this change is for (TypeLookup request/reply);
     // None = every matched reader.
     directed_to: Option<Guid>,
@@ -204,6 +206,7 @@ impl CacheChange {
             fragment_size: 0,
             lifespan_duration: None,
             decoded: DecodedCell::default(),
+            instance_key: None,
             directed_to: None,
         }
     }
@@ -225,6 +228,7 @@ impl CacheChange {
             fragment_size: 0,
             lifespan_duration: None,
             decoded: DecodedCell::default(),
+            instance_key: None,
             directed_to: None,
         }
     }
@@ -257,7 +261,16 @@ impl CacheChange {
         self.fragment_size = 0;
         self.lifespan_duration = None;
         self.decoded.clear();
+        self.instance_key = None;
         self.directed_to = None;
+    }
+
+    pub(crate) fn trim_for_pool(&mut self, max_capacity: usize) {
+        if !matches!(&self.data_payload, DataPayload::Owned(v) if v.capacity() <= max_capacity) {
+            self.data_payload = DataPayload::Owned(Vec::new());
+        }
+        self.decoded.clear();
+        self.instance_key = None;
     }
 
     pub(crate) fn kind(&self) -> ChangeKind {
@@ -286,6 +299,14 @@ impl CacheChange {
 
     pub(crate) fn set_instance_handle(&mut self, instance_handle: InstanceHandle) {
         self.instance_handle = instance_handle;
+    }
+
+    pub(crate) fn instance_key(&self) -> Option<&SerializedData> {
+        self.instance_key.as_ref()
+    }
+
+    pub(crate) fn set_instance_key(&mut self, instance_key: Option<SerializedData>) {
+        self.instance_key = instance_key;
     }
 
     pub(crate) fn presentation_info(&self) -> &PresentationInfo {
