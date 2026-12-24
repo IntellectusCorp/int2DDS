@@ -29,7 +29,6 @@ use crate::rtps::{
 pub(crate) struct Submessage<'a> {
     pub(crate) header: SubmessageHeader,
     pub(crate) body: SubmessageBody<'a>,
-    // Captured while parsing, because later submessages in the message change the receiver state.
     pub(crate) source_timestamp: Option<RtpsTime>,
 }
 

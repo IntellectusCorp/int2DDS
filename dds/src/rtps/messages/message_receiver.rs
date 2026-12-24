@@ -84,6 +84,7 @@ pub(crate) struct MessageReceiver {
     timestamp: RtpsTime,
     rtps_message: Option<Arc<RtpsMessage<'static>>>,
     sender_addr: SocketAddr, // for extended discovery message
+    arrival_multicast_group: Option<Locator>,
     // Identity of the certificate the message's connection authenticated with.
     peer_identity: Option<[u8; IDENTITY_LEN]>,
     identity_required: bool,
@@ -128,6 +129,7 @@ impl MessageReceiver {
             timestamp: RtpsTime::INVALID,
             rtps_message: None,
             sender_addr: *from_addr,
+            arrival_multicast_group: None,
             peer_identity: None,
             identity_required: false,
             tls_policy: None,
@@ -176,6 +178,21 @@ impl MessageReceiver {
                 self.sender_addr
             ),
         )
+    }
+
+    pub(crate) fn new_multicast(
+        participant_guid_prefix: GuidPrefix,
+        from_addr: &SocketAddr,
+        group_locator: Locator,
+    ) -> Self {
+        Self {
+            arrival_multicast_group: Some(group_locator),
+            ..Self::new(participant_guid_prefix, from_addr)
+        }
+    }
+
+    pub(crate) fn arrival_multicast_group(&self) -> Option<&Locator> {
+        self.arrival_multicast_group.as_ref()
     }
 
     pub(crate) fn get_source_timestamp(&self) -> Option<RtpsTime> {
