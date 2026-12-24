@@ -886,10 +886,33 @@ impl WriterProxy {
         total_fragments: u32,
         received: impl IntoIterator<Item = u32>,
     ) {
-        self.create_fragment_info_if_absent(seq_num, total_fragments);
-        let Some(info) = self.changes_from_writer.fragment_info_mut(seq_num) else {
-            return;
-        };
+        let (was_incomplete, is_incomplete) =
+            match self.changes_from_writer.fragment_info_mut(seq_num) {
+                Some(info) => Self::record_received_fragments(info, total_fragments, received),
+                None => {
+                    self.create_fragment_info_if_absent(seq_num, total_fragments);
+                    let Some(info) = self.changes_from_writer.fragment_info_mut(seq_num) else {
+                        return;
+                    };
+
+                    Self::record_received_fragments(info, total_fragments, received)
+                }
+            };
+
+        if is_incomplete && !was_incomplete {
+            self.incomplete_fragmented += 1;
+        } else if was_incomplete && !is_incomplete {
+            self.incomplete_fragmented -= 1;
+        }
+    }
+
+    /// Adds `received` to `info`. Returns whether `info` was incomplete before and whether it is
+    /// incomplete now.
+    fn record_received_fragments(
+        info: &mut FragmentInfo,
+        total_fragments: u32,
+        received: impl IntoIterator<Item = u32>,
+    ) -> (bool, bool) {
         let was_incomplete = !info.is_complete;
 
         // Only a DATA_FRAG carries the sample's true total, so it may lower one a HEARTBEAT_FRAG
@@ -905,12 +928,8 @@ impl WriterProxy {
         }
 
         info.is_complete = info.received_fragments.len() == info.total_fragments as usize;
-        let is_incomplete = !info.is_complete;
-        if is_incomplete && !was_incomplete {
-            self.incomplete_fragmented += 1;
-        } else if was_incomplete && !is_incomplete {
-            self.incomplete_fragmented -= 1;
-        }
+
+        (was_incomplete, !info.is_complete)
     }
 
     /// Undo `mark_frag_received` for one change. Called whenever the buffer backing it is gone

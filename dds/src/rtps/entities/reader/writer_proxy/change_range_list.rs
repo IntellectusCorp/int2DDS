@@ -10,7 +10,7 @@ use super::{ChangeFromWriterStatusKind, FragmentInfo, NotAvailable};
 use crate::rtps::common::sequence::SequenceNumber;
 
 /// Maximum number of `ChangeRange`s in one `ChangeRangePage`.
-const MAX_RANGES_PER_PAGE: usize = 64;
+const MAX_RANGES_PER_PAGE: usize = 16;
 
 /// The changes `first_sn..=last_sn`, which all have the same status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,14 +184,8 @@ impl ChangeRangeList {
     /// Iterates over the ranges whose `last_sn` is `seq_num` or higher.
     pub(crate) fn iter_from(&self, seq_num: SequenceNumber) -> impl Iterator<Item = &ChangeRange> {
         let start = self.find_position_or_insertion_point(seq_num);
-        let later_pages = self.pages.iter().skip(start.page.saturating_add(1));
 
-        // The ranges of page `start.page` from `start.index` on, then all ranges of later pages.
-        self.pages
-            .get(start.page)
-            .into_iter()
-            .flat_map(move |page| page.ranges.iter().skip(start.index))
-            .chain(later_pages.flat_map(|page| page.ranges.iter()))
+        ChangeRangeIter { pages: &self.pages, next_position: start }
     }
 
     /// Iterates over the parts of `first_sn..=last_sn` that no range holds or that a `Missing`
@@ -624,6 +618,32 @@ impl ChangeRangeList {
             None => {
                 self.pages.remove(page_index);
             }
+        }
+    }
+}
+
+/// Iterates over the ranges of `pages` from `next_position` on.
+struct ChangeRangeIter<'a> {
+    pages: &'a [ChangeRangePage],
+    next_position: RangePosition,
+}
+
+impl<'a> Iterator for ChangeRangeIter<'a> {
+    type Item = &'a ChangeRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let page = self.pages.get(self.next_position.page)?;
+
+            if let Some(range) = page.ranges.get(self.next_position.index) {
+                self.next_position.index = self.next_position.index.saturating_add(1);
+
+                return Some(range);
+            }
+
+            // The page has no range at `index`. Continue at the first range of the next page.
+            self.next_position =
+                RangePosition { page: self.next_position.page.saturating_add(1), index: 0 };
         }
     }
 }
