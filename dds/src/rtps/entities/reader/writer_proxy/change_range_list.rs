@@ -299,6 +299,14 @@ impl ChangeRangeList {
             {
                 return;
             }
+            // A stored range holds exactly the numbers of `range`, and `range` merges with
+            // neither neighbour.
+            Ok(position) if self.can_overwrite_range_at(position, &range) => {
+                if let Some(stored) = self.get_range_at_mut(position) {
+                    *stored = range;
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -389,7 +397,12 @@ impl ChangeRangeList {
         }
 
         // The last page whose `first_sn` is `seq_num` or lower, or page 0 if there is none.
-        let page = self.pages.partition_point(|page| page.first_sn <= seq_num).saturating_sub(1);
+        let is_in_first_page = self.pages.get(1).is_none_or(|second| seq_num < second.first_sn);
+        let page = if is_in_first_page {
+            0
+        } else {
+            self.pages.partition_point(|page| page.first_sn <= seq_num).saturating_sub(1)
+        };
 
         // In that page, the first range whose `last_sn` is `seq_num` or higher.
         let index = self
@@ -439,6 +452,32 @@ impl ChangeRangeList {
         }
 
         RangePosition { page: position.page.saturating_add(1), index: 0 }
+    }
+
+    /// Whether the range at `position` holds exactly the numbers of `range`, and `range` merges
+    /// with neither the range before it nor the range after it.
+    fn can_overwrite_range_at(&self, position: RangePosition, range: &ChangeRange) -> bool {
+        let holds_same_numbers = self.get_range_at(position).is_some_and(|stored| {
+            stored.first_sn == range.first_sn && stored.last_sn == range.last_sn
+        });
+
+        if !holds_same_numbers {
+            return false;
+        }
+
+        let merges_with_previous = self
+            .get_position_before(position)
+            .and_then(|previous| self.get_range_at(previous))
+            .is_some_and(|previous| {
+                previous.last_sn == range.first_sn.previous() && previous.can_merge_with(range)
+            });
+        let after = RangePosition { page: position.page, index: position.index.saturating_add(1) };
+        let merges_with_next =
+            self.get_range_at(self.get_position_of_next_range(after)).is_some_and(|next| {
+                next.first_sn.previous() == range.last_sn && next.can_merge_with(range)
+            });
+
+        !merges_with_previous && !merges_with_next
     }
 
     /// Inserts `range` at `position`. If the range before or after it is consecutive and
@@ -755,6 +794,41 @@ mod tests {
         assert_eq!(list.get(sn(1)).map(|range| range.last_acknack), Some(requested_at));
         assert_eq!(list.get(sn(3)).map(|range| range.last_acknack), Some(None));
         assert_eq!(list.get(sn(5)).map(|range| range.last_acknack), Some(requested_at));
+    }
+
+    #[test]
+    fn a_range_replaced_by_one_with_the_same_numbers_leaves_the_other_ranges() {
+        let mut list = ChangeRangeList::new();
+        let requested_at = Some(Instant::now());
+        list.replace_range(ChangeRange::new(sn(1), sn(2), ChangeFromWriterStatusKind::Received));
+        list.replace_range(missing_range(3, 4, None));
+        list.replace_range(ChangeRange::new(sn(5), sn(6), ChangeFromWriterStatusKind::Irrelevant));
+
+        list.replace_range(missing_range(3, 4, requested_at));
+
+        assert_eq!(stored_ranges(&list), vec![(1, 2), (3, 4), (5, 6)]);
+        assert_eq!(list.get(sn(3)).map(|range| range.last_acknack), Some(requested_at));
+        assert_eq!(
+            list.get(sn(2)).map(|range| range.status),
+            Some(ChangeFromWriterStatusKind::Received)
+        );
+        assert_eq!(
+            list.get(sn(5)).map(|range| range.status),
+            Some(ChangeFromWriterStatusKind::Irrelevant)
+        );
+    }
+
+    #[test]
+    fn a_range_replaced_by_one_with_the_same_numbers_is_merged_with_the_next_range() {
+        let mut list = ChangeRangeList::new();
+        let requested_at = Some(Instant::now());
+        list.replace_range(missing_range(1, 3, None));
+        list.replace_range(missing_range(4, 6, requested_at));
+
+        list.replace_range(missing_range(1, 3, requested_at));
+
+        assert_eq!(stored_ranges(&list), vec![(1, 6)]);
+        assert_eq!(list.get(sn(1)).map(|range| range.last_acknack), Some(requested_at));
     }
 
     #[test]
