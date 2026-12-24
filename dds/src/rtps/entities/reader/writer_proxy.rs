@@ -321,6 +321,27 @@ impl WriterProxy {
         // DATA or the first heartbeat can close a hole before a previously recorded GAP.
         // Walk only the settled prefix, then release its buffered samples in order.
         self.advance_expected_sn_over_settled();
+
+        // Every buffered change is below `expected_sn`.
+        let expected_sn = self.expected_sn;
+        let is_every_change_released =
+            self.buffered_change.last().is_some_and(|change| change.sequence_number < expected_sn);
+
+        if is_every_change_released {
+            let flushed_changes: Vec<Arc<CacheChange>> =
+                std::mem::take(&mut self.buffered_change).into_iter().collect();
+            let flushed_bytes: usize =
+                flushed_changes.iter().map(|change| change.data_value().len()).sum();
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(flushed_bytes);
+            debug!(
+                "Flushed all {} buffered changes, expected_sn: {}",
+                flushed_changes.len(),
+                expected_sn.to_i64()
+            );
+
+            return flushed_changes;
+        }
+
         let mut flushed_changes = Vec::new();
 
         while let Some(change) = self.buffered_change.first() {
@@ -2203,6 +2224,51 @@ mod tests {
             vec![0u8; 4],
             None,
         ))
+    }
+
+    /// Marks `seq_nums` received and buffers a change for each.
+    fn receive_and_buffer(proxy: &mut WriterProxy, seq_nums: &[i64]) {
+        for seq_num in seq_nums {
+            proxy.mark_change_received(SequenceNumber::from_i64(*seq_num), None);
+            proxy.add_buffered_change(buffered_change(*seq_num));
+        }
+    }
+
+    fn flushed_sequence_numbers(proxy: &mut WriterProxy) -> Vec<i64> {
+        proxy
+            .flush_buffered_changes()
+            .iter()
+            .map(|change| change.sequence_number.to_i64())
+            .collect()
+    }
+
+    #[test]
+    fn flush_releases_every_buffered_change_below_the_cursor_in_ascending_order() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        receive_and_buffer(&mut proxy, &[4, 2, 3]);
+        assert_eq!(proxy.buffered_bytes, 12);
+
+        proxy.mark_change_received(SequenceNumber::from_i64(1), None);
+
+        assert_eq!(flushed_sequence_numbers(&mut proxy), vec![2, 3, 4]);
+        assert_eq!(proxy.expected_sn().to_i64(), 5);
+        assert_eq!(proxy.buffered_bytes, 0);
+        assert!(proxy.buffered_change.is_empty());
+    }
+
+    #[test]
+    fn flush_keeps_the_buffered_changes_above_the_cursor() {
+        let mut proxy = empty_writer_proxy();
+        proxy.set_expected_sn(SequenceNumber::from_i64(1));
+        receive_and_buffer(&mut proxy, &[2, 3, 6]);
+
+        proxy.mark_change_received(SequenceNumber::from_i64(1), None);
+
+        assert_eq!(flushed_sequence_numbers(&mut proxy), vec![2, 3]);
+        assert_eq!(proxy.expected_sn().to_i64(), 4);
+        assert_eq!(proxy.buffered_bytes, 4);
+        assert_eq!(proxy.buffered_change.len(), 1);
     }
 
     /// A hole the writer never fills would otherwise make the reader hold every later sample.

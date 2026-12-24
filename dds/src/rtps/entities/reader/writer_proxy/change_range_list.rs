@@ -398,17 +398,20 @@ impl ChangeRangeList {
 
         // The last page whose `first_sn` is `seq_num` or lower, or page 0 if there is none.
         let is_in_first_page = self.pages.get(1).is_none_or(|second| seq_num < second.first_sn);
+        let searched_sn = seq_num.to_i64();
         let page = if is_in_first_page {
             0
         } else {
-            self.pages.partition_point(|page| page.first_sn <= seq_num).saturating_sub(1)
+            self.pages
+                .partition_point(|page| page.first_sn.to_i64() <= searched_sn)
+                .saturating_sub(1)
         };
 
         // In that page, the first range whose `last_sn` is `seq_num` or higher.
         let index = self
             .pages
             .get(page)
-            .map(|page| page.ranges.partition_point(|range| range.last_sn < seq_num))
+            .map(|page| page.ranges.partition_point(|range| range.last_sn.to_i64() < searched_sn))
             .unwrap_or_default();
         let position = RangePosition { page, index };
 
