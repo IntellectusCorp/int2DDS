@@ -38,3 +38,5 @@ pub(crate) mod time_based_filter;
 
 #[cfg(test)]
 mod loan_tests;
+#[cfg(test)]
+mod waiting_samples_tests;
