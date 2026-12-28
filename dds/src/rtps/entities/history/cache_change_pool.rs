@@ -14,6 +14,8 @@ use super::cache_change::CacheChange;
 // the writer and reader histories clamp their requested cap to this.
 pub(crate) const MAX_POOL_CAP: usize = 1024;
 
+const MAX_POOLED_PAYLOAD_CAPACITY: usize = 64 * 1024;
+
 #[derive(Debug)]
 pub(crate) struct CacheChangePool {
     idle_changes: Vec<CacheChange>,
@@ -41,15 +43,17 @@ impl CacheChangePool {
     }
 
     /// Acquire a CacheChange from the pool. If empty, creates a new one.
-    /// The returned change's data_value retains its previous capacity.
+    /// The returned change's data_value retains its previous capacity, up to
+    /// `MAX_POOLED_PAYLOAD_CAPACITY`.
     pub(crate) fn acquire(&mut self) -> CacheChange {
         self.idle_changes.pop().unwrap_or_else(CacheChange::empty)
     }
 
     /// Return a CacheChange to the pool for reuse.
     /// Drops the change when the pool is already at capacity.
-    pub(crate) fn release(&mut self, change: CacheChange) {
+    pub(crate) fn release(&mut self, mut change: CacheChange) {
         if self.idle_changes.len() < self.cap {
+            change.trim_for_pool(MAX_POOLED_PAYLOAD_CAPACITY);
             self.idle_changes.push(change);
         }
     }

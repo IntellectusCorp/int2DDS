@@ -247,9 +247,8 @@ impl Parameter {
 
         match (self, other) {
             (Parameter::IntegerValue(a), Parameter::IntegerValue(b)) => a.cmp(b),
-            (Parameter::FloatValue(a), Parameter::FloatValue(b)) => {
-                a.partial_cmp(b).unwrap_or(Ordering::Equal)
-            }
+            // total_cmp keeps the order total when a NaN is present.
+            (Parameter::FloatValue(a), Parameter::FloatValue(b)) => a.total_cmp(b),
             (Parameter::String(a), Parameter::String(b)) => a.cmp(b),
             (Parameter::CharValue(a), Parameter::CharValue(b)) => a.cmp(b),
             (
