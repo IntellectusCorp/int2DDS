@@ -34,8 +34,8 @@ Add int2DDS to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-int2dds = "1.0.1"
-int2dds-derive = "1.0.1"
+int2dds = "1.0.2"
+int2dds-derive = "1.0.2"
 ```
 
 ### Basic Example

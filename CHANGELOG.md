@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-29
+
+Reliable delivery holds under concurrent writes and loss, each sample costs less
+to send and receive, and TCP gains a certificate policy and dial-only
+participants.
+
+### Added
+
+- Certificate policy for TLS over TCP: `int2dds.tls.crl_file` revokes
+  certificates, `int2dds.tls.allow_file` and `int2dds.tls.deny_file` list leaf
+  fingerprints, and `DomainParticipant::reload_tls_policy` re-reads the files
+  and closes only the connections the new policy refuses.
+  `int2dds.tls.crl_unknown_status` set to `allow` accepts a certificate whose
+  issuer has no CRL, and `int2dds.tls.crl_enforce_expiry` set to `true` rejects
+  one whose CRL is past its next update
+- Dial-only TCP participants: `int2dds.transport.TCPv4.bind_port` set to `-1`
+  connects to the initial peers without opening a listener, and discovery and
+  user data share the opened connection in both directions. `0` lets the OS pick
+  the port
+- `int2dds.transport.TCPv4.send_queue_bytes`, the bytes each outbound connection
+  may queue before new frames are refused. Default 8 MiB
+- A QUIC transport, driven through the enterprise library
+- `int2dds.initial_peers.multicast` (`INT2DDS_INITIAL_PEERS_MULTICAST`, default
+  `true`). `false` sends SPDP to the initial peers only, when at least one
+  unicast IPv4 peer is set
+- `--preserve-comments` in `int2dds-idl`, which carries `@name(key=value, ...)`
+  marker lines above a struct or member into the generated code
+- `INT2DDS_PRODUCT_VERSION` in `int2dds-ffi.h`, and `int2dds-idl --product`
+- An error logged once per direction when the OS caps a UDP socket buffer size
+  set through the environment
+
+### Changed
+
+- `int2dds.tls.verify_peer` defaults to `true`, so a client certificate is
+  required unless it is set to `false`. `int2dds.tls.server_name` no longer
+  defaults to `localhost`; without it only the name check is skipped
+- The GUID prefix of a TLS participant is derived from its certificate, and
+  messages whose prefix does not match the certificate of their connection are
+  dropped
+- A failed TCP dial is retried every 500 ms instead of backing off up to 30 s
+- A communication status is reset before its listener is called, so a status
+  consumed by a listener no longer triggers the entity's StatusCondition. Parent
+  listeners are called only for the statuses in their mask
+- The send and receive paths allocate and copy less per sample. Send settings
+  are read once; use the `env::set_*` functions to change them afterwards
+- `INT2DDS_TCP_PEER_SEARCH_SLOTS` is renamed to `INT2DDS_PEER_SEARCH_SLOTS`,
+  which QUIC shares, and the old name is no longer read.
+  `env::get_tcp_peer_search_slots` is renamed to `env::get_peer_search_slots`
+- Threads are named `int2-<action>-<target>`, within the 15-byte limit
+- `StructDef`, `StructMember`, `ResolvedStruct` and `ResolvedMember` in
+  `int2dds-idl` have a public `comments` field, which struct literals must set
+- The Python source package on the release page is named
+  `int2dds-<version>-python-sdist.tar.gz`
+
+### Fixed
+
+- Samples keep their sequence order when several threads write to one DataWriter
+- Reliable delivery: every HEARTBEAT carries its own count, a HEARTBEAT no
+  longer postpones the NACK_FRAG for missing fragments, a wholly lost sample is
+  requested while another one is short of fragments, and a reader no longer
+  skips samples buffered behind a gap
+- The user-data preemptive ACKNACK is sent with base 1, like the SEDP one
+- Each DATA and DATA_FRAG keeps the source timestamp in effect where it appears
+  in the message, and samples without a source timestamp are delivered with
+  `SampleInfo.source_timestamp` set to zero
+- Malformed RTPS lengths and counts return an error instead of ending the
+  process, `octetsToNextHeader` follows the endianness flag of its submessage,
+  and submessages after a zero-length PAD or INFO_TS are parsed
+- TypeLookup requests and replies go only to the participant they are meant for
+- A Publisher, Subscriber or Topic whose last user handle is dropped stays valid
+  while its children use it, and a deleted DataWriter or DataReader is freed
+- `get_publication_matched_status` resets `current_count_change`
+- A `char` outside Latin-1 in a sequence, an array or a dynamic type fails the
+  write instead of being truncated, and an RPC request that cannot be serialized
+  returns an error
+- The FFI field parser aligns 64-bit members to 4 bytes under XCDR2. A Mutable
+  type gets no field descriptors, so it cannot be content-filtered
+
 ## [1.0.1] - 2026-11-03
 
 Outbound TCP follows the pinned egress address, SEDP recovers a participant
@@ -501,7 +579,8 @@ repository were migrated together.
 - Unused C code-generation output in `idl` and unused declarations in the
   `hello_world` FFI example header.
 
-[unreleased]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.1...HEAD
+[unreleased]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/IntellectusCorp/int2DDS/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.8...v1.0.0
 [0.1.8]: https://github.com/IntellectusCorp/int2DDS/compare/v0.1.7...v0.1.8
