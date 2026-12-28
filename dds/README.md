@@ -23,7 +23,7 @@ autonomous driving, robotics, industrial automation, and defense.
 
 ```toml
 [dependencies]
-int2dds = "1.0.1"
+int2dds = "1.0.2"
 speedy = "0.8"
 log = "0.4"
 ```
