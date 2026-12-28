@@ -26,7 +26,8 @@ use crate::{
 /// more, and the span it walks is bounded only by what a peer put in a sequence number field.
 const MAX_GIVE_UP_REPORTS: i64 = 4096;
 
-#[derive(Clone)]
+/// State of one matched writer. Buffered changes must remain uniquely owned so
+/// the receive thread can update them before storage.
 pub(crate) struct WriterProxy {
     remote_writer_guid: Guid,
     remote_group_entity_id: EntityId,
