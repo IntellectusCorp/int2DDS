@@ -2192,7 +2192,6 @@ mod tests {
     /// that matches no label (what a C publisher writes for its default case).
     #[test]
     fn test_type_info_union_key_matches_derive() {
-        use int2dds::serialize::cdr::{PrimitiveSerialize, StringSerialize};
         use int2dds::topic::type_support::{DdsType, TypeSupport};
         use int2dds::xtypes::{
             deserialize_dynamic_data, DynamicTypeSupport, HasTypeObject, TypeRegistry,

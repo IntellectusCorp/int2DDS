@@ -47,11 +47,11 @@ impl CdrSerializerCommon for CdrSerializer {
 
     #[inline]
     fn align(&mut self, alignment: usize) {
-        // CDR alignment is relative to data start.
-        let header_size = self.header_size;
-        let data_len = self.buffer.len().saturating_sub(header_size);
+        // CDR alignment is relative to data start, or to the XCDR1 member value start.
+        let origin = self.origin;
+        let data_len = self.buffer.len().saturating_sub(origin);
         let aligned_data_len = (data_len + alignment - 1) & !(alignment - 1);
-        let target_len = header_size + aligned_data_len;
+        let target_len = origin + aligned_data_len;
         if target_len > self.buffer.len() {
             self.buffer.resize(target_len, 0);
         }

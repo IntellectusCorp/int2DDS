@@ -66,7 +66,7 @@ class CdrWriter:
         >>> data = writer.to_bytes()
     """
 
-    __slots__ = ("_buf", "_le", "_xcdr2", "_header_size", "_extensibility")
+    __slots__ = ("_buf", "_le", "_xcdr2", "_origin", "_extensibility")
 
     def __init__(
         self,
@@ -86,7 +86,7 @@ class CdrWriter:
         self._le = little_endian
         self._xcdr2 = xcdr2
         self._extensibility = extensibility
-        self._header_size = 0
+        self._origin = 0
 
         # Write encapsulation header
         self._write_encapsulation()
@@ -108,7 +108,7 @@ class CdrWriter:
 
         # Encapsulation header is always big-endian: [encap_id(2), options(2)]
         self._buf.extend(struct.pack(">HH", encap_id, 0))
-        self._header_size = 4
+        self._origin = 4
 
     def _require_xcdr2(self, what: str) -> None:
         """Guard XCDR2-only constructs against misuse on an XCDR1 writer."""
@@ -126,8 +126,9 @@ class CdrWriter:
         # XCDR2: max alignment capped at 4 bytes
         actual = min(alignment, 4) if self._xcdr2 else alignment
 
-        # Alignment is relative to data start (after encapsulation header)
-        stream_pos = len(self._buf) - self._header_size
+        # Alignment is relative to data start (after encapsulation header),
+        # or to the XCDR1 member value start
+        stream_pos = len(self._buf) - self._origin
         padding = (actual - (stream_pos % actual)) % actual
 
         if padding > 0:
@@ -441,22 +442,25 @@ class CdrWriter:
         if member_id > 0x0FFFFFFF:
             raise ValueError(f"member_id exceeds 28 bits: 0x{member_id:X}")
         self._align(4)
-        header_pos = len(self._buf)
         if member_id <= MAX_SHORT_MEMBER_ID:
             self._buf.extend(b"\x00\x00\x00\x00")
         else:
             self._buf.extend(b"\x00" * 12)
-        return header_pos
+        token = self._origin
+        self._origin = len(self._buf)
+        return token
 
     def write_member_v1_finalize(
-        self, header_pos: int, member_id: int, must_understand: bool = False
+        self, token: int, member_id: int, must_understand: bool = False
     ) -> None:
         """Backpatch a PL_CDR v1 member header, promoting to long form if needed."""
         flags = _MU_FLAG if must_understand else 0
         fmt16 = "<H" if self._le else ">H"
         fmt32 = "<I" if self._le else ">I"
         short_reserved = member_id <= MAX_SHORT_MEMBER_ID
-        content_start = header_pos + (4 if short_reserved else 12)
+        content_start = self._origin
+        header_pos = content_start - (4 if short_reserved else 12)
+        self._origin = token
         content_len = len(self._buf) - content_start
         if short_reserved and content_len <= MAX_SHORT_LENGTH:
             pid = flags | (member_id & 0x3FFF)

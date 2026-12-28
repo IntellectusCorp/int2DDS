@@ -77,28 +77,35 @@ pub(crate) fn extend_prim_slice<T: NativeBytes>(
 
 /// Build a `Vec<T>` of `count` elements from wire bytes supplied by `fill`.
 ///
-/// `fill` receives a slice of exactly `count * size_of::<T>()` bytes and must write all of
-/// them. Callers must have validated `count` against the bytes actually remaining (via
-/// `checked_capacity`) before calling, so this never over-allocates on a hostile length.
+/// `fill` receives a sink and must feed it exactly `count * size_of::<T>()` bytes, in order and
+/// possibly in several pieces. Callers must have validated `count` against the bytes actually
+/// remaining (via `checked_capacity`) before calling, so this never over-allocates on a hostile
+/// length.
 #[inline]
 pub(crate) fn read_prim_vec<T: NativeBytes>(
     count: usize,
     endianness: Endianness,
-    fill: impl FnOnce(&mut [u8]),
+    fill: impl FnOnce(&mut dyn FnMut(&[u8])),
 ) -> Vec<T> {
     let elem_size = std::mem::size_of::<T>();
+    let len = count * elem_size;
     let mut out: Vec<T> = Vec::with_capacity(count);
+    let mut written = 0;
 
-    // SAFETY: `with_capacity` reserved `count * elem_size` bytes, correctly aligned for
-    // `T`, so the byte view is valid to write. `fill` initializes every byte of it, and
-    // `T: NativeBytes` makes every resulting bit pattern a valid `T`, so `set_len` hands
-    // out only initialized, valid elements.
+    // SAFETY: `with_capacity` reserved `len` bytes, correctly aligned for `T`. They are written
+    // only through the raw pointer, and no reference to them is formed until the assertion has
+    // shown every byte initialized. `T: NativeBytes` makes every resulting bit pattern a valid
+    // `T`, so `set_len` hands out only initialized, valid elements.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), count * elem_size);
-        fill(bytes);
+        let dst = out.as_mut_ptr().cast::<u8>();
+        fill(&mut |src: &[u8]| {
+            assert!(src.len() <= len - written);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(written), src.len());
+            written += src.len();
+        });
+        assert_eq!(written, len);
         if elem_size > 1 && needs_swap(endianness) {
-            swap_in_place(bytes, elem_size);
+            swap_in_place(std::slice::from_raw_parts_mut(dst, len), elem_size);
         }
         out.set_len(count);
     }
@@ -152,7 +159,7 @@ mod tests {
             let want: Vec<u32> = (0..64u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
             let mut wire = Vec::new();
             extend_prim_slice(&mut wire, &want, e);
-            let got: Vec<u32> = read_prim_vec(want.len(), e, |dst| dst.copy_from_slice(&wire));
+            let got: Vec<u32> = read_prim_vec(want.len(), e, |sink| sink(&wire));
             assert_eq!(got, want, "{:?}", e);
         }
     }
@@ -163,7 +170,7 @@ mod tests {
         extend_prim_slice(&mut buf, &[] as &[u64], Endianness::BigEndian);
         assert_eq!(buf, vec![0xAA; 3]);
 
-        let got: Vec<u64> = read_prim_vec(0, Endianness::BigEndian, |dst| assert!(dst.is_empty()));
+        let got: Vec<u64> = read_prim_vec(0, Endianness::BigEndian, |_| {});
         assert!(got.is_empty());
     }
 }

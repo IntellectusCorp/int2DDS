@@ -61,6 +61,7 @@ impl Xcdr2Serializer {
     }
 
     /// Create XCDR serializer with type hash for type safety
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn with_type_hash(
         little_endian: bool,
         extensibility: ExtensibilityKind,
@@ -289,10 +290,10 @@ pub struct Xcdr2Deserializer<'a> {
     pub(super) endianness: Endianness,
     pub(super) data: &'a [u8],
     pub(super) position: usize,
-    header_size: usize,
     /// Whether the data uses XCDR2 encoding (affects alignment rules)
     /// XCDR2 limits maximum alignment to 4 bytes, while XCDR1 allows 8 bytes
     is_xcdr2: bool,
+    pub(crate) empty_budget: usize,
 }
 
 impl<'a> Xcdr2Deserializer<'a> {
@@ -300,7 +301,13 @@ impl<'a> Xcdr2Deserializer<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self, CdrError> {
         let (endianness, header_size, is_xcdr2) = parse_encapsulation_header(data)?;
 
-        Ok(Self { endianness, data: &data[header_size..], position: 0, header_size, is_xcdr2 })
+        Ok(Self {
+            endianness,
+            data: &data[header_size..],
+            position: 0,
+            is_xcdr2,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     /// Create deserializer without encapsulation header
@@ -310,8 +317,8 @@ impl<'a> Xcdr2Deserializer<'a> {
             endianness: endianness_from_bool(little_endian),
             data,
             position: 0,
-            header_size: 0,
             is_xcdr2: true, // Default to XCDR2 behavior
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         }
     }
 
@@ -324,7 +331,7 @@ impl<'a> Xcdr2Deserializer<'a> {
         self.data
     }
 
-    /// Align position to boundary (accounting for removed header)
+    /// Align position to boundary, relative to the body after the removed header
     /// XCDR2 limits maximum alignment to 4 bytes to reduce padding
     /// XCDR1 (CDR) allows full alignment (up to 8 bytes for double/i64/u64)
     pub(super) fn align(&mut self, alignment: usize) {
@@ -333,16 +340,15 @@ impl<'a> Xcdr2Deserializer<'a> {
         } else {
             alignment // XCDR1: no alignment limit
         };
-        align_position_with_header_offset(&mut self.position, actual_alignment, self.header_size);
+        align_position_with_header_offset(&mut self.position, actual_alignment, 0);
     }
 
     /// Check if enough data is available
     #[inline]
     pub(super) fn check_available(&self, size: usize) -> Result<(), CdrError> {
-        if self.position + size > self.data.len() {
-            Err(CdrError::InsufficientData)
-        } else {
-            Ok(())
+        match self.position.checked_add(size) {
+            Some(end) if end <= self.data.len() => Ok(()),
+            _ => Err(CdrError::InsufficientData),
         }
     }
 
@@ -357,6 +363,14 @@ impl<'a> Xcdr2Deserializer<'a> {
         Ok(count)
     }
 
+    /// Preallocation for a wire-declared count of `T`: clamped to the bytes left and to
+    /// `MAX_PREALLOC_BYTES`, never an error (elements may take no bytes on the wire).
+    #[inline]
+    pub(crate) fn capacity_hint<T>(&self, count: usize) -> usize {
+        let remaining = self.data.len().saturating_sub(self.position);
+        count.min(remaining).min(super::MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1))
+    }
+
     /// Read DHEADER (4-byte object size for APPENDABLE/MUTABLE types)
     pub fn read_dheader(&mut self) -> Result<u32, CdrError> {
         self.deserialize_u32()
@@ -367,6 +381,19 @@ impl<'a> Xcdr2Deserializer<'a> {
         self.check_available(bytes)?;
         self.position += bytes;
         Ok(())
+    }
+
+    /// Skip what is left of the member that started at `member_start`. Reading past its
+    /// declared length is an error.
+    pub fn end_member(&mut self, member_start: usize, member_length: u32) -> Result<(), CdrError> {
+        let consumed = self.position - member_start;
+        match (member_length as usize).checked_sub(consumed) {
+            Some(rest) => self.skip(rest),
+            None => Err(CdrError::DeserializationError(format!(
+                "Member read {} bytes but its header declares {}",
+                consumed, member_length
+            ))),
+        }
     }
 
     /// Begin reading a struct with DHEADER (for APPENDABLE/MUTABLE types)
@@ -435,6 +462,7 @@ impl<'a> Xcdr2Deserializer<'a> {
 
     /// Peek at the next member header without consuming it
     /// Returns Some((member_id, member_length)) or None if at end of struct
+    #[deprecated(note = "to be removed in the next minor release")]
     pub fn peek_member_header(&self, object_end_position: usize) -> Option<(u32, u32)> {
         use super::MemberHeader;
 

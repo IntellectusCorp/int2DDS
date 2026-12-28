@@ -26,54 +26,41 @@ impl<'a> CdrInput<'a> {
     // Copy out.len() bytes starting at body offset into out. Caller guarantees
     // offset + out.len() <= len() (checked via check_available).
     pub(crate) fn copy_to(&self, offset: usize, out: &mut [u8]) {
-        match self {
-            CdrInput::Contiguous(data) => {
-                out.copy_from_slice(&data[offset..offset + out.len()]);
-            }
-            CdrInput::Chained { chunks, skip } => {
-                let mut written = 0;
-                let mut pos = offset + skip;
-                let mut chunk_start = 0;
-                for chunk in chunks.iter() {
-                    if written == out.len() {
-                        break;
-                    }
-                    let chunk_end = chunk_start + chunk.len();
-                    if pos < chunk_end {
-                        let within = pos - chunk_start;
-                        let take = (chunk.len() - within).min(out.len() - written);
-                        out[written..written + take].copy_from_slice(&chunk[within..within + take]);
-                        written += take;
-                        pos += take;
-                    }
-                    chunk_start = chunk_end;
-                }
-            }
-        }
+        let mut written = 0;
+        self.for_each_slice(offset, out.len(), |src| {
+            out[written..written + src.len()].copy_from_slice(src);
+            written += src.len();
+        });
     }
 
     // Copy len bytes starting at offset into a fresh Vec without zero-filling.
     pub(crate) fn copy_to_vec(&self, offset: usize, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        self.for_each_slice(offset, len, |src| out.extend_from_slice(src));
+        out
+    }
+
+    pub(crate) fn for_each_slice(&self, offset: usize, len: usize, mut f: impl FnMut(&[u8])) {
         match self {
-            CdrInput::Contiguous(data) => data[offset..offset + len].to_vec(),
+            CdrInput::Contiguous(data) => f(&data[offset..offset + len]),
             CdrInput::Chained { chunks, skip } => {
-                let mut out = Vec::with_capacity(len);
+                let mut visited = 0;
                 let mut pos = offset + skip;
                 let mut chunk_start = 0;
                 for chunk in chunks.iter() {
-                    if out.len() == len {
+                    if visited == len {
                         break;
                     }
                     let chunk_end = chunk_start + chunk.len();
                     if pos < chunk_end {
                         let within = pos - chunk_start;
-                        let take = (chunk.len() - within).min(len - out.len());
-                        out.extend_from_slice(&chunk[within..within + take]);
+                        let take = (chunk.len() - within).min(len - visited);
+                        f(&chunk[within..within + take]);
+                        visited += take;
                         pos += take;
                     }
                     chunk_start = chunk_end;
                 }
-                out
             }
         }
     }

@@ -28,7 +28,7 @@ namespace Int2Dds.Cdr
 
         private readonly byte[] _data;
         private int _pos;
-        private readonly int _headerSize;
+        private int _origin;
         private readonly bool _littleEndian;
         private readonly bool _xcdr2;
 
@@ -41,7 +41,7 @@ namespace Int2Dds.Cdr
             if (data == null) throw new ArgumentNullException(nameof(data));
             _data = data;
             (_littleEndian, _xcdr2) = ParseEncapsulationHeader(data);
-            _headerSize = 4;
+            _origin = 4;
             _pos = 4; // skip encapsulation header
         }
 
@@ -98,7 +98,7 @@ namespace Int2Dds.Cdr
             _data = data;
             _littleEndian = littleEndian;
             _xcdr2 = xcdr2;
-            _headerSize = 0;
+            _origin = 0;
             _pos = 0;
         }
 
@@ -126,9 +126,9 @@ namespace Int2Dds.Cdr
             if (alignment <= 1) return;
 
             int actual = _xcdr2 ? Math.Min(alignment, 4) : alignment;
-            int streamPos = _pos - _headerSize;
+            int streamPos = _pos - _origin;
             int aligned = (streamPos + actual - 1) & ~(actual - 1);
-            int newPos = aligned + _headerSize;
+            int newPos = aligned + _origin;
 
             if (newPos > _data.Length)
                 throw new CdrUnderflowException("Alignment would exceed buffer.");
@@ -486,6 +486,18 @@ namespace Int2Dds.Cdr
 
             _pos += 4;
             return (rawPid, length, mustUnderstand, false);
+        }
+
+        public int MemberV1Begin()
+        {
+            int token = _origin;
+            _origin = _pos;
+            return token;
+        }
+
+        public void MemberV1End(int token)
+        {
+            _origin = token;
         }
     }
 }

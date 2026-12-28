@@ -1,10 +1,16 @@
-use crate::codegen::utils::is_unbounded_string;
+use crate::codegen::type_struct::lc_hint_for_method;
+use crate::codegen::union_ops::wrap_with_emheader;
+use crate::codegen::utils::{is_unbounded_string, SerializationMethod, TryConstructKind};
 use quote::quote;
 
 pub struct KeyFieldInfo {
     pub ident: syn::Ident,
     pub field_type: syn::Type,
-    pub member_id: Option<u32>, // @id attribute value, None if not specified
+    pub resolved_member_id: u32,
+    pub must_understand: bool,
+    pub method: SerializationMethod,
+    pub bound: Option<usize>,
+    pub try_construct: TryConstructKind,
 }
 
 pub fn generate_key_methods(
@@ -67,34 +73,91 @@ fn generate_key_impls_from_fields(
     assert!(!fields.is_empty());
     let mut sorted_fields: Vec<_> = fields.iter().collect();
 
-    sorted_fields.sort_by_key(|f| f.member_id.unwrap_or(u32::MAX));
+    sorted_fields.sort_by_key(|f| f.resolved_member_id);
 
     let key_fields: Vec<_> = sorted_fields.iter().map(|f| &f.ident).collect();
     let key_types: Vec<_> = sorted_fields.iter().map(|f| &f.field_type).collect();
+    let key_member_ids: Vec<_> = sorted_fields.iter().map(|f| f.resolved_member_id).collect();
+    let key_count = sorted_fields.len();
+    let key_indices: Vec<_> = (0..key_count).collect();
+    let mutable_key_writes: Vec<_> = sorted_fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            let member_id = f.resolved_member_id;
+            wrap_with_emheader(
+                quote! { #member_id },
+                f.must_understand,
+                lc_hint_for_method(f.method, crate_path),
+                quote! { XcdrSerialize::serialize_xcdr(&typed_data.#ident, serializer)?; },
+            )
+        })
+        .collect();
+    let key_bound_checks: proc_macro2::TokenStream = sorted_fields
+        .iter()
+        .map(|f| {
+            crate::codegen::field_ops::gen_bound_write_check(
+                &f.ident,
+                &f.field_type,
+                f.bound,
+                &quote! { typed_data },
+                crate_path,
+            )
+        })
+        .collect();
+    let check_key_bounds = if key_bound_checks.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            (|| -> #crate_path::serialize::cdr::CdrResult<()> {
+                #key_bound_checks
+                Ok(())
+            })()
+            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+        }
+    };
+    let received_key_bound_checks: proc_macro2::TokenStream = sorted_fields
+        .iter()
+        .map(|f| {
+            crate::codegen::field_ops::gen_bound_read_check(
+                &f.ident,
+                &f.field_type,
+                f.bound,
+                f.try_construct,
+                &quote! { key_holder },
+                crate_path,
+            )
+        })
+        .collect();
+    let check_received_key_bounds = if received_key_bound_checks.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            (|| -> #crate_path::serialize::cdr::CdrResult<()> {
+                #received_key_bound_checks
+                Ok(())
+            })()
+            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+        }
+    };
     let is_single_unbounded_string =
         sorted_fields.len() == 1 && is_unbounded_string(&sorted_fields[0].field_type);
 
     let bytes_post_process = if is_single_unbounded_string {
         quote! {
             // Drop the 4-byte encapsulation prefix; CDR alignment was relative to it.
-            let mut bytes = serializer.into_bytes();
-            bytes.drain(..4);
-            while bytes.len() > 1 && bytes[bytes.len() - 1] == 0 {
-                let prev_byte = bytes[bytes.len() - 2];
-                if prev_byte == 0 {
-                    bytes.pop();
-                } else {
-                    break;
-                }
+            let bytes = serializer.into_bytes();
+            let mut end = bytes.len();
+            while end > 5 && bytes[end - 1] == 0 && bytes[end - 2] == 0 {
+                end -= 1;
             }
-            Ok(std::sync::Arc::from(bytes))
+            Ok(std::sync::Arc::from(&bytes[4..end]))
         }
     } else {
         quote! {
             // Drop the 4-byte encapsulation prefix; CDR alignment was relative to it.
-            let mut bytes = serializer.into_bytes();
-            bytes.drain(..4);
-            Ok(std::sync::Arc::from(bytes))
+            let bytes = serializer.into_bytes();
+            Ok(std::sync::Arc::from(&bytes[4..]))
         }
     };
 
@@ -148,6 +211,7 @@ fn generate_key_impls_from_fields(
                             "Type mismatch for key payload serialization".to_string(),
                         )
                     })?;
+                    #check_key_bounds
                     let mut serializer = CdrSerializer::with_capacity(false, 64);
                     serializer.write_encapsulation_header()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
@@ -159,31 +223,43 @@ fn generate_key_impls_from_fields(
                     )*
                     Ok(std::sync::Arc::from(serializer.into_bytes().into_boxed_slice()))
                 }
-                // XCDR2: PLAIN_CDR2 (Final) or DELIMITED_CDR2 (Appendable/Mutable) key members.
+                // XCDR2: PLAIN_CDR2 (Final), DELIMITED_CDR2 (Appendable) or PL_CDR2 (Mutable) key members.
                 SerializationFormat::Xcdr { extensibility_kind, .. } => {
                     let typed_data = data.downcast_ref::<#full_type>().ok_or_else(|| {
                         #crate_path::dcps::core::error::DdsError::Error(
                             "Type mismatch for key payload serialization".to_string(),
                         )
                     })?;
+                    #check_key_bounds
                     let mut serializer = Xcdr2Serializer::with_capacity(true, *extensibility_kind, 64);
                     serializer.write_encapsulation_header()
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
-                    let dheader_pos = if matches!(extensibility_kind, ExtensibilityKind::Final) {
-                        None
-                    } else {
-                        Some(serializer.begin_struct()
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?)
-                    };
-                    #(
-                        XcdrSerialize::serialize_xcdr(&typed_data.#key_fields, &mut serializer)
-                            .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(
-                                format!("Failed to serialize field {}: {}", stringify!(#key_fields), e)
-                            ))?;
-                    )*
-                    if let Some(size_pos) = dheader_pos {
-                        serializer.end_struct(size_pos)
+                    if matches!(extensibility_kind, ExtensibilityKind::Mutable) {
+                        // Same EMHEADER framing as the data path's mutable members.
+                        let mut write_members = || -> #crate_path::serialize::xcdr::XcdrResult<()> {
+                            let size_pos = serializer.begin_struct()?;
+                            #(#mutable_key_writes)*
+                            serializer.end_struct(size_pos)
+                        };
+                        write_members()
                             .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                    } else {
+                        let dheader_pos = if matches!(extensibility_kind, ExtensibilityKind::Final) {
+                            None
+                        } else {
+                            Some(serializer.begin_struct()
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?)
+                        };
+                        #(
+                            XcdrSerialize::serialize_xcdr(&typed_data.#key_fields, &mut serializer)
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(
+                                    format!("Failed to serialize field {}: {}", stringify!(#key_fields), e)
+                                ))?;
+                        )*
+                        if let Some(size_pos) = dheader_pos {
+                            serializer.end_struct(size_pos)
+                                .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                        }
                     }
                     Ok(std::sync::Arc::from(serializer.into_bytes().into_boxed_slice()))
                 }
@@ -247,6 +323,48 @@ fn generate_key_impls_from_fields(
                     deserializer.end_struct(object_size, start_position)
                         .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
                 }
+                // XCDR2 PL_CDR2 (Mutable): DHEADER, then an EMHEADER per key member.
+                0x000A | 0x000B => {
+                    let mut deserializer = Xcdr2Deserializer::new(payload)
+                        .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                    let mut read_members = || -> #crate_path::serialize::xcdr::XcdrResult<()> {
+                        use #crate_path::serialize::core::SerializationError;
+                        let mut seen = [false; #key_count];
+                        let (object_size, start_position) = deserializer.begin_struct()?;
+                        let object_end = start_position + object_size as usize;
+                        while deserializer.position() < object_end {
+                            let (member_id, member_length, must_understand) =
+                                deserializer.read_member_header_full()?;
+                            let member_start = deserializer.position();
+                            match member_id {
+                                #(
+                                    #key_member_ids => {
+                                        key_holder.#key_fields = <#key_types as XcdrDeserialize>::deserialize_xcdr(&mut deserializer)?;
+                                        seen[#key_indices] = true;
+                                    }
+                                )*
+                                _ if must_understand => {
+                                    return Err(SerializationError::DeserializationError(format!(
+                                        "Unknown required member with id {}", member_id
+                                    )));
+                                }
+                                _ => {}
+                            }
+                            deserializer.end_member(member_start, member_length)?;
+                        }
+                        deserializer.end_struct(object_size, start_position)?;
+                        #(
+                            if !seen[#key_indices] {
+                                return Err(SerializationError::DeserializationError(format!(
+                                    "Missing key member: {}", stringify!(#key_fields)
+                                )));
+                            }
+                        )*
+                        Ok(())
+                    };
+                    read_members()
+                        .map_err(|e| #crate_path::dcps::core::error::DdsError::Error(e.to_string()))?;
+                }
                 // XCDR1 CDR_BE/CDR_LE/PL_CDR: read endianness from the header.
                 _ => {
                     let mut deserializer = CdrDeserializer::new(payload)
@@ -259,41 +377,48 @@ fn generate_key_impls_from_fields(
                     )*
                 }
             }
+            #check_received_key_bounds
 
             Ok(Box::new(key_holder))
         }
 
     };
 
-    // Per RTPS KeyHash step 5: raw (zero-padded to 16) iff the KeyHolder's *maximum*
-    // serialized size is <= 16; otherwise MD5 of the actual stream. An unbounded key
-    // member (e.g. single unbounded string) has no finite maximum => always MD5.
     let compute_logic = quote! {
         match self.serialize_key(data) {
-            Ok(cdr_data) => {
-                match <#full_type as #crate_path::serialize::KeyHolder>::key_holder_max_size() {
-                    Some(max_size) if max_size <= 16 => {
-                        #crate_path::common::instance_handle::InstanceHandle::from_key_cdr(&cdr_data)
-                    }
-                    _ => {
-                        #crate_path::common::instance_handle::InstanceHandle::from_key_cdr_hashed(&cdr_data)
-                    }
-                }
-            }
+            Ok(cdr_data) => self.compute_key_from_serialized_key(data, &cdr_data),
             Err(e) => {
-                log::error!("Warning: Key serialization failed for type {}: {:?}. Using NIL instance handle.",
+                #crate_path::log::error!("Warning: Key serialization failed for type {}: {:?}. Using NIL instance handle.",
                     std::any::type_name::<#full_type>(), e);
                 #crate_path::common::instance_handle::InstanceHandle::NIL
             }
         }
     };
 
+    // Per RTPS KeyHash step 5: raw (zero-padded to 16) iff the KeyHolder's *maximum*
+    // serialized size is <= 16; otherwise MD5 of the actual stream. An unbounded key
+    // member (e.g. single unbounded string) has no finite maximum => always MD5.
     let compute_key_impl = quote! {
         fn compute_key(&self, data: &dyn std::any::Any) -> #crate_path::common::instance_handle::InstanceHandle {
             if data.downcast_ref::<#full_type>().is_some() {
                 #compute_logic
             } else {
                 #crate_path::common::instance_handle::InstanceHandle::NIL
+            }
+        }
+
+        fn compute_key_from_serialized_key(
+            &self,
+            _data: &dyn std::any::Any,
+            serialized_key: &[u8],
+        ) -> #crate_path::common::instance_handle::InstanceHandle {
+            match <#full_type as #crate_path::serialize::KeyHolder>::key_holder_max_size() {
+                Some(max_size) if max_size <= 16 => {
+                    #crate_path::common::instance_handle::InstanceHandle::from_key_cdr(serialized_key)
+                }
+                _ => {
+                    #crate_path::common::instance_handle::InstanceHandle::from_key_cdr_hashed(serialized_key)
+                }
             }
         }
     };

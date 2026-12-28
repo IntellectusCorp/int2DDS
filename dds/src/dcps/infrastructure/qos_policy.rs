@@ -60,7 +60,6 @@ use crate::{
         time::Duration,
         types::{deserialize_i32_or_unlimited, serialize_i32_or_unlimited, LENGTH_UNLIMITED},
     },
-    serialize::cdr::serializer::primitive::PrimitiveSerialize,
     topic::type_support::DdsType,
 };
 

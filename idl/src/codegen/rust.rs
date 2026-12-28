@@ -395,13 +395,7 @@ impl<'a> RustGen<'a> {
 
         // @default
         if let Some(default) = &m.default_value {
-            match default {
-                ConstValue::Int(v) => dds_attrs.push(format!("default = {}", v)),
-                ConstValue::Float(v) => dds_attrs.push(format!("default = {}", v)),
-                ConstValue::Str(v) => dds_attrs.push(format!("default = \"{}\"", v)),
-                ConstValue::Bool(v) => dds_attrs.push(format!("default = {}", v)),
-                ConstValue::Ident(v) => dds_attrs.push(format!("default = {}", v)),
-            }
+            dds_attrs.push(format!("default = {}", self.default_rust(default, &m.resolved_type)));
         }
 
         // Check for bound on string/wstring/sequence/map
@@ -464,6 +458,32 @@ impl<'a> RustGen<'a> {
         let field_name =
             naming::escape_keyword(&naming::to_snake_case(&m.name), naming::TargetLang::Rust);
         self.line(&format!("pub {}: {},", field_name, final_type));
+    }
+
+    /// `#[dds(default = ...)]` value. A constant of this file is inlined as its literal so the
+    /// field type decides the literal's type; any other identifier is an enumerator of the
+    /// member's enum type, else an external constant.
+    fn default_rust(&self, value: &ConstValue, ty: &ResolvedType) -> String {
+        let ident = match value {
+            ConstValue::Int(v) => return v.to_string(),
+            ConstValue::Float(v) => return v.to_string(),
+            ConstValue::Str(v) => return format!("\"{}\"", v),
+            ConstValue::Bool(v) => return v.to_string(),
+            ConstValue::Ident(v) => v,
+        };
+        let name = ident.rsplit("::").next().unwrap_or(ident);
+        let name = match self.model.constants.iter().find(|c| c.name == name).map(|c| &c.value) {
+            Some(ConstValue::Ident(target)) => target.rsplit("::").next().unwrap_or(target),
+            Some(literal) => return self.default_rust(literal, ty),
+            None => name,
+        };
+        if matches!(ty, ResolvedType::Enum(_)) {
+            let variant =
+                naming::escape_keyword(&naming::to_pascal_case(name), naming::TargetLang::Rust);
+            format!("{}::{}", self.type_to_rust(ty), variant)
+        } else {
+            naming::escape_keyword(&naming::to_screaming_snake(name), naming::TargetLang::Rust)
+        }
     }
 
     fn type_to_rust(&self, ty: &ResolvedType) -> String {

@@ -18,6 +18,7 @@ pub struct CdrSerializer {
     pub(super) endianness: Endianness,
     pub(super) buffer: Vec<u8>,
     pub(super) header_size: usize,
+    pub(super) origin: usize,
     pub(super) extensibility: ExtensibilityKind,
 }
 
@@ -27,6 +28,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Appendable,
         }
     }
@@ -36,6 +38,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Mutable,
         }
     }
@@ -45,6 +48,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::with_capacity(capacity),
             header_size: 0,
+            origin: 0,
             extensibility: ExtensibilityKind::Appendable,
         }
     }
@@ -54,6 +58,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer: Vec::new(),
             header_size: 0,
+            origin: 0,
             extensibility,
         }
     }
@@ -68,6 +73,7 @@ impl CdrSerializer {
             endianness: endianness_from_bool(little_endian),
             buffer,
             header_size: 0,
+            origin: 0,
             extensibility,
         }
     }
@@ -89,6 +95,7 @@ impl CdrSerializer {
         self.buffer.extend_from_slice(&encap_id.to_be_bytes());
         self.buffer.extend_from_slice(&0x0000u16.to_be_bytes());
         self.header_size = 4;
+        self.origin = 4;
 
         Ok(())
     }
@@ -135,7 +142,10 @@ impl CdrSerializer {
         }
 
         let content_start = self.buffer.len();
-        write_value(self)?;
+        let origin = std::mem::replace(&mut self.origin, content_start);
+        let written = write_value(self);
+        self.origin = origin;
+        written?;
         let content_len = self.buffer.len() - content_start;
 
         let flags: u16 = if must_understand { 0x4000 } else { 0 };
@@ -191,6 +201,24 @@ pub struct CdrDeserializer<'a> {
     pub(super) endianness: Endianness,
     pub(super) input: CdrInput<'a>,
     pub(super) position: usize,
+    origin: usize,
+    end: usize,
+    // Up to 3 bytes of padding the sender did not record may precede `end`.
+    padding_unknown: bool,
+    pub(super) empty_budget: usize,
+}
+
+// Body length without the trailing padding recorded in options[1] (XTypes 1.3 §7.6.3.1.2),
+// and whether unrecorded padding may remain. Padding is attached only when the length is a
+// multiple of 4.
+fn body_end(input: &CdrInput, options_lsb: u8) -> (usize, bool) {
+    let len = input.len();
+    let padding = (options_lsb & 0x3) as usize;
+    if len.is_multiple_of(4) {
+        (len.saturating_sub(padding), padding == 0)
+    } else {
+        (len, false)
+    }
 }
 
 impl<'a> CdrDeserializer<'a> {
@@ -207,7 +235,17 @@ impl<'a> CdrDeserializer<'a> {
             _ => return Err(CdrError::InvalidEncapsulation(encap_id)),
         };
 
-        Ok(Self { endianness, input: CdrInput::Contiguous(&data[4..]), position: 0 })
+        let input = CdrInput::Contiguous(&data[4..]);
+        let (end, padding_unknown) = body_end(&input, data[3]);
+        Ok(Self {
+            endianness,
+            input,
+            position: 0,
+            origin: 0,
+            end,
+            padding_unknown,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     pub fn new_without_header(data: &'a [u8], little_endian: bool) -> Self {
@@ -215,6 +253,10 @@ impl<'a> CdrDeserializer<'a> {
             endianness: endianness_from_bool(little_endian),
             input: CdrInput::Contiguous(data),
             position: 0,
+            origin: 0,
+            end: data.len(),
+            padding_unknown: true,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
         }
     }
 
@@ -237,19 +279,56 @@ impl<'a> CdrDeserializer<'a> {
             _ => return Err(CdrError::InvalidEncapsulation(encap_id)),
         };
 
-        Ok(Self { endianness, input: CdrInput::Chained { chunks, skip: 4 }, position: 0 })
+        let input = CdrInput::Chained { chunks, skip: 4 };
+        let (end, padding_unknown) = body_end(&input, header[3]);
+        Ok(Self {
+            endianness,
+            input,
+            position: 0,
+            origin: 0,
+            end,
+            padding_unknown,
+            empty_budget: super::MAX_EMPTY_ELEMENT_BYTES,
+        })
     }
 
     pub(super) fn align(&mut self, alignment: usize) {
-        align_position_with_header_offset(&mut self.position, alignment, 0);
+        let mut offset = self.position - self.origin;
+        align_position_with_header_offset(&mut offset, alignment, 0);
+        self.position = self.origin + offset;
     }
 
     #[inline]
     pub(super) fn check_available(&self, size: usize) -> Result<(), CdrError> {
-        if self.position + size > self.input.len() {
-            Err(CdrError::InsufficientData)
-        } else {
-            Ok(())
+        match self.position.checked_add(size) {
+            Some(end) if end <= self.end => Ok(()),
+            _ => Err(CdrError::InsufficientData),
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.end.saturating_sub(self.position)
+    }
+
+    /// Reads one APPENDABLE member; `None` when the sample ended before it. For a sender that
+    /// did not record its padding, a short read within the last 3 bytes is that padding and
+    /// also ends the sample (RTI rule); otherwise a short read is a truncated member.
+    pub fn read_appendable_member<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, CdrError>,
+    ) -> Result<Option<T>, CdrError> {
+        let remaining = self.remaining();
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let start = self.position;
+        match read(self) {
+            Ok(value) => Ok(Some(value)),
+            Err(CdrError::InsufficientData) if self.padding_unknown && remaining < 4 => {
+                self.position = start + remaining;
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -262,6 +341,13 @@ impl<'a> CdrDeserializer<'a> {
     ) -> Result<usize, CdrError> {
         self.check_available(count.saturating_mul(min_elem_size.max(1)))?;
         Ok(count)
+    }
+
+    /// Preallocation for a wire-declared count of `T`: clamped to the bytes left and to
+    /// `MAX_PREALLOC_BYTES`, never an error (elements may take no bytes on the wire).
+    #[inline]
+    pub(super) fn capacity_hint<T>(&self, count: usize) -> usize {
+        count.min(self.remaining()).min(super::MAX_PREALLOC_BYTES / std::mem::size_of::<T>().max(1))
     }
 
     pub fn read_parameter_header(&mut self) -> Result<PlCdrMemberHeader, CdrError> {
@@ -306,8 +392,18 @@ impl<'a> CdrDeserializer<'a> {
         Ok(PlCdrMemberHeader::Short { pid: raw_pid, length, must_understand })
     }
 
+    pub fn read_member_with_v1<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let origin = std::mem::replace(&mut self.origin, self.position);
+        let value = read(self);
+        self.origin = origin;
+        value
+    }
+
     pub fn is_at_sentinel(&self) -> bool {
-        if self.position + 4 > self.input.len() {
+        if self.position + 4 > self.end {
             return false;
         }
         let pid_bytes = self.input.read_array::<2>(self.position);
@@ -319,6 +415,19 @@ impl<'a> CdrDeserializer<'a> {
         self.check_available(n)?;
         self.position += n;
         Ok(())
+    }
+
+    /// Skip what is left of the member that started at `member_start`. Reading past its
+    /// declared length is an error.
+    pub fn end_member(&mut self, member_start: usize, member_length: u32) -> Result<(), CdrError> {
+        let consumed = self.position - member_start;
+        match (member_length as usize).checked_sub(consumed) {
+            Some(rest) => self.skip(rest),
+            None => Err(CdrError::DeserializationError(format!(
+                "Member read {} bytes but its header declares {}",
+                consumed, member_length
+            ))),
+        }
     }
 }
 
