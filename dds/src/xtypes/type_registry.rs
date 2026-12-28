@@ -314,7 +314,9 @@ pub fn build_minimal_closure(
     let mut out: Vec<(EquivalenceHash, EquivalenceHash, MinimalTypeObject)> = Vec::new();
 
     loop {
-        let mut progressed = false;
+        // The length tells whether a pass got on. With a flag for it, rustc 1.89 can crash on aarch64:
+        // LLVM's SelectOptimize makes an invalid block of it.
+        let before = out.len();
         for i in 0..n {
             if done[i] || !deps[i].iter().all(|&j| done[j]) {
                 continue;
@@ -323,10 +325,9 @@ pub fn build_minimal_closure(
             let min_hash = spec_hash(&TypeObject::Minimal(min.clone()));
             resolved.insert(keys[i], min_hash);
             done[i] = true;
-            progressed = true;
             out.push((keys[i], min_hash, min));
         }
-        if !progressed {
+        if out.len() == before {
             break;
         }
     }
