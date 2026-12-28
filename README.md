@@ -38,6 +38,12 @@ int2dds = "1.0.1"
 int2dds-derive = "1.0.1"
 ```
 
+The C# binding is on NuGet as `Int2Dds`, with the native library bundled:
+
+```bash
+dotnet add package Int2Dds
+```
+
 ### Basic Example
 
 <details>
@@ -262,7 +268,7 @@ dotnet build csharp/Int2Dds.sln -c Release
 dotnet test csharp/tests/Int2Dds.Tests/Int2Dds.Tests.csproj -c Release
 ```
 
-The C# build does **not** auto-copy the native FFI dll. Copy it next to the executable before running an example:
+A source build does **not** auto-copy the native FFI dll; the `Int2Dds` NuGet package bundles it, so this step applies only here. Copy it next to the executable before running an example:
 
 ```bash
 # Windows; adjust the TFM (net8.0, net6.0, …) as needed
@@ -271,7 +277,7 @@ cp target/release/int2dds_ffi.dll csharp/examples/HelloWorldPub/bin/Release/net8
 
 > Run from an ASCII path — the FFI loader currently fails silently on paths containing non-ASCII characters (e.g. Korean).
 
-See [csharp/](csharp/) for projects and examples.
+See [csharp/README.md](csharp/README.md) for the full guide.
 
 ### 4. Python binding
 
