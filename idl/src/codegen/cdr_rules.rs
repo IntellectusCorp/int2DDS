@@ -19,6 +19,16 @@ pub(crate) fn element_needs_dheader(element: &ResolvedType) -> bool {
     )
 }
 
+/// Whether XCDR2 frames an array of `element` with a DHEADER. The dimensions of a
+/// multi-dimensional array are nested `Array`s but form one array, so the innermost element
+/// decides and only the outermost dimension carries the header.
+pub(crate) fn array_needs_dheader(element: &ResolvedType) -> bool {
+    match element {
+        ResolvedType::Array { element, .. } => array_needs_dheader(element),
+        _ => element_needs_dheader(element),
+    }
+}
+
 /// Check if a type has variable-length serialized representation.
 pub(crate) fn type_is_variable_length(model: &IdlModel, ty: &ResolvedType) -> bool {
     match ty {

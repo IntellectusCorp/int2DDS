@@ -1187,7 +1187,7 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
             }
             ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(8),
             ResolvedType::F128 => Some(16),
-            ResolvedType::Array { element, size } if !cdr_rules::element_needs_dheader(element) => {
+            ResolvedType::Array { element, size } if !cdr_rules::array_needs_dheader(element) => {
                 fixed(element).map(|e| e * u64::from(*size))
             }
             _ => None,
@@ -1894,6 +1894,19 @@ fn write_value(
     depth: usize,
     ind: &str,
 ) -> Result<String, String> {
+    write_element(model, ty, expr, depth, ind, false)
+}
+
+/// `write_value` where `inner_dimension` tells that `ty`, if an array, is a dimension of the array
+/// around it.
+fn write_element(
+    model: &IdlModel,
+    ty: &ResolvedType,
+    expr: &str,
+    depth: usize,
+    ind: &str,
+    inner_dimension: bool,
+) -> Result<String, String> {
     let d = depth;
     let inner = format!("{ind}    ");
     let prim =
@@ -1910,6 +1923,7 @@ fn write_value(
         );
         format!("{ind}{{\n{}{ind}}}\n", indent_lines(&framed, "    "))
     };
+    let in_array = matches!(ty, ResolvedType::Array { .. });
     let bulk_or_loop = |element: &ResolvedType,
                         data: &str,
                         count: &str,
@@ -1929,7 +1943,7 @@ fn write_value(
             ),
             None => format!(
                 "{ind}for (const auto& i2d_e{d} : {elems}) {{\n{}{ind}}}\n",
-                write_value(model, element, &format!("i2d_e{d}"), depth + 1, &inner)?
+                write_element(model, element, &format!("i2d_e{d}"), depth + 1, &inner, in_array)?
             ),
         })
     };
@@ -1996,7 +2010,7 @@ fn write_value(
         }
         ResolvedType::Array { element, size } => {
             let body = bulk_or_loop(element, &format!("{expr}.data()"), &size.to_string(), expr)?;
-            dheader(cdr_rules::element_needs_dheader(element), body)
+            dheader(!inner_dimension && cdr_rules::array_needs_dheader(element), body)
         }
         ResolvedType::Map { key, value, bound } => {
             let check = match bound {
@@ -2051,6 +2065,19 @@ fn read_value(
     scope: &[&str],
     depth: usize,
     ind: &str,
+) -> Result<String, String> {
+    read_element(model, ty, lv, scope, depth, ind, false)
+}
+
+/// Read side of `write_element`.
+fn read_element(
+    model: &IdlModel,
+    ty: &ResolvedType,
+    lv: &str,
+    scope: &[&str],
+    depth: usize,
+    ind: &str,
+    inner_dimension: bool,
 ) -> Result<String, String> {
     let d = depth;
     let inner = format!("{ind}    ");
@@ -2165,10 +2192,10 @@ fn read_value(
                 ),
                 None => format!(
                     "{ind}for (auto& i2d_e{d} : {lv}) {{\n{}{ind}}}\n",
-                    read_value(model, element, &format!("i2d_e{d}"), scope, depth + 1, &inner)?
+                    read_element(model, element, &format!("i2d_e{d}"), scope, depth + 1, &inner, true)?
                 ),
             };
-            dheader(cdr_rules::element_needs_dheader(element), body)
+            dheader(!inner_dimension && cdr_rules::array_needs_dheader(element), body)
         }
         ResolvedType::Map { key, value, bound } => {
             let min = cdr_rules::min_wire_size(model, key)
@@ -2304,10 +2331,10 @@ mod tests {
             !code.contains("int2dds_cdr_write_emheader_begin(")
         };
 
-        for member in ["int16 m[4][3];", "Color m[3];", "sequence<Color> m;", "sequence<Row> m;"] {
+        for member in ["Color m[4][3];", "Color m[3];", "sequence<Color> m;", "sequence<Row> m;"] {
             assert!(!precomputed(member), "length of `{member}` misses its DHEADER");
         }
-        for member in ["int16 m[12];", "sequence<int32> m;", "Color m;"] {
+        for member in ["int16 m[12];", "int16 m[4][3];", "sequence<int32> m;", "Color m;"] {
             assert!(precomputed(member), "length of `{member}` is known up front");
         }
     }
@@ -2394,5 +2421,16 @@ mod tests {
         assert_eq!(code.matches("int2dds_cdr_reader_position(&reader) < i2d_end) {\n").count(), 2);
         assert!(code.contains("if (!i2d_seen[0]) return false;"));
         assert!(code.contains("    if (!i2d_seen[1]) {\n        int32_t i2d_default"));
+    }
+
+    #[test]
+    fn test_multidimensional_array_has_at_most_one_dheader() {
+        let headers = |member: &str| {
+            let code = cpp(&format!("@final struct S {{ {member} }};")).unwrap();
+            code.matches("int2dds_cdr_write_dheader_begin(").count()
+        };
+        assert_eq!(headers("long m[2][3][4];"), 0);
+        assert_eq!(headers("string m[2][3][4];"), 1);
+        assert_eq!(headers("long m[2];"), 0);
     }
 }
