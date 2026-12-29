@@ -120,28 +120,18 @@ fn string_literal(text: &str) -> String {
     lit
 }
 
-/// The brace initializer for a member's `@default` value, or None when the value has no
-/// C++ literal form for the member's type (the member is then value-initialized).
-fn default_initializer(value: &ConstValue, ty: &ResolvedType, cpp: &str) -> Option<String> {
-    use ResolvedType as T;
-    let integer = matches!(
-        ty,
-        T::I8 | T::U8 | T::UInt8 | T::I16 | T::U16 | T::I32 | T::U32 | T::I64 | T::U64
-    );
-    Some(match (value, ty) {
-        (ConstValue::Int(v), _) if integer || matches!(ty, T::F32 | T::F64) => {
-            format!("{{static_cast<{cpp}>({v}LL)}}")
+/// The brace initializer for a default value of the member's own type.
+fn default_initializer(value: &ConstValue, ty: &ResolvedType, cpp: &str) -> String {
+    match (value, ty) {
+        (ConstValue::Int(v), _) => format!("{{static_cast<{cpp}>({v}LL)}}"),
+        (ConstValue::Float(v), _) => format!("{{static_cast<{cpp}>({v:?})}}"),
+        (ConstValue::Bool(v), _) => format!("{{{v}}}"),
+        (ConstValue::Str(v), ResolvedType::WString { .. }) => {
+            format!("{{L{}}}", string_literal(v))
         }
-        (ConstValue::Float(v), T::F32 | T::F64) if v.is_finite() => {
-            format!("{{static_cast<{cpp}>({v:?})}}")
-        }
-        (ConstValue::Bool(v), T::Bool) => format!("{{{v}}}"),
-        (ConstValue::Str(v), T::String { .. }) => format!("{{{}}}", string_literal(v)),
-        (ConstValue::Ident(v), T::Enum(_)) => {
-            format!("{{{cpp}::{}}}", id(v.rsplit("::").next().unwrap_or(v)))
-        }
-        _ => return None,
-    })
+        (ConstValue::Str(v), _) => format!("{{{}}}", string_literal(v)),
+        (ConstValue::Ident(v), _) => format!("{{{cpp}::{}}}", id(v)),
+    }
 }
 
 /// Whether a struct or union of this file holds a wchar, wstring or long double, directly or
@@ -736,29 +726,16 @@ fn member_initializer(model: &IdlModel, m: &ResolvedMember, cpp: &str) -> String
     }
     // An explicit @default wins; otherwise an IDL enum defaults to its @default_literal or first
     // enumerator, neither of which has to be 0.
-    let explicit =
-        m.default_value.as_ref().and_then(|v| default_initializer(v, &m.resolved_type, cpp));
-    explicit.unwrap_or_else(|| match &m.resolved_type {
-        ResolvedType::Enum(name) => {
-            let simple = name.rsplit("::").next().unwrap_or(name);
-            model
-                .enums
-                .iter()
-                .chain(model.imported.enums.iter())
-                .find(|e| e.name == simple)
-                .and_then(|e| e.variants.get(e.default_variant))
-                .map(|v| format!("{{{}::{}}}", cpp, id(&v.name)))
-                .unwrap_or_else(|| "{}".to_string())
-        }
+    if let Some(v) = cdr_rules::member_default(model, m) {
+        return default_initializer(&v, &m.resolved_type, cpp);
+    }
+    match &m.resolved_type {
+        ResolvedType::Enum(name) => cdr_rules::default_enumerator(model, name)
+            .map_or("{}".to_string(), |v| format!("{{{}::{}}}", cpp, id(&v.name))),
         // Value-initialization zeroes primitives and std::array elements, which are otherwise
         // left indeterminate.
         _ => "{}".to_string(),
-    })
-}
-
-/// Whether data without this member is malformed instead of taking the member's default.
-fn must_be_present(m: &ResolvedMember) -> bool {
-    m.is_key || (m.must_understand && !m.is_optional)
+    }
 }
 
 /// Statements that give the member at `expr` its default when the data lacks it.
@@ -836,10 +813,11 @@ fn emit_struct_serializers(
     let mut read = String::new();
     // Inherited members come first and share the derived struct's single DHEADER.
     let members = all_members(model, s);
+    let ids = cdr_rules::member_ids(&members.iter().map(|(m, _)| m.clone()).collect::<Vec<_>>());
     for (k, (m, accessors)) in members.iter().enumerate() {
         let expr = format!("value.{}", member_access(*accessors, &m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
-        let absent = if delimited && !must_be_present(m) {
+        let absent = if delimited && !cdr_rules::must_be_present(m) {
             Some(reset_member(model, m, &expr, scope, "        ").map_err(context)?)
         } else {
             None
@@ -854,7 +832,7 @@ fn emit_struct_serializers(
         }
         };
         if m.is_optional {
-            let mid = m.member_id.unwrap_or(k as u32);
+            let mid = ids[k];
             let (w, r) =
                 optional_member_io(model, &m.resolved_type, &expr, mid, m.must_understand, scope)
                     .map_err(context)?;
@@ -892,7 +870,7 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    uint32_t i2d_size = 0;\n    size_t i2d_start = 0;\n");
         out.push_str("    if (reader.xcdr2 && !int2dds_cdr_read_dheader(&reader, &i2d_size, &i2d_start)) return false;\n");
-        if members.iter().any(|(m, _)| !must_be_present(m)) {
+        if members.iter().any(|(m, _)| !cdr_rules::must_be_present(m)) {
             // XCDR1 has no DHEADER: the object ends with the data, without the padding counted
             // in the encapsulation options.
             out.push_str(
@@ -986,9 +964,7 @@ fn emit_mutable_serializers(
     s: &ResolvedStruct,
     scope: &[&str],
 ) -> Result<(), String> {
-    // A member without @id or a hash id takes its declaration index, which is what peers expect.
-    let ids: Vec<u32> =
-        s.members.iter().enumerate().map(|(i, m)| m.member_id.unwrap_or(i as u32)).collect();
+    let ids = cdr_rules::member_ids(&s.members);
     for (i, a) in ids.iter().enumerate() {
         if let Some(j) = ids[..i].iter().position(|b| b == a) {
             return Err(format!(
@@ -1110,7 +1086,7 @@ fn emit_mutable_serializers(
         let mut checks = String::new();
         for k in required {
             let m = &s.members[k];
-            if must_be_present(m) {
+            if cdr_rules::must_be_present(m) {
                 checks.push_str(&format!("    if (!i2d_seen[{k}]) return false;\n"));
                 continue;
             }
@@ -1170,45 +1146,16 @@ fn emit_mutable_serializers(
     Ok(())
 }
 
-/// Wire size of a MUTABLE member computable before it is written, as a C++ expression, with
-/// the LC (6 or 7) a sequence of 4- or 8-byte primitives takes; None when only writing it tells,
-/// which includes every collection framed by its own DHEADER.
+/// The size of a MUTABLE member as a C++ expression, with the length code a sequence of 4- or
+/// 8-byte primitives takes; None when only writing the member tells its size.
 fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<u32>)> {
-    fn fixed(ty: &ResolvedType) -> Option<u64> {
-        match ty {
-            ResolvedType::Bool
-            | ResolvedType::U8
-            | ResolvedType::UInt8
-            | ResolvedType::I8
-            | ResolvedType::Char => Some(1),
-            ResolvedType::I16 | ResolvedType::U16 | ResolvedType::WChar => Some(2),
-            ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 | ResolvedType::Enum(_) => {
-                Some(4)
-            }
-            ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(8),
-            ResolvedType::F128 => Some(16),
-            ResolvedType::Array { element, size } if !cdr_rules::array_needs_dheader(element) => {
-                fixed(element).map(|e| e * u64::from(*size))
-            }
-            _ => None,
+    Some(match cdr_rules::member_size(ty)? {
+        cdr_rules::MemberSize::Fixed(size) => (format!("{size}u"), None),
+        cdr_rules::MemberSize::String => (format!("4u + {expr}.size() + 1u"), None),
+        cdr_rules::MemberSize::Sequence { element, lc } => {
+            (format!("4u + {expr}.size() * {element}u"), lc)
         }
-    }
-    if let Some(size) = fixed(ty) {
-        return Some((format!("{size}u"), None));
-    }
-    match ty {
-        ResolvedType::String { .. } => Some((format!("4u + {expr}.size() + 1u"), None)),
-        ResolvedType::Sequence { element, .. } if !cdr_rules::element_needs_dheader(element) => {
-            let e = fixed(element)?;
-            let lc = match **element {
-                ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 => Some(6),
-                ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(7),
-                _ => None,
-            };
-            Some((format!("4u + {expr}.size() * {e}u"), lc))
-        }
-        _ => None,
-    }
+    })
 }
 
 enum Decl<'a> {

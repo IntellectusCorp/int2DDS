@@ -1,6 +1,9 @@
 //! Wire framing decisions shared by the generators that drive the CDR runtime, so their output stays byte-identical.
 
-use crate::types::{ExtensibilityKind, IdlModel, ResolvedType};
+use crate::types::{
+    ConstValue, ExtensibilityKind, IdlModel, ResolvedEnum, ResolvedEnumVariant, ResolvedMember,
+    ResolvedType,
+};
 
 /// XCDR2 frames a collection with a DHEADER iff its element type is not a
 /// primitive (DDS-XTypes 7.4.3.5.3 rules 9/12). Enums and bitmasks count as
@@ -197,5 +200,134 @@ fn raw_min_wire_size(model: &IdlModel, ty: &ResolvedType) -> usize {
                 .map(|b| width_of_bits(b.total_bits));
             structs.chain(unions).chain(bitsets).min().unwrap_or(1)
         }
+    }
+}
+
+/// Member ids in declaration order: an explicit or hashed id as is, any other member its index.
+pub(crate) fn member_ids(members: &[ResolvedMember]) -> Vec<u32> {
+    members.iter().enumerate().map(|(i, m)| m.member_id.unwrap_or(i as u32)).collect()
+}
+
+/// A member's `@default` as a value of the member's own type: constants are resolved, an enum
+/// value is the enumerator's leaf name. `None` without an annotation or when the value does not
+/// fit the type.
+pub(crate) fn member_default(model: &IdlModel, m: &ResolvedMember) -> Option<ConstValue> {
+    let mut value = m.default_value.clone()?;
+    if let ResolvedType::Enum(name) = &m.resolved_type {
+        let ConstValue::Ident(literal) = &value else { return None };
+        let literal = leaf_name(literal);
+        return find_enum(model, name)?
+            .variants
+            .iter()
+            .find(|v| v.name == literal)
+            .map(|v| ConstValue::Ident(v.name.clone()));
+    }
+    if let ConstValue::Ident(name) = &value {
+        let mut constants = model.constants.iter().chain(model.imported.constants.iter());
+        let simple = leaf_name(name);
+        value = constants.find(|c| c.qualified_name == *name || c.name == simple)?.value.clone();
+    }
+    let range = match &m.resolved_type {
+        ResolvedType::I8 => i64::from(i8::MIN)..=i64::from(i8::MAX),
+        ResolvedType::U8 | ResolvedType::UInt8 => 0..=i64::from(u8::MAX),
+        ResolvedType::I16 => i64::from(i16::MIN)..=i64::from(i16::MAX),
+        ResolvedType::U16 => 0..=i64::from(u16::MAX),
+        ResolvedType::I32 => i64::from(i32::MIN)..=i64::from(i32::MAX),
+        ResolvedType::U32 => 0..=i64::from(u32::MAX),
+        ResolvedType::I64 => i64::MIN..=i64::MAX,
+        ResolvedType::U64 => 0..=i64::MAX,
+        _ => 1..=0,
+    };
+    match (&m.resolved_type, value) {
+        (_, ConstValue::Int(v)) if range.contains(&v) => Some(ConstValue::Int(v)),
+        (ResolvedType::F32 | ResolvedType::F64, ConstValue::Int(v)) => {
+            Some(ConstValue::Float(v as f64))
+        }
+        (ResolvedType::F32, ConstValue::Float(v)) if (v as f32).is_finite() => {
+            Some(ConstValue::Float(v))
+        }
+        (ResolvedType::F64, ConstValue::Float(v)) if v.is_finite() => Some(ConstValue::Float(v)),
+        (ResolvedType::Bool, v @ ConstValue::Bool(_)) => Some(v),
+        (ResolvedType::String { bound } | ResolvedType::WString { bound }, ConstValue::Str(s))
+            if !s.contains('\0') && bound.is_none_or(|b| s.len() <= b as usize) =>
+        {
+            Some(ConstValue::Str(s))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a sample without this member is malformed instead of taking the member's default.
+pub(crate) fn must_be_present(m: &ResolvedMember) -> bool {
+    m.is_key || (m.must_understand && !m.is_optional)
+}
+
+pub(crate) fn find_enum<'m>(model: &'m IdlModel, name: &str) -> Option<&'m ResolvedEnum> {
+    let enums = || model.enums.iter().chain(model.imported.enums.iter());
+    enums()
+        .find(|e| e.qualified_name == name)
+        .or_else(|| enums().find(|e| e.name == leaf_name(name)))
+}
+
+fn leaf_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// The enumerator an enum-typed member without a `@default` starts with.
+pub(crate) fn default_enumerator<'m>(
+    model: &'m IdlModel,
+    name: &str,
+) -> Option<&'m ResolvedEnumVariant> {
+    let e = find_enum(model, name)?;
+    e.variants.get(e.default_variant)
+}
+
+/// XCDR2 size of a MUTABLE member when it is known before the member is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberSize {
+    Fixed(u64),
+    /// The length prefix, the characters and the terminator.
+    String,
+    /// The count and `element` bytes per element. `lc` is the EMHEADER length code (6 or 7) that
+    /// lets the count double as NEXTINT.
+    Sequence {
+        element: u64,
+        lc: Option<u32>,
+    },
+}
+
+/// `None` when only writing the member tells its size, which includes every collection framed by
+/// its own DHEADER.
+pub(crate) fn member_size(ty: &ResolvedType) -> Option<MemberSize> {
+    fn fixed(ty: &ResolvedType) -> Option<u64> {
+        match ty {
+            ResolvedType::Bool
+            | ResolvedType::U8
+            | ResolvedType::UInt8
+            | ResolvedType::I8
+            | ResolvedType::Char => Some(1),
+            ResolvedType::I16 | ResolvedType::U16 | ResolvedType::WChar => Some(2),
+            ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 | ResolvedType::Enum(_) => {
+                Some(4)
+            }
+            ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(8),
+            ResolvedType::F128 => Some(16),
+            ResolvedType::Array { element, size } if !array_needs_dheader(element) => {
+                fixed(element).map(|e| e * u64::from(*size))
+            }
+            _ => None,
+        }
+    }
+    match ty {
+        ResolvedType::String { .. } => Some(MemberSize::String),
+        ResolvedType::Sequence { element, .. } if !element_needs_dheader(element) => {
+            let lc = match **element {
+                ResolvedType::I32 | ResolvedType::U32 | ResolvedType::F32 => Some(6),
+                ResolvedType::I64 | ResolvedType::U64 | ResolvedType::F64 => Some(7),
+                _ => None,
+            };
+            Some(MemberSize::Sequence { element: fixed(element)?, lc })
+        }
+        _ => fixed(ty).map(MemberSize::Fixed),
     }
 }
