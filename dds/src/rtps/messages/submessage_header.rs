@@ -3,11 +3,13 @@
 //! This module defines the `SubmessageHeader` that precedes each submessage in
 //! an RTPS message, containing the submessage ID, flags, and length.
 
-use speedy::{Context, Readable, Writable, Writer};
+use speedy::{Context, Readable, Reader, Writable, Writer};
 
 use crate::rtps::messages::submessage_id::SubmessageId;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Readable)]
+const ENDIANNESS_FLAG: u8 = 0x01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubmessageHeader {
     submessage_id: SubmessageId,
     flags: u8,
@@ -169,29 +171,31 @@ impl SubmessageHeader {
     }
 }
 
+impl<'a, C: Context> Readable<'a, C> for SubmessageHeader {
+    fn read_from<R: Reader<'a, C>>(reader: &mut R) -> Result<Self, C::Error> {
+        let submessage_id = SubmessageId::new(reader.read_u8()?);
+        let flags = reader.read_u8()?;
+        let length_bytes = [reader.read_u8()?, reader.read_u8()?];
+        let submessage_length = if flags & ENDIANNESS_FLAG != 0 {
+            u16::from_le_bytes(length_bytes)
+        } else {
+            u16::from_be_bytes(length_bytes)
+        };
+        Ok(Self { submessage_id, flags, submessage_length })
+    }
+}
+
 impl<C: Context> Writable<C> for SubmessageHeader {
     #[inline]
     fn write_to<T: ?Sized + Writer<C>>(&self, writer: &mut T) -> Result<(), C::Error> {
         writer.write_value(&self.submessage_id)?;
         writer.write_value(&self.flags)?;
-
-        match self.endianness_flag() {
-            Some(endian) => {
-                // matching via writer.context().endianness() panics
-                if endian == speedy::Endianness::LittleEndian {
-                    writer.write_u8(self.submessage_length as u8)?;
-                    writer.write_u8((self.submessage_length >> 8) as u8)?;
-                } else if endian == speedy::Endianness::BigEndian {
-                    writer.write_u8((self.submessage_length >> 8) as u8)?;
-                    writer.write_u8(self.submessage_length as u8)?;
-                } else {
-                    todo!()
-                }
-            }
-            None => {
-                todo!()
-            }
+        let length_bytes = if self.flags & ENDIANNESS_FLAG != 0 {
+            self.submessage_length.to_le_bytes()
+        } else {
+            self.submessage_length.to_be_bytes()
         };
+        writer.write_bytes(&length_bytes)?;
 
         Ok(())
     }

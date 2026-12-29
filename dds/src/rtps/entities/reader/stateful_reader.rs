@@ -178,12 +178,17 @@ impl StatefulReader {
         }
     }
 
-    pub(crate) fn matched_writer_lookup(&self, a_writer_guid: Guid) -> Option<WriterProxy> {
+    /// Apply `look` to a matched writer, or return `None` if it is absent.
+    pub(crate) fn with_matched_writer<T>(
+        &self,
+        a_writer_guid: Guid,
+        look: impl FnOnce(&WriterProxy) -> T,
+    ) -> Option<T> {
         match self.matched_writers.lock() {
             Ok(matched_writers) => matched_writers
                 .iter()
                 .find(|proxy| proxy.remote_writer_guid() == a_writer_guid)
-                .cloned(),
+                .map(look),
             Err(e) => {
                 error!("Failed to acquire matched_writers lock: {}", e);
                 None
@@ -508,11 +513,8 @@ impl Reader for StatefulReader {
         &self,
         writer_guid: Guid,
     ) -> RtpsResult<PublicationBuiltinTopicData> {
-        if let Some(writer) = self.matched_writer_lookup(writer_guid) {
-            Ok(writer.publication_builtin_topic_data())
-        } else {
-            Err(RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, ""))
-        }
+        self.with_matched_writer(writer_guid, WriterProxy::publication_builtin_topic_data)
+            .ok_or_else(|| RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, ""))
     }
 
     fn remove_matched_writer_and_update_status(&self, writer_guid: Guid) -> RtpsResult<bool> {

@@ -1582,15 +1582,17 @@ impl SedpLogic {
                 return Err(e);
             }
 
-            if !reader
-                .matched_writer_lookup(endpoint_guid)
+            let is_unchanged = reader
+                .with_matched_writer(endpoint_guid, |proxy| {
+                    proxy
+                        .publication_builtin_topic_data()
+                        .changeable_qos_equals(&publication_builtin_topic_data)
+                })
                 .ok_or(RtpsError::new(
                     RtpsErrorCode::MatchedEntityNotFound,
                     "There is no writer locator for reader",
-                ))?
-                .publication_builtin_topic_data()
-                .changeable_qos_equals(&publication_builtin_topic_data)
-            {
+                ))?;
+            if !is_unchanged {
                 // Still compatible with changed QoS - update builtin_topic_data
                 debug!(
                     "Syncing publication_builtin_topic_data for compatible remote writer {}",

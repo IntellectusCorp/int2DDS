@@ -348,9 +348,9 @@ impl ReaderHistoryCache {
                     }
 
                     for (mut change, apply_filter) in remaining.drain(..coherent_set_len) {
-                        // Mutate the change before sharing it with the DCPS history
-                        let change_mut = Arc::get_mut(&mut change)
-                            .expect("CacheChange must be unique before it is stored");
+                        // Mutate the change before sharing it with the DCPS history. It is unique
+                        // here. If it ever is not, this makes a copy that shares the payload.
+                        let change_mut = Arc::make_mut(&mut change);
 
                         datareader_cache
                             .add_info_to_cache_change(change_mut)
