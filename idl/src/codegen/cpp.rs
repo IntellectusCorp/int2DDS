@@ -1,4 +1,6 @@
-//! C++11 header code generation backend.
+//! C++11 header code generation backend, following the OMG IDL4 to C++ language mapping.
+
+use std::collections::HashSet;
 
 use super::cdr_rules;
 use super::type_info_rules;
@@ -41,27 +43,15 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
         "#ifndef INT2DDS_TOPIC_TRAITS_DECLARED\n#define INT2DDS_TOPIC_TRAITS_DECLARED\n\
          namespace int2dds {\ntemplate <typename T>\nstruct TopicTraits;\n}\n#endif\n\n",
     );
-    // The generated operator== compares members with ==, which the C struct holding a float128
-    // lacks; the bytes are the value, so equal bytes are equal values.
-    if model.structs.iter().flat_map(|s| s.members.iter()).any(|m| m.is_optional) {
-        out.push_str(OPTIONAL_TYPE);
-    }
-    if uses_float128(model) {
-        out.push_str(
-            "#ifndef INT2DDS_FLOAT128_EQ_DECLARED\n#define INT2DDS_FLOAT128_EQ_DECLARED\n\
-             #include <cstring>\n\
-             inline bool operator==(const Int2DdsFloat128& a, const Int2DdsFloat128& b) {\n\
-             \x20   return std::memcmp(a.bytes, b.bytes, sizeof a.bytes) == 0;\n\
-             }\n\
-             inline bool operator!=(const Int2DdsFloat128& a, const Int2DdsFloat128& b) { return !(a == b); }\n\
-             #endif\n\n",
-        );
+    out.push_str(OMG_TYPES);
+    if uses_wide_types(model) {
+        out.push_str(WIDE_IO);
     }
 
     let mut open: Vec<String> = Vec::new();
     // Enums go first because an enum-typed constant names its enumerator.
     for e in &model.enums {
-        emit_enum(&mut out, &mut open, e);
+        emit_enum(&mut out, &mut open, e)?;
     }
     for b in &model.bitmasks {
         emit_bitmask(&mut out, &mut open, b);
@@ -86,6 +76,11 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
         }
     }
     emit_typedefs(&mut out, &mut open, model);
+    let bounds = bit_bound_traits(model);
+    if !bounds.is_empty() {
+        switch_namespace(&mut out, &mut open, &["omg", "types"]);
+        out.push_str(&bounds);
+    }
     if traits.is_empty() {
         switch_namespace(&mut out, &mut open, &[]);
     } else {
@@ -98,108 +93,12 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     Ok(out)
 }
 
-/// The value holder of @optional members: C++11 has no std::optional, and one type for every
-/// standard keeps headers built with different -std settings compatible.
-const OPTIONAL_TYPE: &str = "#ifndef INT2DDS_OPTIONAL_DECLARED
-#define INT2DDS_OPTIONAL_DECLARED
-#include <type_traits>
-namespace int2dds {
-struct nullopt_t {
-    explicit constexpr nullopt_t(int) {}
-};
-constexpr nullopt_t nullopt{0};
+/// The `omg::types` names and traits, repeated in every header behind a guard so that a generated
+/// header needs nothing beyond the FFI headers.
+const OMG_TYPES: &str = include_str!("cpp_omg_types.hpp");
 
-template <typename T>
-class optional {
-public:
-    typedef T value_type;
-    optional() noexcept : m_has(false) {}
-    optional(nullopt_t) noexcept : m_has(false) {}
-    optional(const T& v) : m_has(false) { emplace(v); }
-    optional(T&& v) : m_has(false) { emplace(std::move(v)); }
-    optional(const optional& o) : m_has(false) {
-        if (o.m_has) emplace(*o);
-    }
-    optional(optional&& o) noexcept(std::is_nothrow_move_constructible<T>::value) : m_has(false) {
-        if (o.m_has) emplace(std::move(*o));
-    }
-    ~optional() { reset(); }
-    optional& operator=(nullopt_t) noexcept {
-        reset();
-        return *this;
-    }
-    optional& operator=(const optional& o) {
-        if (this != &o) {
-            if (o.m_has) assign(*o); else reset();
-        }
-        return *this;
-    }
-    optional& operator=(optional&& o) noexcept(std::is_nothrow_move_constructible<T>::value &&
-                                              std::is_nothrow_move_assignable<T>::value) {
-        if (this != &o) {
-            if (o.m_has) assign(std::move(*o)); else reset();
-        }
-        return *this;
-    }
-    optional& operator=(const T& v) {
-        assign(v);
-        return *this;
-    }
-    optional& operator=(T&& v) {
-        assign(std::move(v));
-        return *this;
-    }
-    template <typename... A>
-    T& emplace(A&&... a) {
-        reset();
-        new (static_cast<void*>(m_storage)) T(std::forward<A>(a)...);
-        m_has = true;
-        return *ptr();
-    }
-    void reset() noexcept {
-        if (m_has) {
-            ptr()->~T();
-            m_has = false;
-        }
-    }
-    bool has_value() const noexcept { return m_has; }
-    explicit operator bool() const noexcept { return m_has; }
-    T& value() {
-        assert(m_has);
-        return *ptr();
-    }
-    const T& value() const {
-        assert(m_has);
-        return *ptr();
-    }
-    T& operator*() { return value(); }
-    const T& operator*() const { return value(); }
-    T* operator->() { return &value(); }
-    const T* operator->() const { return &value(); }
-
-private:
-    template <typename U>
-    void assign(U&& v) {
-        if (m_has) *ptr() = std::forward<U>(v); else emplace(std::forward<U>(v));
-    }
-    T* ptr() { return reinterpret_cast<T*>(m_storage); }
-    const T* ptr() const { return reinterpret_cast<const T*>(m_storage); }
-    alignas(T) unsigned char m_storage[sizeof(T)];
-    bool m_has;
-};
-
-template <typename T>
-bool operator==(const optional<T>& a, const optional<T>& b) {
-    return a.has_value() == b.has_value() && (!a.has_value() || *a == *b);
-}
-template <typename T>
-bool operator!=(const optional<T>& a, const optional<T>& b) {
-    return !(a == b);
-}
-}  // namespace int2dds
-#endif
-
-";
+/// Conversions between `wchar_t`, `std::wstring` and `long double` and their wire forms.
+const WIDE_IO: &str = include_str!("cpp_wide_io.hpp");
 
 /// A C++ string literal holding `text`.
 fn string_literal(text: &str) -> String {
@@ -245,11 +144,12 @@ fn default_initializer(value: &ConstValue, ty: &ResolvedType, cpp: &str) -> Opti
     })
 }
 
-/// Whether a struct or union of this file holds a float128, directly or inside a collection.
-fn uses_float128(model: &IdlModel) -> bool {
+/// Whether a struct or union of this file holds a wchar, wstring or long double, directly or
+/// inside a collection.
+fn uses_wide_types(model: &IdlModel) -> bool {
     fn has(ty: &ResolvedType) -> bool {
         match ty {
-            ResolvedType::F128 => true,
+            ResolvedType::F128 | ResolvedType::WChar | ResolvedType::WString { .. } => true,
             ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
                 has(element)
             }
@@ -263,6 +163,7 @@ fn uses_float128(model: &IdlModel) -> bool {
             .iter()
             .flat_map(|u| u.cases.iter().map(|c| &c.member).chain(u.default_case.iter()))
             .any(|m| has(&m.resolved_type))
+        || model.unions.iter().any(|u| has(&u.discriminant_type))
 }
 
 /// Headers of the `#include`d IDL files whose types this file references; each IDL file has
@@ -333,6 +234,7 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
         "deserialize_cdr",
         "serialize_for",
         "make_type_info",
+        "swap",
     ];
     // Unqualified names the generated code uses inside the IDL namespaces; SIZE_MAX and UINT32_MAX
     // are macros, so even a constant of that name breaks the header.
@@ -397,6 +299,15 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
     }
     for b in &model.bitmasks {
         declare(&b.qualified_name)?;
+        let mut flags: std::collections::HashSet<String> =
+            ["_flags", "_value"].iter().map(|s| s.to_string()).collect();
+        flags.insert(id(&b.name));
+        if let Some(f) = b.flags.iter().find(|f| !flags.insert(id(&f.name))) {
+            return Err(format!(
+                "bitmask '{}': flag '{}' collides with the struct or another of its names",
+                b.qualified_name, f.name
+            ));
+        }
     }
     for b in &model.bitsets {
         declare(&b.qualified_name)?;
@@ -409,7 +320,7 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
             let accessor = id(&cm.name);
             // The discriminator accessor and the private state share the class scope.
             if accessor == id(&u.name)
-                || ["_d", "m_d", "m_u", "m_active"].contains(&accessor.as_str())
+                || ["_d", "_default", "m_d", "m_u", "m_active"].contains(&accessor.as_str())
             {
                 return Err(format!(
                     "union '{}': member '{}' collides with the class or its discriminator state",
@@ -429,17 +340,15 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
         .structs
         .iter()
         .map(|s| {
-            (&s.name, &s.qualified_name, s.members.iter().map(|m| &m.name).collect::<Vec<_>>())
+            let members = s.members.iter().map(|m| &m.name).collect::<Vec<_>>();
+            (&s.name, &s.qualified_name, members, s.cpp_accessors)
         })
-        .chain(
-            model
-                .bitsets
-                .iter()
-                .map(|b| (&b.name, &b.qualified_name, b.fields.iter().map(|f| &f.name).collect())),
-        );
-    for (name, qualified, member_names) in classes {
+        .chain(model.bitsets.iter().map(|b| {
+            (&b.name, &b.qualified_name, b.fields.iter().map(|f| &f.name).collect(), false)
+        }));
+    for (name, qualified, member_names, accessors) in classes {
         let class = id(name);
-        // Accessors are id(name) and storage fields m_<name>; both share the class scope.
+        // With accessors, the storage fields m_<name> share the class scope with them.
         let mut members: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
         for m in member_names {
             let accessor = id(m);
@@ -449,7 +358,8 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
                     qualified, m
                 ));
             }
-            for cpp_name in [accessor, format!("m_{}", m)] {
+            let storage = accessors.then(|| format!("m_{}", m));
+            for cpp_name in std::iter::once(accessor).chain(storage) {
                 if let Some(prev) = members.insert(cpp_name.clone(), m) {
                     return Err(format!(
                         "'{}': members '{}' and '{}' both use the C++ name '{}'",
@@ -462,9 +372,50 @@ fn check_cpp_names(model: &IdlModel) -> Result<(), String> {
     Ok(())
 }
 
-/// An IDL identifier as a C++ identifier: a C++ keyword gets a trailing underscore.
+/// An IDL identifier as a C++ identifier: a C++ keyword gets a leading underscore.
 fn id(name: &str) -> String {
     naming::escape_keyword(name, naming::TargetLang::Cpp)
+}
+
+/// How code outside the type names a struct member: directly, or through its accessor.
+fn member_access(accessors: bool, name: &str) -> String {
+    if accessors {
+        format!("{}()", id(name))
+    } else {
+        id(name)
+    }
+}
+
+/// Whether a value of this type is passed by value: the C++ built-in types and enums.
+fn passed_by_value(ty: &ResolvedType) -> bool {
+    matches!(
+        ty,
+        ResolvedType::Bool
+            | ResolvedType::Char
+            | ResolvedType::WChar
+            | ResolvedType::I8
+            | ResolvedType::U8
+            | ResolvedType::UInt8
+            | ResolvedType::I16
+            | ResolvedType::U16
+            | ResolvedType::I32
+            | ResolvedType::U32
+            | ResolvedType::I64
+            | ResolvedType::U64
+            | ResolvedType::F32
+            | ResolvedType::F64
+            | ResolvedType::F128
+            | ResolvedType::Enum(_)
+    )
+}
+
+/// The element's bulk copy, if its C++ memory equals its wire bytes; wchar_t is wider than its
+/// wire form on most platforms.
+fn bulk_element(model: &IdlModel, element: &ResolvedType) -> Option<cdr_rules::BulkElem> {
+    match element {
+        ResolvedType::WChar => None,
+        _ => cdr_rules::bulk_element(model, element),
+    }
 }
 
 /// A `::`-separated IDL path as a fully qualified C++ path, each segment escaped.
@@ -497,7 +448,7 @@ fn switch_namespace(out: &mut String, open: &mut Vec<String>, target: &[&str]) {
     }
 }
 
-fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
+fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) -> Result<(), String> {
     // Under --ros2 the qualified name carries the registered DDS name; the C++ scope
     // follows the IDL modules instead.
     let unmangled = naming::ros2_unmangle(&e.qualified_name);
@@ -506,11 +457,20 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
     switch_namespace(out, open, scope);
     let ename = id(&e.name);
 
-    out.push_str(&format!(
-        "enum class {} : int32_t {{
-",
-        ename
-    ));
+    // The wire keeps the 32-bit value every int2DDS language writes; only the C++ storage narrows.
+    let (storage, range) = match e.bit_bound.unwrap_or(32) {
+        0..=8 => ("int8_t", i32::from(i8::MIN)..=i32::from(i8::MAX)),
+        9..=16 => ("int16_t", i32::from(i16::MIN)..=i32::from(i16::MAX)),
+        17..=32 => ("int32_t", i32::MIN..=i32::MAX),
+        _ => ("int64_t", i32::MIN..=i32::MAX),
+    };
+    if let Some(v) = e.variants.iter().find(|v| !range.contains(&v.value)) {
+        return Err(format!(
+            "enum '{}': value {} of '{}' does not fit its @bit_bound",
+            e.qualified_name, v.value, v.name
+        ));
+    }
+    out.push_str(&format!("enum class {} : {} {{\n", ename, storage));
     let variants: Vec<String> =
         e.variants.iter().map(|v| format!("    {} = {}", id(&v.name), v.value)).collect();
     out.push_str(&variants.join(",\n"));
@@ -553,6 +513,35 @@ fn emit_enum(out: &mut String, open: &mut Vec<String>, e: &ResolvedEnum) {
         ename,
         type_info_rules::enum_type_info(e)
     ));
+    Ok(())
+}
+
+/// `bit_bound` and `underlying_type` for every bitmask and every enum with `@bit_bound`.
+fn bit_bound_traits(model: &IdlModel) -> String {
+    let signed = |bits: u32| match bits {
+        0..=8 => "int8_t",
+        9..=16 => "int16_t",
+        17..=32 => "int32_t",
+        _ => "int64_t",
+    };
+    let enums = model
+        .enums
+        .iter()
+        .filter_map(|e| e.bit_bound.map(|b| (e.qualified_name.as_str(), b, signed(b))));
+    let bitmasks = model
+        .bitmasks
+        .iter()
+        .map(|b| (b.qualified_name.as_str(), b.bit_bound, uint_for_bits(b.bit_bound).0));
+    enums
+        .chain(bitmasks)
+        .map(|(name, bits, underlying)| {
+            let ty = path(&naming::ros2_unmangle(name));
+            format!(
+                "template <> struct bit_bound< {ty}> : std::integral_constant<uint32_t, {bits}> {{}};\n\
+                 template <> struct underlying_type< {ty}> {{ typedef {underlying} type; }};\n"
+            )
+        })
+        .collect()
 }
 
 /// Typedef names as aliases after every type, so an alias of a type declared later in the IDL
@@ -580,10 +569,11 @@ fn emit_constants(
         switch_namespace(out, open, scope);
 
         let ty = match &c.resolved_type {
-            // A std::string cannot be a constexpr variable, so string constants are C strings.
-            ResolvedType::String { .. } => "const char*".to_string(),
+            ResolvedType::String { .. } => "::omg::types::string_view".to_string(),
+            ResolvedType::WString { .. } => "::omg::types::wstring_view".to_string(),
             t @ (ResolvedType::Bool
             | ResolvedType::Char
+            | ResolvedType::WChar
             | ResolvedType::I8
             | ResolvedType::U8
             | ResolvedType::UInt8
@@ -604,11 +594,22 @@ fn emit_constants(
             }
         };
 
+        let is_text =
+            matches!(c.resolved_type, ResolvedType::String { .. } | ResolvedType::WString { .. });
+        if matches!(c.value, ConstValue::Str(_)) != is_text
+            && !matches!(c.value, ConstValue::Ident(_))
+        {
+            return Err(format!("const '{}': the value does not match its type", c.qualified_name));
+        }
         let value = match (&c.value, &c.resolved_type) {
             (ConstValue::Int(v), _) => v.to_string(),
             (ConstValue::Float(v), _) => format!("{:?}", v),
             (ConstValue::Bool(v), _) => v.to_string(),
-            (ConstValue::Str(v), _) => string_literal(v),
+            (ConstValue::Str(v), ResolvedType::WString { .. }) => {
+                let lit = format!("L{}", string_literal(v));
+                format!("{ty}({lit}, sizeof({lit}) / sizeof(wchar_t) - 1)")
+            }
+            (ConstValue::Str(v), _) => format!("{}({}, {})", ty, string_literal(v), v.len()),
             // Enumerators of an enum class are only reachable through the enum's name.
             (ConstValue::Ident(v), ResolvedType::Enum(_)) => format!("{}::{}", ty, id(v)),
             (ConstValue::Ident(v), _) => id(v),
@@ -638,6 +639,8 @@ fn emit_struct(
 
     let mut accessors = String::new();
     let mut fields = String::new();
+    let mut params: Vec<String> = Vec::new();
+    let mut inits: Vec<String> = Vec::new();
     for m in &s.members {
         if m.is_external {
             return Err(format!(
@@ -662,46 +665,29 @@ fn emit_struct(
         }
         let ty = cpp_type(model, &m.resolved_type, scope)
             .map_err(|e| format!("member '{}::{}': {}", s.qualified_name, m.name, e))?;
-        let ty = if m.is_optional { format!("::int2dds::optional<{ty}>") } else { ty };
+        let ty = if m.is_optional { format!("::omg::types::optional<{ty}>") } else { ty };
         let n = &id(&m.name);
-        let f = format!("m_{}", m.name);
-        let by_value = !m.is_optional
-            && matches!(
-                m.resolved_type,
-                ResolvedType::Bool
-                    | ResolvedType::Char
-                    | ResolvedType::WChar
-                    | ResolvedType::I8
-                    | ResolvedType::U8
-                    | ResolvedType::UInt8
-                    | ResolvedType::I16
-                    | ResolvedType::U16
-                    | ResolvedType::I32
-                    | ResolvedType::U32
-                    | ResolvedType::I64
-                    | ResolvedType::U64
-                    | ResolvedType::F32
-                    | ResolvedType::F64
-                    | ResolvedType::Enum(_)
-                    | ResolvedType::Bitmask(_)
-            );
-        if by_value {
-            accessors.push_str(&format!(
-                "    {ty} {n}() const {{ return {f}; }}\n\
-                 \x20   {ty}& {n}() {{ return {f}; }}\n\
-                 \x20   void {n}({ty} value) {{ {f} = value; }}\n\n"
-            ));
-        } else {
+        let f = if s.cpp_accessors { format!("m_{}", m.name) } else { n.clone() };
+        if m.is_optional || !passed_by_value(&m.resolved_type) {
             accessors.push_str(&format!(
                 "    const {ty}& {n}() const {{ return {f}; }}\n\
                  \x20   {ty}& {n}() {{ return {f}; }}\n\
                  \x20   void {n}(const {ty}& value) {{ {f} = value; }}\n\
                  \x20   void {n}({ty}&& value) {{ {f} = std::move(value); }}\n\n"
             ));
+            params.push(format!("const {ty}& {n}"));
+        } else {
+            accessors.push_str(&format!(
+                "    {ty} {n}() const {{ return {f}; }}\n\
+                 \x20   {ty}& {n}() {{ return {f}; }}\n\
+                 \x20   void {n}({ty} value) {{ {f} = value; }}\n\n"
+            ));
+            params.push(format!("{ty} {n}"));
         }
+        inits.push(format!("{f}({n})"));
 
-        // An explicit @default wins; otherwise an IDL enum defaults to its first enumerator,
-        // which is not 0 when @value is used.
+        // An explicit @default wins; otherwise an IDL enum defaults to its
+        // @default_literal or first enumerator, neither of which has to be 0.
         let explicit = m
             .default_value
             .as_ref()
@@ -717,7 +703,7 @@ fn emit_struct(
                     .iter()
                     .chain(model.imported.enums.iter())
                     .find(|e| e.name == simple)
-                    .and_then(|e| e.variants.first())
+                    .and_then(|e| e.variants.get(e.default_variant))
                     .map(|v| format!("{{{}::{}}}", ty, id(&v.name)))
                     .unwrap_or_else(|| "{}".to_string())
             }
@@ -728,26 +714,59 @@ fn emit_struct(
         fields.push_str(&format!("    {} {}{};\n", ty, f, init));
     }
 
+    let name = &id(&s.name);
     let base = match &s.base_type {
-        Some(b) => {
-            format!(" : public {}", cpp_type(model, &ResolvedType::Struct(b.clone()), scope)?)
-        }
-        None => String::new(),
+        Some(b) => Some(cpp_type(model, &ResolvedType::Struct(b.clone()), scope)?),
+        None => None,
     };
-    out.push_str(&format!("class {}{} {{\npublic:\n", id(&s.name), base));
-    out.push_str(&accessors);
-    out.push_str("private:\n");
-    out.push_str(&fields);
-    out.push_str("};\n\n");
+    if s.cpp_accessors {
+        let inherits = base.as_ref().map(|b| format!(" : public {b}")).unwrap_or_default();
+        if let Some(b) = &base {
+            params.insert(0, format!("const {b}& i2d_base"));
+            inits.insert(0, format!("{b}(i2d_base)"));
+        }
+        out.push_str(&format!("class {name}{inherits} {{\npublic:\n"));
+        if !params.is_empty() {
+            let explicit = if params.len() == 1 { "explicit " } else { "" };
+            out.push_str(&format!(
+                "    {name}() = default;\n    {explicit}{name}({})\n        : {} {{}}\n\n",
+                params.join(", "),
+                inits.join(", ")
+            ));
+        }
+        out.push_str(&format!("{accessors}private:\n{fields}}};\n\n"));
+    } else {
+        let inherits = base.as_ref().map(|b| format!(" : {b}")).unwrap_or_default();
+        out.push_str(&format!("struct {name}{inherits} {{\n{fields}}};\n\n"));
+    }
 
+    let members: Vec<String> =
+        s.members.iter().map(|m| member_access(s.cpp_accessors, &m.name)).collect();
     let mut terms: Vec<String> = Vec::new();
-    if let Some(b) = &s.base_type {
-        let bt = cpp_type(model, &ResolvedType::Struct(b.clone()), scope)?;
+    if let Some(bt) = &base {
         terms.push(format!("static_cast<const {bt}&>(a) == static_cast<const {bt}&>(b)"));
     }
-    terms.extend(s.members.iter().map(|m| format!("a.{0}() == b.{0}()", id(&m.name))));
-    emit_equality(out, &id(&s.name), &terms);
+    terms.extend(members.iter().map(|m| format!("a.{m} == b.{m}")));
+    emit_equality(out, name, &terms);
+    emit_swap(out, name, base.as_deref(), &members);
     Ok(())
+}
+
+/// `swap` in the type's namespace, member by member so that large arrays never need a temporary
+/// of the whole type.
+fn emit_swap(out: &mut String, name: &str, base: Option<&str>, members: &[String]) {
+    if base.is_none() && members.is_empty() {
+        out.push_str(&format!("inline void swap({name}&, {name}&) {{}}\n\n"));
+        return;
+    }
+    out.push_str(&format!("inline void swap({name}& a, {name}& b) {{\n    using std::swap;\n"));
+    if let Some(bt) = base {
+        out.push_str(&format!("    swap(static_cast<{bt}&>(a), static_cast<{bt}&>(b));\n"));
+    }
+    for m in members {
+        out.push_str(&format!("    swap(a.{m}, b.{m});\n"));
+    }
+    out.push_str("}\n\n");
 }
 
 /// `operator==` and `operator!=` for a class whose equality is the conjunction of `terms`, each
@@ -784,8 +803,8 @@ fn emit_struct_serializers(
     let mut read = String::new();
     // Inherited members come first and share the derived struct's single DHEADER.
     let members = all_members(model, s);
-    for (k, m) in members.iter().enumerate() {
-        let expr = format!("value.{}()", id(&m.name));
+    for (k, (m, accessors)) in members.iter().enumerate() {
+        let expr = format!("value.{}", member_access(*accessors, &m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         if m.is_optional {
             let mid = m.member_id.unwrap_or(k as u32);
@@ -796,9 +815,7 @@ fn emit_struct_serializers(
             read.push_str(&r);
             continue;
         }
-        write.push_str(
-            &write_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?,
-        );
+        write.push_str(&write_value(model, &m.resolved_type, &expr, 0, "    ").map_err(context)?);
         read.push_str(
             &read_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?,
         );
@@ -856,7 +873,7 @@ fn optional_member_io(
     must_understand: bool,
     scope: &[&str],
 ) -> Result<(String, String), String> {
-    let w = write_value(model, ty, "(*i2d_o)", scope, 1, "            ")?;
+    let w = write_value(model, ty, "(*i2d_o)", 1, "            ")?;
     let r = read_value(model, ty, "(*i2d_o)", scope, 1, "                ")?;
     let write = format!(
         "    {{\n\
@@ -934,16 +951,17 @@ fn emit_mutable_serializers(
         let mid = ids[k];
         let mu = m.must_understand;
         // An absent optional member is not written at all; its value lives behind the holder.
+        let member = format!("value.{}", member_access(s.cpp_accessors, &m.name));
         let expr = if m.is_optional {
-            resets.push_str(&format!("    value.{}().reset();\n", id(&m.name)));
-            format!("(*value.{}())", id(&m.name))
+            resets.push_str(&format!("    {member}.reset();\n"));
+            format!("(*{member})")
         } else {
-            format!("value.{}()", id(&m.name))
+            member.clone()
         };
         let member_start = write.len();
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
         let value_write =
-            write_value(model, &m.resolved_type, &expr, scope, 1, "        ").map_err(context)?;
+            write_value(model, &m.resolved_type, &expr, 1, "        ").map_err(context)?;
         let value_read = read_value(model, &m.resolved_type, &expr, scope, 1, "            ")
             .map_err(context)?;
 
@@ -991,11 +1009,10 @@ fn emit_mutable_serializers(
         let emplace = if m.is_optional {
             let block = write.split_off(member_start);
             write.push_str(&format!(
-                "    if (value.{}().has_value()) {{\n{}    }}\n",
-                id(&m.name),
+                "    if ({member}.has_value()) {{\n{}    }}\n",
                 indent_lines(&block, "    ")
             ));
-            format!("            value.{}().emplace();\n", id(&m.name))
+            format!("            {member}.emplace();\n")
         } else {
             String::new()
         };
@@ -1115,7 +1132,6 @@ fn mutable_member_size(ty: &ResolvedType, expr: &str) -> Option<(String, Option<
     }
     match ty {
         ResolvedType::String { .. } => Some((format!("4u + {expr}.size() + 1u"), None)),
-        ResolvedType::WString { .. } => Some((format!("4u + {expr}.size() * 2u"), None)),
         ResolvedType::Sequence { element, .. } if !cdr_rules::element_needs_dheader(element) => {
             let e = fixed(element)?;
             let lc = match **element {
@@ -1255,25 +1271,7 @@ fn emit_union(
     let mut branch_of = String::new();
     for (k, b) in branches.iter().enumerate() {
         let (n, t, d) = (&b.name, &b.ty, disc_of(first_label(k)));
-        let by_value = matches!(
-            b.idl.resolved_type,
-            ResolvedType::Bool
-                | ResolvedType::Char
-                | ResolvedType::WChar
-                | ResolvedType::I8
-                | ResolvedType::U8
-                | ResolvedType::UInt8
-                | ResolvedType::I16
-                | ResolvedType::U16
-                | ResolvedType::I32
-                | ResolvedType::U32
-                | ResolvedType::I64
-                | ResolvedType::U64
-                | ResolvedType::F32
-                | ResolvedType::F64
-                | ResolvedType::Enum(_)
-                | ResolvedType::Bitmask(_)
-        );
+        let by_value = passed_by_value(&b.idl.resolved_type);
         let set = |arg: &str| {
             format!(
                 "        i2d_reset();\n\
@@ -1299,6 +1297,24 @@ fn emit_union(
                 set("std::move(value)")
             ));
         }
+        // A member with several labels also takes the label to select it by.
+        if b.labels.len() > 1 {
+            let mut labelled = |param: String, arg: &str| {
+                accessors.push_str(&format!(
+                    "    void {n}({param} value, {disc} discriminator) {{\n\
+                     \x20       assert(i2d_branch_of(discriminator) == {k});\n\
+                     \x20       {n}({arg});\n\
+                     \x20       m_d = discriminator;\n    }}\n"
+                ));
+            };
+            if by_value {
+                labelled(t.clone(), "value");
+            } else {
+                labelled(format!("const {t}&"), "value");
+                labelled(format!("{t}&&"), "std::move(value)");
+            }
+            accessors.push('\n');
+        }
         storage.push_str(&format!("        {t} {n};\n"));
         destroy.push_str(&format!(
             "        case {k}:\n            i2d_destroy(m_u.{n});\n            break;\n"
@@ -1321,6 +1337,39 @@ fn emit_union(
         None => "-1".to_string(),
     };
     let ib = &branches[initial];
+
+    // Without a default member, a discriminator no label names selects no member at all.
+    let label_count = branches.iter().flat_map(|b| &b.labels).collect::<HashSet<_>>().len();
+    let implicit_default = default_index.is_none()
+        && match &u.discriminant_type {
+            ResolvedType::Bool => label_count < 2,
+            ResolvedType::Enum(name) => {
+                let simple = name.rsplit("::").next().unwrap_or(name);
+                let mut enums = model.enums.iter().chain(model.imported.enums.iter());
+                enums.find(|e| e.name == simple).is_none_or(|e| label_count < e.variants.len())
+            }
+            ResolvedType::I8 | ResolvedType::U8 | ResolvedType::UInt8 | ResolvedType::Char => {
+                label_count < 256
+            }
+            _ => true,
+        };
+    if implicit_default {
+        let used: HashSet<i64> = branches.iter().flat_map(|b| b.labels.iter().copied()).collect();
+        let free = match &u.discriminant_type {
+            ResolvedType::Enum(name) => {
+                let simple = name.rsplit("::").next().unwrap_or(name);
+                let mut enums = model.enums.iter().chain(model.imported.enums.iter());
+                enums.find(|e| e.name == simple).and_then(|e| {
+                    e.variants.iter().map(|v| i64::from(v.value)).find(|v| !used.contains(v))
+                })
+            }
+            _ => (0..).find(|v| !used.contains(v)),
+        };
+        accessors.push_str(&format!(
+            "    void _default() {{\n        i2d_reset();\n        m_d = {};\n    }}\n\n",
+            disc_of(free.unwrap_or(default_label))
+        ));
+    }
 
     // The discriminator and the active member are tracked separately: m_active is cleared before
     // a new member is constructed, so an exception there never leaves a member to destroy that
@@ -1408,7 +1457,12 @@ fn emit_union(
          \x20       ~Storage() {{}}\n\
          {storage}\
          \x20   }} m_u;\n\
-         }};\n\n",
+         }};\n\n\
+         inline void swap({name}& a, {name}& b) {{\n\
+         \x20   {name} i2d_tmp(std::move(a));\n\
+         \x20   a = std::move(b);\n\
+         \x20   b = std::move(i2d_tmp);\n\
+         }}\n\n",
         init_d = disc_of(first_label(initial)),
         init_n = ib.name,
         init_t = ib.ty,
@@ -1416,8 +1470,8 @@ fn emit_union(
 
     // Serializers: the discriminator, then the member it selects; a discriminator that selects
     // no member is malformed unless a default member exists.
-    let disc_write = write_value(model, &u.discriminant_type, "value._d()", scope, 0, "    ")
-        .map_err(context)?;
+    let disc_write =
+        write_value(model, &u.discriminant_type, "value._d()", 0, "    ").map_err(context)?;
     // An enum discriminator is read as its integer: a value outside the enum, such as the -1 this
     // generator writes for a default member, still has to reach the default member.
     let disc_read = match &u.discriminant_type {
@@ -1441,19 +1495,27 @@ fn emit_union(
             l.push_str("    {\n");
             l
         };
-        let w =
-            write_value(model, &b.idl.resolved_type, &format!("value.{n}()"), scope, 1, "        ")
-                .map_err(context)?;
+        let w = write_value(model, &b.idl.resolved_type, &format!("value.{n}()"), 1, "        ")
+            .map_err(context)?;
         let r =
             read_value(model, &b.idl.resolved_type, &format!("value.{n}()"), scope, 1, "        ")
                 .map_err(context)?;
         write_cases.push_str(&format!("{labels}{w}        break;\n    }}\n"));
         read_cases.push_str(&format!(
-            "{labels}        value.{n}({t}());\n        value._d(i2d_d);\n{r}        break;\n    }}\n",
-            t = b.ty
+            "{labels}        value.{n}({t});\n        value._d(i2d_d);\n{r}        break;\n    }}\n",
+            // `long double()` is not an expression: a two-word type cannot be called.
+            t = match b.idl.resolved_type {
+                ResolvedType::F128 => "0.0L".to_string(),
+                _ => format!("{}()", b.ty),
+            }
         ));
     }
-    if default_index.is_none() {
+    if implicit_default {
+        write_cases.push_str("    default:\n        break;\n");
+        read_cases.push_str(
+            "    default:\n        value._default();\n        value._d(i2d_d);\n        break;\n",
+        );
+    } else if default_index.is_none() {
         write_cases.push_str("    default:\n        return false;\n");
         read_cases.push_str("    default:\n        return false;\n");
     }
@@ -1509,7 +1571,8 @@ fn emit_union(
 }
 
 /// The struct's members with inherited ones first, ancestors before descendants.
-fn all_members(model: &IdlModel, s: &ResolvedStruct) -> Vec<ResolvedMember> {
+/// Each comes with whether the struct declaring it uses accessors.
+fn all_members(model: &IdlModel, s: &ResolvedStruct) -> Vec<(ResolvedMember, bool)> {
     let mut all = Vec::new();
     if let Some(base) = &s.base_type {
         let simple = base.rsplit("::").next().unwrap_or(base);
@@ -1519,7 +1582,7 @@ fn all_members(model: &IdlModel, s: &ResolvedStruct) -> Vec<ResolvedMember> {
             all.extend(all_members(model, b));
         }
     }
-    all.extend(s.members.iter().cloned());
+    all.extend(s.members.iter().map(|m| (m.clone(), s.cpp_accessors)));
     all
 }
 
@@ -1541,32 +1604,43 @@ fn emit_bitmask(out: &mut String, open: &mut Vec<String>, b: &ResolvedBitmask) {
     let name = id(&b.name);
     let (u, wire) = uint_for_bits(b.bit_bound);
 
-    let flags: Vec<String> = b
+    let flags: String = b
         .flags
         .iter()
         .map(|f| {
             format!(
-                "    {} = static_cast<{u}>(static_cast<uint64_t>(1) << {})",
+                "        {} = static_cast<{u}>(static_cast<uint64_t>(1) << {}),\n",
                 id(&f.name),
                 f.position
             )
         })
         .collect();
-    out.push_str(&format!("enum class {name} : {u} {{\n{}\n}};\n\n", flags.join(",\n")));
-    for op in ["|", "&", "^"] {
-        out.push_str(&format!(
-            "inline constexpr {name} operator{op}({name} a, {name} b) {{\n\
-             \x20   return static_cast<{name}>(static_cast<{u}>(static_cast<{u}>(a) {op} static_cast<{u}>(b)));\n\
-             }}\n\
-             inline {name}& operator{op}=({name}& a, {name} b) {{\n\
-             \x20   a = a {op} b;\n\
-             \x20   return a;\n\
-             }}\n"
-        ));
-    }
+    let ops: String = ["|", "&", "^"]
+        .iter()
+        .map(|op| {
+            format!(
+                "    {name}& operator{op}=({u} other) {{\n\
+                 \x20       _value = static_cast<{u}>(_value {op} other);\n\
+                 \x20       return *this;\n\
+                 \x20   }}\n"
+            )
+        })
+        .collect();
     out.push_str(&format!(
-        "inline constexpr {name} operator~({name} a) {{\n\
-         \x20   return static_cast<{name}>(static_cast<{u}>(~static_cast<{u}>(a)));\n\
+        "struct {name} {{\n\
+         \x20   enum _flags : {u} {{\n{flags}    }};\n\n\
+         \x20   {name}() : _value(0) {{}}\n\
+         \x20   {name}({u} value) : _value(value) {{}}\n\
+         \x20   operator {u}() const {{ return _value; }}\n\
+         \x20   {u} operator()() const {{ return _value; }}\n\
+         {ops}\n\
+         private:\n\
+         \x20   {u} _value;\n\
+         }};\n\n\
+         inline void swap({name}& a, {name}& b) {{\n\
+         \x20   const {name} i2d_tmp(a);\n\
+         \x20   a = b;\n\
+         \x20   b = i2d_tmp;\n\
          }}\n\n"
     ));
     // Bits outside the declared flags are kept, not rejected, so a peer with more flags interoperates.
@@ -1593,32 +1667,29 @@ fn emit_bitset(out: &mut String, open: &mut Vec<String>, b: &ResolvedBitset) {
     let name = id(&b.name);
     let (wire_t, wire) = uint_for_bits(b.total_bits);
 
-    let mut accessors = String::new();
     let mut fields = String::new();
     let mut pack = String::new();
     let mut unpack = String::new();
     let mut offset = 0u32;
     for f in &b.fields {
-        let (t, _) = uint_for_bits(f.bit_width);
-        let (n, m) = (id(&f.name), format!("m_{}", f.name));
-        accessors.push_str(&format!(
-            "    {t} {n}() const {{ return {m}; }}\n\
-             \x20   {t}& {n}() {{ return {m}; }}\n\
-             \x20   void {n}({t} value) {{ {m} = value; }}\n\n"
-        ));
-        fields.push_str(&format!("    {t} {m}{{}};\n"));
+        let t = match f.bit_width {
+            1 => "bool",
+            bits => uint_for_bits(bits).0,
+        };
+        let n = id(&f.name);
+        fields.push_str(&format!("    {t} {n} : {};\n", f.bit_width));
         let mask = if f.bit_width >= 64 { u64::MAX } else { (1u64 << f.bit_width) - 1 };
         pack.push_str(&format!(
-            "    i2d_packed = static_cast<{wire_t}>(i2d_packed | ((static_cast<{wire_t}>(value.{n}()) & static_cast<{wire_t}>({mask}ull)) << {offset}));\n"
+            "    i2d_packed = static_cast<{wire_t}>(i2d_packed | ((static_cast<{wire_t}>(value.{n}) & static_cast<{wire_t}>({mask}ull)) << {offset}));\n"
         ));
         unpack.push_str(&format!(
-            "    value.{n}(static_cast<{t}>((i2d_packed >> {offset}) & static_cast<{wire_t}>({mask}ull)));\n"
+            "    value.{n} = static_cast<{t}>((i2d_packed >> {offset}) & static_cast<{wire_t}>({mask}ull));\n"
         ));
         offset += f.bit_width;
     }
-    out.push_str(&format!("class {name} {{\npublic:\n{accessors}private:\n{fields}}};\n\n"));
+    out.push_str(&format!("struct {name} {{\n{fields}}};\n\n"));
     let terms: Vec<String> =
-        b.fields.iter().map(|f| format!("a.{0}() == b.{0}()", id(&f.name))).collect();
+        b.fields.iter().map(|f| format!("a.{0} == b.{0}", id(&f.name))).collect();
     emit_equality(out, &name, &terms);
     // Fields are packed in declaration order from the least significant bit into one integer of
     // the bitset's total width.
@@ -1669,7 +1740,7 @@ fn emit_struct_type_info(
     ));
 
     let path = cpp_type(model, &ResolvedType::Struct(s.name.clone()), scope)?;
-    let keyed = all_members(model, s).iter().any(|m| m.is_key);
+    let keyed = all_members(model, s).iter().any(|(m, _)| m.is_key);
     Ok(format!(
         "template <>\n\
          struct TopicTraits<{path}> {{\n\
@@ -1754,7 +1825,6 @@ fn write_value(
     model: &IdlModel,
     ty: &ResolvedType,
     expr: &str,
-    scope: &[&str],
     depth: usize,
     ind: &str,
 ) -> Result<String, String> {
@@ -1779,7 +1849,7 @@ fn write_value(
                         count: &str,
                         elems: &str|
      -> Result<String, String> {
-        Ok(match cdr_rules::bulk_element(model, element) {
+        Ok(match bulk_element(model, element) {
             Some(cdr_rules::BulkElem::Prim(size)) => format!(
                 "{ind}if (!int2dds_cdr_write_prim_array(&writer, {data}, {count}, {size})) return false;\n"
             ),
@@ -1793,7 +1863,7 @@ fn write_value(
             ),
             None => format!(
                 "{ind}for (const auto& i2d_e{d} : {elems}) {{\n{}{ind}}}\n",
-                write_value(model, element, &format!("i2d_e{d}"), scope, depth + 1, &inner)?
+                write_value(model, element, &format!("i2d_e{d}"), depth + 1, &inner)?
             ),
         })
     };
@@ -1809,7 +1879,11 @@ fn write_value(
         ResolvedType::U64 => prim("u64"),
         ResolvedType::F32 => prim("f32"),
         ResolvedType::F64 => prim("f64"),
-        ResolvedType::F128 => prim("f128"),
+        ResolvedType::F128 => {
+            format!(
+                "{ind}if (!::int2dds::detail::write_long_double(writer, {expr})) return false;\n"
+            )
+        }
         ResolvedType::Char => format!(
             "{ind}if (!int2dds_cdr_write_u8(&writer, static_cast<uint8_t>({expr}))) return false;\n"
         ),
@@ -1819,17 +1893,13 @@ fn write_value(
                 .unwrap_or_default();
             format!("{check}{ind}if (!int2dds_cdr_write_string(&writer, {expr}.c_str())) return false;\n")
         }
-        ResolvedType::WChar => format!(
-            "{ind}if (!int2dds_cdr_write_u16(&writer, static_cast<uint16_t>({expr}))) return false;\n"
-        ),
+        ResolvedType::WChar => {
+            format!("{ind}if (!::int2dds::detail::write_wchar(writer, {expr})) return false;\n")
+        }
         // The length counts bytes and no terminator follows.
         ResolvedType::WString { bound } => {
             let limit = bound.map_or("UINT32_MAX / 2".to_string(), |b| b.to_string());
-            format!(
-                "{ind}if ({expr}.size() > {limit}) return false;\n\
-                 {ind}if (!int2dds_cdr_write_u32(&writer, static_cast<uint32_t>({expr}.size() * 2))) return false;\n\
-                 {ind}if (!int2dds_cdr_write_prim_array(&writer, {expr}.data(), {expr}.size(), 2)) return false;\n"
-            )
+            format!("{ind}if (!::int2dds::detail::write_wstring(writer, {expr}, {limit})) return false;\n")
         }
         ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
             format!("{ind}if (!serialize(writer, {expr})) return false;\n")
@@ -1873,7 +1943,6 @@ fn write_value(
                     model,
                     key,
                     &format!("i2d_kv{d}.first"),
-                    scope,
                     depth + 1,
                     &format!("{inner}    ")
                 )?,
@@ -1881,7 +1950,6 @@ fn write_value(
                     model,
                     value,
                     &format!("i2d_kv{d}.second"),
-                    scope,
                     depth + 1,
                     &format!("{inner}    ")
                 )?
@@ -1946,7 +2014,9 @@ fn read_value(
         ResolvedType::U64 => prim("u64"),
         ResolvedType::F32 => prim("f32"),
         ResolvedType::F64 => prim("f64"),
-        ResolvedType::F128 => prim("f128"),
+        ResolvedType::F128 => {
+            format!("{ind}if (!::int2dds::detail::read_long_double(reader, {lv})) return false;\n")
+        }
         ResolvedType::Char => format!(
             "{ind}{{\n\
              {inner}uint8_t i2d_c{d} = 0;\n\
@@ -1968,26 +2038,13 @@ fn read_value(
                  {ind}}}\n"
             )
         }
-        ResolvedType::WChar => format!(
-            "{ind}{{\n\
-             {inner}uint16_t i2d_wc{d} = 0;\n\
-             {inner}if (!int2dds_cdr_read_u16(&reader, &i2d_wc{d})) return false;\n\
-             {inner}{lv} = static_cast<char16_t>(i2d_wc{d});\n\
-             {ind}}}\n"
-        ),
+        ResolvedType::WChar => {
+            format!("{ind}if (!::int2dds::detail::read_wchar(reader, {lv})) return false;\n")
+        }
         ResolvedType::WString { bound } => {
-            let check = bound
-                .map(|b| format!("{inner}if (i2d_wb{d} / 2 > {b}) return false;\n"))
-                .unwrap_or_default();
+            let limit = bound.map_or("UINT32_MAX / 2".to_string(), |b| b.to_string());
             format!(
-                "{ind}{{\n\
-                 {inner}uint32_t i2d_wb{d} = 0;\n\
-                 {inner}if (!int2dds_cdr_read_u32(&reader, &i2d_wb{d})) return false;\n\
-                 {inner}if (i2d_wb{d} % 2 != 0 || i2d_wb{d} > int2dds_cdr_reader_remaining(&reader)) return false;\n\
-                 {check}\
-                 {inner}{lv}.resize(i2d_wb{d} / 2);\n\
-                 {inner}if (!int2dds_cdr_read_prim_array(&reader, &{lv}[0], {lv}.size(), 2)) return false;\n\
-                 {ind}}}\n"
+                "{ind}if (!::int2dds::detail::read_wstring(reader, {lv}, {limit})) return false;\n"
             )
         }
         ResolvedType::Enum(_) | ResolvedType::Bitmask(_) => {
@@ -2002,7 +2059,7 @@ fn read_value(
             let bound_check = bound
                 .map(|b| format!("{ind}if (i2d_n{d} > {b}) return false;\n"))
                 .unwrap_or_default();
-            let elems = match cdr_rules::bulk_element(model, element) {
+            let elems = match bulk_element(model, element) {
                 Some(cdr_rules::BulkElem::Prim(size)) => format!(
                     "{ind}if (!int2dds_cdr_read_prim_array(&reader, i2d_v{d}.data(), i2d_n{d}, {size})) return false;\n"
                 ),
@@ -2033,7 +2090,7 @@ fn read_value(
             )
         }
         ResolvedType::Array { element, size } => {
-            let body = match cdr_rules::bulk_element(model, element) {
+            let body = match bulk_element(model, element) {
                 Some(cdr_rules::BulkElem::Prim(esize)) => format!(
                     "{ind}if (!int2dds_cdr_read_prim_array(&reader, {lv}.data(), {size}, {esize})) return false;\n"
                 ),
@@ -2102,10 +2159,10 @@ fn cpp_type(model: &IdlModel, ty: &ResolvedType, scope: &[&str]) -> Result<Strin
         ResolvedType::U64 => "uint64_t".to_string(),
         ResolvedType::F32 => "float".to_string(),
         ResolvedType::F64 => "double".to_string(),
-        ResolvedType::F128 => "Int2DdsFloat128".to_string(),
+        ResolvedType::F128 => "long double".to_string(),
         ResolvedType::String { .. } => "std::string".to_string(),
-        ResolvedType::WChar => "char16_t".to_string(),
-        ResolvedType::WString { .. } => "std::u16string".to_string(),
+        ResolvedType::WChar => "wchar_t".to_string(),
+        ResolvedType::WString { .. } => "std::wstring".to_string(),
         ResolvedType::Sequence { element, .. } => {
             format!("std::vector<{}>", cpp_type(model, element, scope)?)
         }
@@ -2187,5 +2244,77 @@ mod tests {
         for member in ["int16 m[12];", "sequence<int32> m;", "Color m;"] {
             assert!(precomputed(member), "length of `{member}` is known up front");
         }
+    }
+
+    fn cpp(idl: &str) -> Result<String, String> {
+        generate(&resolve(parse_idl(idl).unwrap()).unwrap(), "s.idl")
+    }
+
+    #[test]
+    fn test_struct_mapping_follows_cpp_mapping() {
+        let code = cpp("struct S { long a; };").unwrap();
+        assert!(code.contains("struct S {\n    int32_t a{};\n};"));
+        assert!(code.contains("write_i32(&writer, value.a)"));
+        assert!(code.contains("inline void swap(S& a, S& b)"));
+
+        let code = cpp("@cpp_mapping(struct_mapping=CLASS_WITH_PUBLIC_ACCESSORS_AND_MODIFIERS) \
+             struct S { long a; string b; };")
+        .unwrap();
+        assert!(code.contains("S(int32_t a, const std::string& b)"));
+        assert!(code.contains("void b(std::string&& value)"));
+        assert!(code.contains("write_i32(&writer, value.a())"));
+    }
+
+    #[test]
+    fn test_inherited_members_keep_their_own_mapping() {
+        let code = cpp("@cpp_mapping(struct_mapping=CLASS_WITH_PUBLIC_ACCESSORS_AND_MODIFIERS) \
+             struct A { long a; }; struct B : A { long b; };")
+        .unwrap();
+        assert!(code.contains("struct B : ::A {"));
+        assert!(code.contains("write_i32(&writer, value.a())"));
+        assert!(code.contains("write_i32(&writer, value.b)"));
+    }
+
+    #[test]
+    fn test_union_implicit_default() {
+        let labels = "case 1: case 2: long a;";
+        let code = cpp(&format!("union U switch (long) {{ {labels} }};")).unwrap();
+        assert!(code.contains("void _default()"));
+        assert!(code.contains("void a(int32_t value, int32_t discriminator)"));
+
+        for idl in [
+            format!("union U switch (long) {{ {labels} default: octet b; }};"),
+            "union U switch (boolean) { case TRUE: long a; case FALSE: octet b; };".to_string(),
+            "enum E { X }; union U switch (E) { case X: long a; };".to_string(),
+        ] {
+            assert!(!cpp(&idl).unwrap().contains("_default()"), "{idl}");
+        }
+    }
+
+    #[test]
+    fn test_enum_storage_follows_bit_bound() {
+        let code = cpp("@bit_bound(6) enum E { @value(1) A, @default_literal @value(2) B }; \
+             struct S { E e; };")
+        .unwrap();
+        assert!(code.contains("enum class E : int8_t {"));
+        assert!(code.contains("::E e{::E::B};"));
+        assert!(code.contains("struct bit_bound< ::E> : std::integral_constant<uint32_t, 6>"));
+        assert!(cpp("@bit_bound(8) enum E { @value(200) A };").is_err());
+    }
+
+    #[test]
+    fn test_reserved_names_and_wide_types() {
+        let code = cpp("struct S { long class; wchar w; wstring<4> s; long double d; };").unwrap();
+        for member in ["int32_t _class{}", "wchar_t w{}", "std::wstring s{}", "long double d{}"] {
+            assert!(code.contains(member), "{member}");
+        }
+        assert!(cpp("struct S { long class; long _class; };").is_err());
+    }
+
+    #[test]
+    fn test_constants_match_their_type() {
+        let code = cpp("const string S = \"ab\";").unwrap();
+        assert!(code.contains("string_view S = ::omg::types::string_view(\"ab\", 2);"));
+        assert!(cpp("const wchar C = \"x\";").is_err());
     }
 }

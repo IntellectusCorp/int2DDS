@@ -95,15 +95,15 @@ int main(int argc, char* argv[]) {
     std::printf("Subscriber matched!\n");
 
     HelloWorld sample;
-    sample.message("[C++]HelloWorld_d" + std::to_string(domain_id));
+    sample.message = "[C++]HelloWorld_d" + std::to_string(domain_id);
     std::vector<uint8_t> bytes;
     for (uint32_t index = 1; !g_stop; ++index) {
-        sample.index(index);
+        sample.index = index;
         // The XCDR version follows the writer's effective DataRepresentation QoS.
         if (!serialize_for(e.writer, sample, bytes)) {
             std::fprintf(stderr, "Serialization failed\n");
         } else if (check(int2dds_datawriter_write_serialized(e.writer, bytes.data(), bytes.size()), "write")) {
-            std::printf("Published HelloWorld { index: %u, message: \"%s\" }\n", index, sample.message().c_str());
+            std::printf("Published HelloWorld { index: %u, message: \"%s\" }\n", index, sample.message.c_str());
         }
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }

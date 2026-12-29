@@ -243,7 +243,7 @@ pub fn escape_keyword(name: &str, lang: TargetLang) -> String {
             TargetLang::CSharp => format!("@{}", name),
             TargetLang::Python => format!("{}_", name),
             TargetLang::Java => format!("{}_", name),
-            TargetLang::Cpp => format!("{}_", name),
+            TargetLang::Cpp => format!("_{}", name),
         }
     } else {
         name.to_string()

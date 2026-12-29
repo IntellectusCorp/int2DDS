@@ -602,7 +602,9 @@ The parser and resolver cover the IDL constructs int2DDS uses on the wire:
 | `@external`              | Member stored behind an indirection (`Box` in Rust)   |
 | `@default(value)`        | Default value of a member                             |
 | `@value(N)`              | Explicit enum variant value                           |
-| `@bit_bound(N)`          | Bitmask bit bound                                     |
+| `@bit_bound(N)`          | Bitmask bit bound; for an enum, the C++ storage type (the wire stays 32-bit) |
+| `@default_literal`       | Default enumerator (C++ only)                         |
+| `@cpp_mapping(struct_mapping=CLASS_WITH_PUBLIC_ACCESSORS_AND_MODIFIERS)` | C++ class with accessors instead of a struct with public members |
 | `@position(N)`           | Bitmask flag position                                 |
 | `bitfield<N>`            | Bitset field width                                    |
 

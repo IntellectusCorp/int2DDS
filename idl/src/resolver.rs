@@ -308,7 +308,24 @@ impl Resolver {
             variants.push(ResolvedEnumVariant { name: v.name.clone(), value });
         }
 
-        Ok(ResolvedEnum { name: edef.name.clone(), qualified_name: qname.to_string(), variants })
+        let bit_bound = self.extract_bit_bound(&edef.annotations)?;
+        if bit_bound.is_some_and(|b| !(1..=64).contains(&b)) {
+            return Err(ResolveError {
+                message: format!("enum '{}': @bit_bound must be between 1 and 64", edef.name),
+            });
+        }
+        let default_variant = edef
+            .variants
+            .iter()
+            .position(|v| v.annotations.iter().any(|a| a.name == "default_literal"))
+            .unwrap_or(0);
+        Ok(ResolvedEnum {
+            name: edef.name.clone(),
+            qualified_name: qname.to_string(),
+            bit_bound,
+            default_variant,
+            variants,
+        })
     }
 
     fn resolve_bitmask(
@@ -444,6 +461,7 @@ impl Resolver {
             autoid,
             base_type: sdef.base_type.clone(),
             members,
+            cpp_accessors: self.extract_cpp_accessors(&sdef.annotations)?,
             comments: sdef.comments.clone(),
         })
     }
@@ -648,6 +666,29 @@ impl Resolver {
             }
         }
         Ok(None)
+    }
+
+    /// The `struct_mapping` parameter of `@cpp_mapping`; other languages ignore the annotation.
+    fn extract_cpp_accessors(&self, annotations: &[Annotation]) -> Result<bool, ResolveError> {
+        let param = annotations.iter().filter(|a| a.name == "cpp_mapping").find_map(|a| {
+            a.params.iter().find_map(|p| match p {
+                AnnotationParam::Named(k, e) if k == "struct_mapping" => Some(e),
+                AnnotationParam::Positional(e) => Some(e),
+                AnnotationParam::Named(..) => None,
+            })
+        });
+        match param {
+            None => Ok(false),
+            Some(ConstExpr::Ident(v)) if v.ends_with("STRUCT_WITH_PUBLIC_MEMBERS") => Ok(false),
+            Some(ConstExpr::Ident(v))
+                if v.ends_with("CLASS_WITH_PUBLIC_ACCESSORS_AND_MODIFIERS") =>
+            {
+                Ok(true)
+            }
+            Some(other) => Err(ResolveError {
+                message: format!("unknown @cpp_mapping struct_mapping: {:?}", other),
+            }),
+        }
     }
 
     fn extract_bit_bound(&self, annotations: &[Annotation]) -> Result<Option<u32>, ResolveError> {

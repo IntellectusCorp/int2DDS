@@ -937,6 +937,7 @@ impl<'a> CsGen<'a> {
             autoid: s.autoid,
             base_type: None,
             members: all_members.clone(),
+            cpp_accessors: s.cpp_accessors,
             comments: Vec::new(),
         };
 

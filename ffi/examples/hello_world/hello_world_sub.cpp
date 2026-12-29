@@ -89,8 +89,8 @@ int main(int argc, char* argv[]) {
         if (ret == INT2DDS_RET_OK && valid) {
             HelloWorld sample;
             if (deserialize_cdr(buffer, size, sample)) {
-                std::printf("Read sample: HelloWorld { index: %u, message: \"%s\" }\n", sample.index(),
-                            sample.message().c_str());
+                std::printf("Read sample: HelloWorld { index: %u, message: \"%s\" }\n", sample.index,
+                            sample.message.c_str());
                 ++received;
             } else {
                 std::fprintf(stderr, "Deserialization failed\n");

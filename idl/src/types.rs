@@ -82,6 +82,8 @@ pub struct ResolvedStruct {
     pub autoid: Option<AutoIdKind>,
     pub base_type: Option<String>,
     pub members: Vec<ResolvedMember>,
+    /// `@cpp_mapping` asked for a class with accessors instead of a struct with public members.
+    pub cpp_accessors: bool,
     /// Leading `@name(...)` marker lines, emitted verbatim by the generators; empty by default.
     pub comments: Vec<String>,
 }
@@ -113,6 +115,9 @@ pub enum ExtensibilityKind {
 pub struct ResolvedEnum {
     pub name: String,
     pub qualified_name: String,
+    pub bit_bound: Option<u32>,
+    /// Index of the `@default_literal` variant, or 0.
+    pub default_variant: usize,
     pub variants: Vec<ResolvedEnumVariant>,
 }
 
