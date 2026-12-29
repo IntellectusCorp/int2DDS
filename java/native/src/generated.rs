@@ -9073,6 +9073,136 @@ pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1
 }
 
 #[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1array<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    element: jlong,
+    size: jint,
+    out: jlong,
+) -> jint {
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_array(
+            element as usize as *mut _,
+            size as _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1map<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    key: jlong,
+    value: jlong,
+    bound: jint,
+    out: jlong,
+) -> jint {
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_map(
+            key as usize as *mut _,
+            value as usize as *mut _,
+            bound as _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1named<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    type_hash_name: JByteArray<'local>,
+    out: jlong,
+) -> jint {
+    let type_hash_name_buf = crate::generated_support::take_bytes(&mut env, &type_hash_name);
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_named(
+            crate::generated_support::ptr_or_null(&type_hash_name_buf) as _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1nested<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    nested_type_info: jlong,
+    out: jlong,
+) -> jint {
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_nested(
+            nested_type_info as usize as *const _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1primitive<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    field_type: jint,
+    bound: jint,
+    out: jlong,
+) -> jint {
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_primitive(
+            field_type as _,
+            bound as _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1create_1sequence<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    element: jlong,
+    bound: jint,
+    out: jlong,
+) -> jint {
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_id_create_sequence(
+            element as usize as *mut _,
+            bound as _,
+            out as usize as *mut _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1id_1destroy<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    type_id: jlong,
+) {
+    unsafe { int2dds_ffi::type_info::int2dds_type_id_destroy(type_id as usize as *mut _) };
+}
+
+#[no_mangle]
 pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1info_1add_1array_1field<
     'local,
 >(
@@ -9438,6 +9568,29 @@ pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1
             type_info as usize as *mut _,
             crate::generated_support::ptr_or_null(&field_name_buf) as _,
             bound as _,
+            flags as _,
+        )
+    };
+    __ret as _
+}
+
+#[no_mangle]
+pub extern "system" fn Java_kr_co_intellectus_int2dds_internal_ffi_Ffi_int2dds_1type_1info_1add_1type_1id_1field<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    type_info: jlong,
+    field_name: JByteArray<'local>,
+    type_id: jlong,
+    flags: jint,
+) -> jint {
+    let field_name_buf = crate::generated_support::take_bytes(&mut env, &field_name);
+    let __ret = unsafe {
+        int2dds_ffi::type_info::int2dds_type_info_add_type_id_field(
+            type_info as usize as *mut _,
+            crate::generated_support::ptr_or_null(&field_name_buf) as _,
+            type_id as usize as *const _,
             flags as _,
         )
     };

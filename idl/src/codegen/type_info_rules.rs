@@ -236,6 +236,32 @@ fn nested_target_type(ty: &ResolvedType) -> Option<&str> {
     }
 }
 
+fn is_collection(ty: &ResolvedType) -> bool {
+    matches!(
+        ty,
+        ResolvedType::Sequence { .. } | ResolvedType::Array { .. } | ResolvedType::Map { .. }
+    )
+}
+
+/// A collection that holds another collection directly, which no single-call builder expresses.
+fn holds_collection(ty: &ResolvedType) -> bool {
+    match ty {
+        ResolvedType::Sequence { element, .. } | ResolvedType::Array { element, .. } => {
+            is_collection(element)
+        }
+        ResolvedType::Map { key, value, .. } => is_collection(key) || is_collection(value),
+        _ => false,
+    }
+}
+
+/// Statements that build one composed member type, collected while walking it.
+#[derive(Default)]
+struct TypeIdBuild {
+    builders: Vec<String>,
+    steps: Vec<String>,
+    count: usize,
+}
+
 struct Gen<'a> {
     model: &'a IdlModel,
     nested: NestedCall<'a>,
@@ -441,6 +467,87 @@ impl<'a> Gen<'a> {
         true
     }
 
+    /// Builds the member type out of composed type ids, innermost first. Only the outermost
+    /// collection takes the member's bound, and strings inside a collection stay unbounded,
+    /// because the Rust core advertises those inner levels without one.
+    fn emit_type_id_field(&mut self, m: &ResolvedMember, flags: &str, owner: &str) {
+        let mut build = TypeIdBuild::default();
+        let root = self.type_id_steps(&m.resolved_type, true, &m.name, owner, &mut build);
+        self.out.push_str("    {\n");
+        for b in &build.builders {
+            self.out.push_str(&format!("        {}\n", b));
+        }
+        let vars: Vec<String> =
+            (0..build.count).map(|i| format!("*_tid_{}_{}", m.name, i)).collect();
+        self.out.push_str(&format!("        Int2DdsTypeId {};\n", vars.join(", ")));
+        for step in &build.steps {
+            self.out.push_str(&format!("        {}\n", step));
+        }
+        self.out.push_str(&format!(
+            "        int2dds_type_info_add_type_id_field(ti, \"{}\", {}, {});\n",
+            m.name, root, flags
+        ));
+        self.out.push_str(&format!("        int2dds_type_id_destroy({});\n", root));
+        for i in 0..build.builders.len() {
+            self.out
+                .push_str(&format!("        int2dds_type_info_destroy(_nti_{}_{});\n", m.name, i));
+        }
+        self.out.push_str("    }\n");
+    }
+
+    /// Appends the calls that create the type id of `ty` and returns the variable holding it.
+    fn type_id_steps(
+        &self,
+        ty: &ResolvedType,
+        outermost: bool,
+        member: &str,
+        owner: &str,
+        build: &mut TypeIdBuild,
+    ) -> String {
+        let bound = |b: &Option<u32>| if outermost { b.unwrap_or(0) } else { 0 };
+        let step = match ty {
+            ResolvedType::Sequence { element, bound: b } => {
+                let inner = self.type_id_steps(element, false, member, owner, build);
+                format!("int2dds_type_id_create_sequence({}, {}, &{{}});", inner, bound(b))
+            }
+            ResolvedType::Array { element, size } => {
+                let inner = self.type_id_steps(element, false, member, owner, build);
+                format!("int2dds_type_id_create_array({}, {}, &{{}});", inner, size)
+            }
+            ResolvedType::Map { key, value, bound: b } => {
+                let k = self.type_id_steps(key, false, member, owner, build);
+                let v = self.type_id_steps(value, false, member, owner, build);
+                format!("int2dds_type_id_create_map({}, {}, {}, &{{}});", k, v, bound(b))
+            }
+            leaf => match (field_constant(leaf), self.nested_builder_name(leaf)) {
+                (Some(kind), _) => format!("int2dds_type_id_create_primitive({}, 0, &{{}});", kind),
+                (None, Some(nested))
+                    if !self.nested_reaches(
+                        nested,
+                        owner,
+                        &mut std::collections::HashSet::new(),
+                    ) =>
+                {
+                    let var = format!("_nti_{}_{}", member, build.builders.len());
+                    build.builders.push(format!(
+                        "Int2DdsTypeInfo *{} = {};",
+                        var,
+                        (self.nested)(leaf)
+                    ));
+                    format!("int2dds_type_id_create_nested({}, &{{}});", var)
+                }
+                _ => format!(
+                    "int2dds_type_id_create_named(\"{}\", &{{}});",
+                    rust_type_quote_str(leaf)
+                ),
+            },
+        };
+        let var = format!("_tid_{}_{}", member, build.count);
+        build.count += 1;
+        build.steps.push(step.replace("{}", &var));
+        var
+    }
+
     /// Emit the builder call for member `m` of `owner` with an explicit `INT2DDS_MEMBER_*` flags
     /// literal: nested named types by content hash, scalar maps by their key/value kinds, then
     /// the name-hash and scalar fallbacks. A member none of these can express is recorded.
@@ -448,6 +555,10 @@ impl<'a> Gen<'a> {
         let name = &m.name;
         let ty = &m.resolved_type;
 
+        if holds_collection(ty) {
+            self.emit_type_id_field(m, flags, owner);
+            return;
+        }
         if self.try_emit_nested(m, flags, owner) {
             return;
         }

@@ -1259,6 +1259,194 @@ pub unsafe extern "C" fn int2dds_type_info_add_map_of_nested_field(
     INT2DDS_RET_OK
 }
 
+/// A member type composed of scalars, named or nested types and collections of them, for shapes
+/// the single-call `int2dds_type_info_add_*_field` builders cannot express, such as a sequence of
+/// sequences. It carries the `TypeObject`s of the nested types it references.
+pub struct Int2DdsTypeId {
+    id: TypeIdentifier,
+    dependencies: Vec<(TypeIdentifier, TypeObject)>,
+}
+
+impl Int2DdsTypeId {
+    fn leaf(id: TypeIdentifier) -> Self {
+        Self { id, dependencies: Vec::new() }
+    }
+}
+
+unsafe fn take_type_id(type_id: *mut Int2DdsTypeId) -> Option<Box<Int2DdsTypeId>> {
+    (!type_id.is_null()).then(|| Box::from_raw(type_id))
+}
+
+unsafe fn store_type_id(out: *mut *mut Int2DdsTypeId, type_id: Int2DdsTypeId) -> Int2DdsRet {
+    *out = Box::into_raw(Box::new(type_id));
+    INT2DDS_RET_OK
+}
+
+/// Create a type id for a scalar `INT2DDS_FIELD_*` kind. `bound` applies to the string kinds
+/// (`0` = unbounded) and is ignored otherwise.
+///
+/// # Safety
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_primitive(
+    field_type: i32,
+    bound: u32,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    check_null!(out);
+    match scalar_id(field_type, bound) {
+        Some(id) => store_type_id(out, Int2DdsTypeId::leaf(id)),
+        None => INT2DDS_RET_INVALID_ARGUMENT,
+    }
+}
+
+/// Create a type id that references a type by the hash of `type_hash_name`, as
+/// `int2dds_type_info_add_named_type_field` does.
+///
+/// # Safety
+/// - `type_hash_name` must be a valid null-terminated C string
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_named(
+    type_hash_name: *const std::os::raw::c_char,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    check_null!(type_hash_name);
+    check_null!(out);
+    let hash_name = cstr_arg!(type_hash_name);
+    store_type_id(out, Int2DdsTypeId::leaf(named_type_identifier(hash_name)))
+}
+
+/// Create a type id that references the type `nested_type_info` builds by its content hash, as
+/// `int2dds_type_info_add_nested_field` does. `nested_type_info` is borrowed, not consumed.
+///
+/// # Safety
+/// - `nested_type_info` must be a valid type info builder; the caller still owns it
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_nested(
+    nested_type_info: *const Int2DdsTypeInfo,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    check_null!(nested_type_info);
+    check_null!(out);
+    let nested = &*nested_type_info;
+    let nested_obj = nested.build_type_object();
+    let id = TypeIdentifier::CompleteTypeId(nested_obj.compute_hash());
+    let mut dependencies = vec![(id.clone(), nested_obj)];
+    dependencies.extend(nested.dependencies.iter().cloned());
+    store_type_id(out, Int2DdsTypeId { id, dependencies })
+}
+
+/// Create a `sequence<element>` type id (`bound` `0` = unbounded). Takes ownership of
+/// `element`, which is destroyed even when the call fails.
+///
+/// # Safety
+/// - `element` must be a type id from an `int2dds_type_id_create_*` call, not used afterwards
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_sequence(
+    element: *mut Int2DdsTypeId,
+    bound: u32,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    let element = take_type_id(element);
+    check_null!(out);
+    let Some(element) = element else {
+        return INT2DDS_RET_NULL_POINTER;
+    };
+    let Int2DdsTypeId { id, dependencies } = *element;
+    store_type_id(out, Int2DdsTypeId { id: plain_sequence_id(id, bound), dependencies })
+}
+
+/// Create an `element[size]` type id. A multi-dimensional array is an array of arrays, the
+/// outermost dimension last. Takes ownership of `element`, which is destroyed even when the
+/// call fails.
+///
+/// # Safety
+/// - `element` must be a type id from an `int2dds_type_id_create_*` call, not used afterwards
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_array(
+    element: *mut Int2DdsTypeId,
+    size: u32,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    let element = take_type_id(element);
+    check_null!(out);
+    let Some(element) = element else {
+        return INT2DDS_RET_NULL_POINTER;
+    };
+    if size == 0 {
+        return INT2DDS_RET_INVALID_ARGUMENT;
+    }
+    let Int2DdsTypeId { id, dependencies } = *element;
+    store_type_id(out, Int2DdsTypeId { id: plain_array_id(id, size), dependencies })
+}
+
+/// Create a `map<key, value>` type id (`bound` `0` = unbounded). Takes ownership of `key` and
+/// `value`, which are destroyed even when the call fails.
+///
+/// # Safety
+/// - `key` and `value` must be type ids from `int2dds_type_id_create_*` calls, not used
+///   afterwards
+/// - `out` must be a valid pointer; on success it receives a type id the caller owns
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_create_map(
+    key: *mut Int2DdsTypeId,
+    value: *mut Int2DdsTypeId,
+    bound: u32,
+    out: *mut *mut Int2DdsTypeId,
+) -> Int2DdsRet {
+    let (key, value) = (take_type_id(key), take_type_id(value));
+    check_null!(out);
+    let (Some(key), Some(value)) = (key, value) else {
+        return INT2DDS_RET_NULL_POINTER;
+    };
+    let mut dependencies = key.dependencies;
+    dependencies.extend(value.dependencies);
+    store_type_id(
+        out,
+        Int2DdsTypeId { id: plain_map_identifier(key.id, value.id, bound), dependencies },
+    )
+}
+
+/// Destroy a type id.
+///
+/// # Safety
+/// - `type_id` must be a type id from an `int2dds_type_id_create_*` call, or null (a no-op)
+/// - `type_id` must not be used after this call
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_id_destroy(type_id: *mut Int2DdsTypeId) {
+    drop(take_type_id(type_id));
+}
+
+/// Add a field of the type `type_id` describes. `type_id` is borrowed, not consumed.
+///
+/// # Safety
+/// - `type_info` must be a valid type info builder
+/// - `field_name` must be a valid null-terminated C string
+/// - `type_id` must be a valid type id; the caller still owns it
+#[no_mangle]
+pub unsafe extern "C" fn int2dds_type_info_add_type_id_field(
+    type_info: *mut Int2DdsTypeInfo,
+    field_name: *const std::os::raw::c_char,
+    type_id: *const Int2DdsTypeId,
+    flags: i32,
+) -> Int2DdsRet {
+    check_null!(type_info);
+    check_null!(field_name);
+    check_null!(type_id);
+    let ti = &mut *type_info;
+    let type_id = &*type_id;
+    let name_str = cstr_arg!(field_name);
+    for (id, obj) in &type_id.dependencies {
+        ti.add_dependency(id.clone(), obj.clone());
+    }
+    ti.push_field(name_str.to_string(), type_id.id.clone(), flags);
+    INT2DDS_RET_OK
+}
+
 /// # Safety
 /// - `type_info` must be a valid type info builder
 /// - `out` must be a valid pointer to a null pointer
@@ -2409,5 +2597,173 @@ mod tests {
         let handle = dts.compute_key(&dyn_data);
         assert_eq!(handle, oracle, "map-carrying key must match derive");
         assert_eq!(*handle.value(), [0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Members built through the composable type-id calls, as the generated C and C++ emit
+    /// them for collections of collections, must byte-match the derive TypeObject and carry
+    /// the nested element type so a key over the whole sample still matches native Rust.
+    #[test]
+    fn test_type_id_nested_collections_match_derive() {
+        use int2dds::topic::type_support::{DdsType, TypeSupport};
+        use int2dds::xtypes::{
+            deserialize_dynamic_data, DynamicTypeSupport, HasTypeObject, TypeRegistry,
+        };
+        use std::any::Any;
+        use std::collections::HashMap;
+        use std::ffi::CString;
+        use std::ptr::null_mut;
+
+        #[derive(DdsType)]
+        #[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+        struct Point {
+            x: i32,
+        }
+        #[derive(DdsType)]
+        #[dds_type(crate_path = "int2dds", extensibility = "Appendable")]
+        struct Nested {
+            #[dds(key)]
+            id: i32,
+            #[dds(uint8)]
+            blobs: Vec<Vec<u8>>,
+            octets: Vec<Vec<u8>>,
+            #[dds(bound = 4)]
+            names: Vec<Vec<String>>,
+            matrix: [[f64; 3]; 4],
+            paths: [Vec<Point>; 2],
+            #[dds(uint8)]
+            tables: Vec<HashMap<u32, Vec<u8>>>,
+        }
+
+        unsafe fn prim(kind: i32) -> *mut Int2DdsTypeId {
+            let mut out = null_mut();
+            assert_eq!(int2dds_type_id_create_primitive(kind, 0, &mut out), INT2DDS_RET_OK);
+            out
+        }
+        unsafe fn seq(element: *mut Int2DdsTypeId, bound: u32) -> *mut Int2DdsTypeId {
+            let mut out = null_mut();
+            assert_eq!(int2dds_type_id_create_sequence(element, bound, &mut out), INT2DDS_RET_OK);
+            out
+        }
+        unsafe fn arr(element: *mut Int2DdsTypeId, size: u32) -> *mut Int2DdsTypeId {
+            let mut out = null_mut();
+            assert_eq!(int2dds_type_id_create_array(element, size, &mut out), INT2DDS_RET_OK);
+            out
+        }
+        unsafe fn add(ti: *mut Int2DdsTypeInfo, name: &str, type_id: *mut Int2DdsTypeId) {
+            let name = CString::new(name).unwrap();
+            assert_eq!(
+                int2dds_type_info_add_type_id_field(ti, name.as_ptr(), type_id, 0),
+                INT2DDS_RET_OK
+            );
+            int2dds_type_id_destroy(type_id);
+        }
+
+        let outer = unsafe {
+            let mut point = null_mut();
+            let point_name = CString::new("Point").unwrap();
+            let x = CString::new("x").unwrap();
+            assert_eq!(
+                int2dds_type_info_create(point_name.as_ptr(), 1, &mut point),
+                INT2DDS_RET_OK
+            );
+            int2dds_type_info_add_field(point, x.as_ptr(), INT2DDS_FIELD_INT32, 0);
+
+            let mut outer = null_mut();
+            let outer_name = CString::new("Nested").unwrap();
+            let id = CString::new("id").unwrap();
+            assert_eq!(
+                int2dds_type_info_create(outer_name.as_ptr(), 1, &mut outer),
+                INT2DDS_RET_OK
+            );
+            int2dds_type_info_add_field(
+                outer,
+                id.as_ptr(),
+                INT2DDS_FIELD_INT32,
+                INT2DDS_MEMBER_KEY,
+            );
+            add(outer, "blobs", seq(seq(prim(INT2DDS_FIELD_UINT8), 0), 0));
+            add(outer, "octets", seq(seq(prim(INT2DDS_FIELD_BYTE), 0), 0));
+            add(outer, "names", seq(seq(prim(INT2DDS_FIELD_STRING), 0), 4));
+            add(outer, "matrix", arr(arr(prim(INT2DDS_FIELD_FLOAT64), 3), 4));
+            let mut point_id = null_mut();
+            assert_eq!(int2dds_type_id_create_nested(point, &mut point_id), INT2DDS_RET_OK);
+            add(outer, "paths", arr(seq(point_id, 0), 2));
+            let mut table = null_mut();
+            assert_eq!(
+                int2dds_type_id_create_map(
+                    prim(INT2DDS_FIELD_UINT32),
+                    seq(prim(INT2DDS_FIELD_UINT8), 0),
+                    0,
+                    &mut table
+                ),
+                INT2DDS_RET_OK
+            );
+            add(outer, "tables", seq(table, 0));
+            int2dds_type_info_destroy(point);
+            Box::from_raw(outer)
+        };
+
+        assert_eq!(
+            complete_bytes(&outer),
+            Nested::complete_type_object().serialize(),
+            "collections of collections must byte-match derive"
+        );
+        assert_eq!(outer.build_type_identifier(), Nested::type_identifier());
+        assert_eq!(outer.dependency_closure().len(), 1, "the element struct must be a dependency");
+
+        let inst = Nested {
+            id: 7,
+            blobs: vec![vec![1, 2], vec![]],
+            octets: vec![vec![3]],
+            names: vec![vec!["a".to_string()]],
+            matrix: [[0.5; 3]; 4],
+            paths: [vec![Point { x: 1 }], vec![]],
+            tables: vec![HashMap::from([(9, vec![4, 5])])],
+        };
+        let oracle = Nested::get_type_support().compute_key(&inst as &dyn Any);
+        let mut registry = TypeRegistry::new();
+        for (id, obj) in outer.dependency_closure() {
+            registry.register_type_object_with_id(&id, obj);
+        }
+        let dts = DynamicTypeSupport::from_type_object_with_registry(
+            outer.build_type_object(),
+            &registry,
+        )
+        .expect("dynamic type must build with the element struct resolved");
+        let dyn_data = deserialize_dynamic_data(&inst.serialize().unwrap(), dts.dynamic_type())
+            .expect("sample must decode through the nested collections");
+        assert_eq!(dts.compute_key(&dyn_data), oracle);
+    }
+
+    /// The composing calls take ownership of their inputs, so a failed call must not leak
+    /// them, and a missing input or zero-length array is refused.
+    #[test]
+    fn test_type_id_rejects_bad_input() {
+        use std::ptr::null_mut;
+        unsafe {
+            let mut out = null_mut();
+            assert_eq!(
+                int2dds_type_id_create_primitive(INT2DDS_FIELD_SEQUENCE, 0, &mut out),
+                INT2DDS_RET_INVALID_ARGUMENT
+            );
+            assert_eq!(
+                int2dds_type_id_create_sequence(null_mut(), 0, &mut out),
+                INT2DDS_RET_NULL_POINTER
+            );
+            let mut element = null_mut();
+            int2dds_type_id_create_primitive(INT2DDS_FIELD_INT32, 0, &mut element);
+            assert_eq!(
+                int2dds_type_id_create_array(element, 0, &mut out),
+                INT2DDS_RET_INVALID_ARGUMENT
+            );
+            let mut key = null_mut();
+            int2dds_type_id_create_primitive(INT2DDS_FIELD_INT32, 0, &mut key);
+            assert_eq!(
+                int2dds_type_id_create_map(key, null_mut(), 0, &mut out),
+                INT2DDS_RET_NULL_POINTER
+            );
+            assert!(out.is_null());
+            int2dds_type_id_destroy(null_mut());
+        }
     }
 }

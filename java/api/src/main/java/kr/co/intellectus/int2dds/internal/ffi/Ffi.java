@@ -484,6 +484,13 @@ public final class Ffi {
     static native int int2dds_topic_qos_set_topic_data(long qos, long data, long data_len);
     static native int int2dds_topic_qos_set_transport_priority(long qos, int priority);
     static native int int2dds_topic_set_qos(long topic, long qos);
+    static native int int2dds_type_id_create_array(long element, int size, long out);
+    static native int int2dds_type_id_create_map(long key, long value, int bound, long out);
+    static native int int2dds_type_id_create_named(byte[] type_hash_name, long out);
+    static native int int2dds_type_id_create_nested(long nested_type_info, long out);
+    static native int int2dds_type_id_create_primitive(int field_type, int bound, long out);
+    static native int int2dds_type_id_create_sequence(long element, int bound, long out);
+    static native void int2dds_type_id_destroy(long type_id);
     static native int int2dds_type_info_add_array_field(long type_info, byte[] field_name, int element_type, int array_size, int flags);
     static native int int2dds_type_info_add_array_of_named_field(long type_info, byte[] field_name, byte[] element_hash_name, int array_size, int flags);
     static native int int2dds_type_info_add_array_of_nested_field(long type_info, byte[] field_name, long element_type_info, int array_size, int flags);
@@ -499,6 +506,7 @@ public final class Ffi {
     static native int int2dds_type_info_add_sequence_of_named_field(long type_info, byte[] field_name, byte[] element_hash_name, int bound, int flags);
     static native int int2dds_type_info_add_sequence_of_nested_field(long type_info, byte[] field_name, long element_type_info, int bound, int flags);
     static native int int2dds_type_info_add_string_field(long type_info, byte[] field_name, int bound, int flags);
+    static native int int2dds_type_info_add_type_id_field(long type_info, byte[] field_name, long type_id, int flags);
     static native int int2dds_type_info_add_union_label(long type_info, byte[] member_name, int label);
     static native int int2dds_type_info_add_wstring_field(long type_info, byte[] field_name, int bound, int flags);
     static native int int2dds_type_info_create(byte[] type_name, int extensibility, long out);

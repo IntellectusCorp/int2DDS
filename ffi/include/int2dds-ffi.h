@@ -423,6 +423,13 @@ typedef struct Int2DdsTopic Int2DdsTopic;
 typedef struct Int2DdsTopicQos Int2DdsTopicQos;
 
 /**
+ * A member type composed of scalars, named or nested types and collections of them, for shapes
+ * the single-call `int2dds_type_info_add_*_field` builders cannot express, such as a sequence of
+ * sequences. It carries the `TypeObject`s of the nested types it references.
+ */
+typedef struct Int2DdsTypeId Int2DdsTypeId;
+
+/**
  * Opaque type info builder for the FFI layer.
  *
  * Collects field descriptions and builds TypeIdentifier/TypeObject
@@ -6015,6 +6022,99 @@ Int2DdsRet int2dds_type_info_add_map_of_nested_field(struct Int2DdsTypeInfo *typ
                                                      const struct Int2DdsTypeInfo *value_type_info,
                                                      uint32_t bound,
                                                      int32_t flags);
+
+/**
+ * Create a type id for a scalar `INT2DDS_FIELD_*` kind. `bound` applies to the string kinds
+ * (`0` = unbounded) and is ignored otherwise.
+ *
+ * # Safety
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_primitive(int32_t field_type,
+                                            uint32_t bound,
+                                            struct Int2DdsTypeId **out);
+
+/**
+ * Create a type id that references a type by the hash of `type_hash_name`, as
+ * `int2dds_type_info_add_named_type_field` does.
+ *
+ * # Safety
+ * - `type_hash_name` must be a valid null-terminated C string
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_named(const char *type_hash_name, struct Int2DdsTypeId **out);
+
+/**
+ * Create a type id that references the type `nested_type_info` builds by its content hash, as
+ * `int2dds_type_info_add_nested_field` does. `nested_type_info` is borrowed, not consumed.
+ *
+ * # Safety
+ * - `nested_type_info` must be a valid type info builder; the caller still owns it
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_nested(const struct Int2DdsTypeInfo *nested_type_info,
+                                         struct Int2DdsTypeId **out);
+
+/**
+ * Create a `sequence<element>` type id (`bound` `0` = unbounded). Takes ownership of
+ * `element`, which is destroyed even when the call fails.
+ *
+ * # Safety
+ * - `element` must be a type id from an `int2dds_type_id_create_*` call, not used afterwards
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_sequence(struct Int2DdsTypeId *element,
+                                           uint32_t bound,
+                                           struct Int2DdsTypeId **out);
+
+/**
+ * Create an `element[size]` type id. A multi-dimensional array is an array of arrays, the
+ * outermost dimension last. Takes ownership of `element`, which is destroyed even when the
+ * call fails.
+ *
+ * # Safety
+ * - `element` must be a type id from an `int2dds_type_id_create_*` call, not used afterwards
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_array(struct Int2DdsTypeId *element,
+                                        uint32_t size,
+                                        struct Int2DdsTypeId **out);
+
+/**
+ * Create a `map<key, value>` type id (`bound` `0` = unbounded). Takes ownership of `key` and
+ * `value`, which are destroyed even when the call fails.
+ *
+ * # Safety
+ * - `key` and `value` must be type ids from `int2dds_type_id_create_*` calls, not used
+ *   afterwards
+ * - `out` must be a valid pointer; on success it receives a type id the caller owns
+ */
+Int2DdsRet int2dds_type_id_create_map(struct Int2DdsTypeId *key,
+                                      struct Int2DdsTypeId *value,
+                                      uint32_t bound,
+                                      struct Int2DdsTypeId **out);
+
+/**
+ * Destroy a type id.
+ *
+ * # Safety
+ * - `type_id` must be a type id from an `int2dds_type_id_create_*` call, or null (a no-op)
+ * - `type_id` must not be used after this call
+ */
+void int2dds_type_id_destroy(struct Int2DdsTypeId *type_id);
+
+/**
+ * Add a field of the type `type_id` describes. `type_id` is borrowed, not consumed.
+ *
+ * # Safety
+ * - `type_info` must be a valid type info builder
+ * - `field_name` must be a valid null-terminated C string
+ * - `type_id` must be a valid type id; the caller still owns it
+ */
+Int2DdsRet int2dds_type_info_add_type_id_field(struct Int2DdsTypeInfo *type_info,
+                                               const char *field_name,
+                                               const struct Int2DdsTypeId *type_id,
+                                               int32_t flags);
 
 /**
  * # Safety

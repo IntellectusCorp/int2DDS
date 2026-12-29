@@ -5144,6 +5144,78 @@ public final class Ffi {
         }
     }
 
+    private static final MethodHandle MH_int2dds_type_id_create_array = dc("int2dds_type_id_create_array", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG));
+
+    static int int2dds_type_id_create_array(long element, int size, long out) {
+        try {
+            return (int) MH_int2dds_type_id_create_array.invokeExact(element, size, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_array", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_create_map = dc("int2dds_type_id_create_map", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG));
+
+    static int int2dds_type_id_create_map(long key, long value, int bound, long out) {
+        try {
+            return (int) MH_int2dds_type_id_create_map.invokeExact(key, value, bound, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_map", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_create_named = dc("int2dds_type_id_create_named", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG));
+
+    static int int2dds_type_id_create_named(byte[] type_hash_name, long out) {
+        try (Arena __ffi_arena = Arena.ofConfined()) {
+            MemorySegment __ffi_seg_type_hash_name = (type_hash_name == null) ? MemorySegment.NULL : __ffi_arena.allocate(type_hash_name.length + 1);
+            if (type_hash_name != null) MemorySegment.copy(type_hash_name, 0, __ffi_seg_type_hash_name, JAVA_BYTE, 0, type_hash_name.length);
+            return (int) MH_int2dds_type_id_create_named.invokeExact(__ffi_seg_type_hash_name, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_named", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_create_nested = dc("int2dds_type_id_create_nested", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG));
+
+    static int int2dds_type_id_create_nested(long nested_type_info, long out) {
+        try {
+            return (int) MH_int2dds_type_id_create_nested.invokeExact(nested_type_info, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_nested", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_create_primitive = dc("int2dds_type_id_create_primitive", FunctionDescriptor.of(JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG));
+
+    static int int2dds_type_id_create_primitive(int field_type, int bound, long out) {
+        try {
+            return (int) MH_int2dds_type_id_create_primitive.invokeExact(field_type, bound, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_primitive", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_create_sequence = dc("int2dds_type_id_create_sequence", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG));
+
+    static int int2dds_type_id_create_sequence(long element, int bound, long out) {
+        try {
+            return (int) MH_int2dds_type_id_create_sequence.invokeExact(element, bound, out);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_create_sequence", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_id_destroy = dc("int2dds_type_id_destroy", FunctionDescriptor.ofVoid(JAVA_LONG));
+
+    static void int2dds_type_id_destroy(long type_id) {
+        try {
+            MH_int2dds_type_id_destroy.invokeExact(type_id);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_id_destroy", __ffi_thrown);
+        }
+    }
+
     private static final MethodHandle MH_int2dds_type_info_add_array_field = dc("int2dds_type_info_add_array_field", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_INT, JAVA_INT, JAVA_INT));
 
     static int int2dds_type_info_add_array_field(long type_info, byte[] field_name, int element_type, int array_size, int flags) {
@@ -5327,6 +5399,18 @@ public final class Ffi {
             return (int) MH_int2dds_type_info_add_string_field.invokeExact(type_info, __ffi_seg_field_name, bound, flags);
         } catch (Throwable __ffi_thrown) {
             throw new AssertionError("FFM downcall failed: int2dds_type_info_add_string_field", __ffi_thrown);
+        }
+    }
+
+    private static final MethodHandle MH_int2dds_type_info_add_type_id_field = dc("int2dds_type_info_add_type_id_field", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_LONG, JAVA_INT));
+
+    static int int2dds_type_info_add_type_id_field(long type_info, byte[] field_name, long type_id, int flags) {
+        try (Arena __ffi_arena = Arena.ofConfined()) {
+            MemorySegment __ffi_seg_field_name = (field_name == null) ? MemorySegment.NULL : __ffi_arena.allocate(field_name.length + 1);
+            if (field_name != null) MemorySegment.copy(field_name, 0, __ffi_seg_field_name, JAVA_BYTE, 0, field_name.length);
+            return (int) MH_int2dds_type_info_add_type_id_field.invokeExact(type_info, __ffi_seg_field_name, type_id, flags);
+        } catch (Throwable __ffi_thrown) {
+            throw new AssertionError("FFM downcall failed: int2dds_type_info_add_type_id_field", __ffi_thrown);
         }
     }
 

@@ -1493,7 +1493,7 @@ fn emit_union(
     let body = type_info_rules::union_type_info(model, u, &nested);
     if !body.unsupported.is_empty() {
         return Err(format!(
-            "union '{}': member(s) {} have no TypeObject builder (a collection directly inside a collection)",
+            "union '{}': member(s) {} have no TypeObject builder",
             u.qualified_name,
             body.unsupported.join(", ")
         ));
@@ -1654,7 +1654,7 @@ fn emit_struct_type_info(
     let body = type_info_rules::struct_type_info(model, s, &nested);
     if !body.unsupported.is_empty() {
         return Err(format!(
-            "struct '{}': member(s) {} have no TypeObject builder (a collection directly inside a collection)",
+            "struct '{}': member(s) {} have no TypeObject builder",
             s.qualified_name,
             body.unsupported.join(", ")
         ));

@@ -2325,6 +2325,45 @@ mod tests {
     }
 
     #[test]
+    fn test_nested_collection_type_info_c() {
+        let defs = parse_idl(
+            r#"
+            struct P { long x; };
+            typedef sequence<uint8> B;
+            struct S {
+                sequence<B, 5> blobs;
+                double m[4][3];
+                sequence<P> paths[2];
+                sequence<map<uint32, sequence<string<8>>>> tables;
+            };
+            "#,
+        )
+        .unwrap();
+        let model = resolve(defs).unwrap();
+        let code = generate(&model, "S.idl", &COptions::default());
+
+        let expected = [
+            "int2dds_type_id_create_primitive(INT2DDS_FIELD_UINT8, 0, &_tid_blobs_0);",
+            "int2dds_type_id_create_sequence(_tid_blobs_0, 0, &_tid_blobs_1);",
+            "int2dds_type_id_create_sequence(_tid_blobs_1, 5, &_tid_blobs_2);",
+            "int2dds_type_info_add_type_id_field(ti, \"blobs\", _tid_blobs_2, 0);",
+            "int2dds_type_id_create_array(_tid_m_0, 3, &_tid_m_1);",
+            "int2dds_type_id_create_array(_tid_m_1, 4, &_tid_m_2);",
+            "Int2DdsTypeInfo *_nti_paths_0 = P_type_info();",
+            "int2dds_type_id_create_nested(_nti_paths_0, &_tid_paths_0);",
+            "int2dds_type_id_create_array(_tid_paths_1, 2, &_tid_paths_2);",
+            "int2dds_type_info_destroy(_nti_paths_0);",
+            "int2dds_type_id_create_primitive(INT2DDS_FIELD_STRING, 0, &_tid_tables_1);",
+            "int2dds_type_id_create_map(_tid_tables_0, _tid_tables_2, 0, &_tid_tables_3);",
+            "int2dds_type_id_destroy(_tid_tables_4);",
+        ];
+        for line in expected {
+            assert!(code.contains(line), "missing `{line}` in:\n{code}");
+        }
+        assert!(!code.contains("add_named_type_field(ti, \"tables\""));
+    }
+
+    #[test]
     fn test_union_type_info_c() {
         let defs = parse_idl(
             r#"
