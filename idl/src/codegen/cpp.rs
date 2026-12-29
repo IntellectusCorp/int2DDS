@@ -686,31 +686,7 @@ fn emit_struct(
         }
         inits.push(format!("{f}({n})"));
 
-        // An explicit @default wins; otherwise an IDL enum defaults to its
-        // @default_literal or first enumerator, neither of which has to be 0.
-        let explicit = m
-            .default_value
-            .as_ref()
-            .filter(|_| !m.is_optional)
-            .and_then(|v| default_initializer(v, &m.resolved_type, &ty));
-        let init = explicit.unwrap_or_else(|| match &m.resolved_type {
-            // An optional member starts out empty whatever its type.
-            _ if m.is_optional => "{}".to_string(),
-            ResolvedType::Enum(name) => {
-                let simple = name.rsplit("::").next().unwrap_or(name);
-                model
-                    .enums
-                    .iter()
-                    .chain(model.imported.enums.iter())
-                    .find(|e| e.name == simple)
-                    .and_then(|e| e.variants.get(e.default_variant))
-                    .map(|v| format!("{{{}::{}}}", ty, id(&v.name)))
-                    .unwrap_or_else(|| "{}".to_string())
-            }
-            // Value-initialization zeroes primitives and std::array elements, which are
-            // otherwise left indeterminate.
-            _ => "{}".to_string(),
-        });
+        let init = member_initializer(model, m, &ty);
         fields.push_str(&format!("    {} {}{};\n", ty, f, init));
     }
 
@@ -750,6 +726,63 @@ fn emit_struct(
     emit_equality(out, name, &terms);
     emit_swap(out, name, base.as_deref(), &members);
     Ok(())
+}
+
+/// The brace initializer of a member of C++ type `cpp`.
+fn member_initializer(model: &IdlModel, m: &ResolvedMember, cpp: &str) -> String {
+    // An optional member starts out empty whatever its type.
+    if m.is_optional {
+        return "{}".to_string();
+    }
+    // An explicit @default wins; otherwise an IDL enum defaults to its @default_literal or first
+    // enumerator, neither of which has to be 0.
+    let explicit =
+        m.default_value.as_ref().and_then(|v| default_initializer(v, &m.resolved_type, cpp));
+    explicit.unwrap_or_else(|| match &m.resolved_type {
+        ResolvedType::Enum(name) => {
+            let simple = name.rsplit("::").next().unwrap_or(name);
+            model
+                .enums
+                .iter()
+                .chain(model.imported.enums.iter())
+                .find(|e| e.name == simple)
+                .and_then(|e| e.variants.get(e.default_variant))
+                .map(|v| format!("{{{}::{}}}", cpp, id(&v.name)))
+                .unwrap_or_else(|| "{}".to_string())
+        }
+        // Value-initialization zeroes primitives and std::array elements, which are otherwise
+        // left indeterminate.
+        _ => "{}".to_string(),
+    })
+}
+
+/// Whether data without this member is malformed instead of taking the member's default.
+fn must_be_present(m: &ResolvedMember) -> bool {
+    m.is_key || (m.must_understand && !m.is_optional)
+}
+
+/// Statements that give the member at `expr` its default when the data lacks it.
+fn reset_member(
+    model: &IdlModel,
+    m: &ResolvedMember,
+    expr: &str,
+    scope: &[&str],
+    ind: &str,
+) -> Result<String, String> {
+    if m.is_optional {
+        return Ok(format!("{ind}{expr}.reset();\n"));
+    }
+    let ty = cpp_type(model, &m.resolved_type, scope)?;
+    let init = member_initializer(model, m, &ty);
+    // A type that may hold large fixed arrays does not fit on the stack.
+    Ok(if matches!(m.resolved_type, ResolvedType::Struct(_) | ResolvedType::Array { .. }) {
+        format!(
+            "{ind}std::unique_ptr<{ty}> i2d_default(new {ty}{init});\n\
+             {ind}{expr} = std::move(*i2d_default);\n"
+        )
+    } else {
+        format!("{ind}{ty} i2d_default{init};\n{ind}{expr} = std::move(i2d_default);\n")
+    })
 }
 
 /// `swap` in the type's namespace, member by member so that large arrays never need a temporary
@@ -806,19 +839,32 @@ fn emit_struct_serializers(
     for (k, (m, accessors)) in members.iter().enumerate() {
         let expr = format!("value.{}", member_access(*accessors, &m.name));
         let context = |e: String| format!("member '{}::{}': {}", s.qualified_name, m.name, e);
+        let absent = if delimited && !must_be_present(m) {
+            Some(reset_member(model, m, &expr, scope, "        ").map_err(context)?)
+        } else {
+            None
+        };
+        let or_default = |r: String| {
+            match &absent {
+            Some(reset) => format!(
+                "    if (int2dds_cdr_reader_position(&reader) < i2d_end) {{\n{}    }} else {{\n{reset}    }}\n",
+                indent_lines(&r, "    ")
+            ),
+            None => r,
+        }
+        };
         if m.is_optional {
             let mid = m.member_id.unwrap_or(k as u32);
             let (w, r) =
                 optional_member_io(model, &m.resolved_type, &expr, mid, m.must_understand, scope)
                     .map_err(context)?;
             write.push_str(&w);
-            read.push_str(&r);
+            read.push_str(&or_default(r));
             continue;
         }
         write.push_str(&write_value(model, &m.resolved_type, &expr, 0, "    ").map_err(context)?);
-        read.push_str(
-            &read_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?,
-        );
+        let r = read_value(model, &m.resolved_type, &expr, scope, 0, "    ").map_err(context)?;
+        read.push_str(&or_default(r));
     }
 
     let name = &id(&s.name);
@@ -846,6 +892,14 @@ fn emit_struct_serializers(
     if delimited {
         out.push_str("    uint32_t i2d_size = 0;\n    size_t i2d_start = 0;\n");
         out.push_str("    if (reader.xcdr2 && !int2dds_cdr_read_dheader(&reader, &i2d_size, &i2d_start)) return false;\n");
+        if members.iter().any(|(m, _)| !must_be_present(m)) {
+            // XCDR1 has no DHEADER: the object ends with the data, without the padding counted
+            // in the encapsulation options.
+            out.push_str(
+                "    const size_t i2d_end = reader.xcdr2 ? i2d_start + i2d_size\n\
+                 \x20       : reader.len - (reader.header_size == 4 ? static_cast<size_t>(reader.buf[3] & 3) : 0);\n",
+            );
+        }
     }
     out.push_str(&read);
     if delimited {
@@ -1042,8 +1096,8 @@ fn emit_mutable_serializers(
     );
 
     // Members may arrive in any order, an unknown id is skipped, a repeated id keeps the last
-    // value, and every declared member except an optional one must be present; a member that
-    // reads past its own declared length is malformed.
+    // value, and a member that did not arrive takes its default unless it must be present; a
+    // member that reads past its own declared length is malformed.
     let seen_decl =
         if n == 0 { String::new() } else { format!("    bool i2d_seen[{n}] = {{}};\n{resets}") };
     let required: Vec<usize> =
@@ -1053,7 +1107,19 @@ fn emit_mutable_serializers(
     } else if required.is_empty() {
         "    (void)i2d_seen;\n".to_string()
     } else {
-        required.iter().map(|k| format!("    if (!i2d_seen[{k}]) return false;\n")).collect()
+        let mut checks = String::new();
+        for k in required {
+            let m = &s.members[k];
+            if must_be_present(m) {
+                checks.push_str(&format!("    if (!i2d_seen[{k}]) return false;\n"));
+                continue;
+            }
+            let member = format!("value.{}", member_access(s.cpp_accessors, &m.name));
+            let reset = reset_member(model, m, &member, scope, "        ")
+                .map_err(|e| format!("member '{}::{}': {}", s.qualified_name, m.name, e))?;
+            checks.push_str(&format!("    if (!i2d_seen[{k}]) {{\n{reset}    }}\n"));
+        }
+        checks
     };
     let member_loop = |header: &str| {
         format!(
@@ -2316,5 +2382,17 @@ mod tests {
         let code = cpp("const string S = \"ab\";").unwrap();
         assert!(code.contains("string_view S = ::omg::types::string_view(\"ab\", 2);"));
         assert!(cpp("const wchar C = \"x\";").is_err());
+    }
+
+    #[test]
+    fn test_absent_members_take_their_default() {
+        let code = cpp("@appendable struct P { @key long k; @default(7) long b; }; \
+             @mutable struct M { @id(1) @key long k; @id(2) @default(7) long b; };")
+        .unwrap();
+        let seven = "int32_t i2d_default{static_cast<int32_t>(7LL)};";
+        assert_eq!(code.matches(seven).count(), 2, "{code}");
+        assert_eq!(code.matches("int2dds_cdr_reader_position(&reader) < i2d_end) {\n").count(), 2);
+        assert!(code.contains("if (!i2d_seen[0]) return false;"));
+        assert!(code.contains("    if (!i2d_seen[1]) {\n        int32_t i2d_default"));
     }
 }
