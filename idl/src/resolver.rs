@@ -425,6 +425,7 @@ impl Resolver {
             autoid,
             base_type: sdef.base_type.clone(),
             members,
+            comments: sdef.comments.clone(),
         })
     }
 
@@ -474,6 +475,7 @@ impl Resolver {
             is_external,
             default_value,
             hashid,
+            comments: m.comments.clone(),
         })
     }
 

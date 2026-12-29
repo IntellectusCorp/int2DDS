@@ -43,7 +43,7 @@ public final class AsyncDataReader<T extends IDdsType> implements AutoCloseable 
     private final ExecutorService exec =
             Executors.newSingleThreadExecutor(
                     r -> {
-                        Thread t = new Thread(r, "int2dds-async-datareader");
+                        Thread t = new Thread(r, "int2-datareader");
                         t.setDaemon(true);
                         return t;
                     });

@@ -28,7 +28,99 @@ pub(crate) fn union_case_member(cm: &ResolvedUnionCaseMember) -> ResolvedMember 
         is_external: false,
         default_value: None,
         hashid: None,
+        comments: Vec::new(),
     }
+}
+
+/// Output language a preserved IDL comment is rendered into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentTarget {
+    Rust,
+    C,
+    Python,
+    CSharp,
+    Java,
+    Xml,
+}
+
+impl CommentTarget {
+    fn name(self) -> &'static str {
+        match self {
+            CommentTarget::Rust => "Rust",
+            CommentTarget::C => "C",
+            CommentTarget::Python => "Python",
+            CommentTarget::CSharp => "C#",
+            CommentTarget::Java => "Java",
+            CommentTarget::Xml => "XML",
+        }
+    }
+}
+
+/// A comment line made safe for the target's comment syntax: line-terminator characters in
+/// every target, `--` inside an XML comment, `\u` (unicode escape) in Java and a trailing `\`
+/// or `??/` (line continuation) in C. Returns the line unchanged when nothing applies.
+pub fn sanitize_comment(line: &str, target: CommentTarget) -> String {
+    let line = line.replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+    match target {
+        CommentTarget::Xml => {
+            let mut s = line;
+            while s.contains("--") {
+                s = s.replace("--", "- -");
+            }
+            s
+        }
+        CommentTarget::Java => line.replace("\\u", "\\ u"),
+        CommentTarget::C if line.ends_with('\\') || line.ends_with("??/") => format!("{line}."),
+        _ => line,
+    }
+}
+
+/// The comment lines of `comments` rendered as `prefix`-indented comments of `target`.
+pub(crate) fn render_comments(
+    comments: &[String],
+    prefix: &str,
+    target: CommentTarget,
+) -> Vec<String> {
+    comments
+        .iter()
+        .map(|c| {
+            let body = sanitize_comment(c, target);
+            match target {
+                CommentTarget::Xml => format!("{}<!-- {} -->", prefix, body),
+                CommentTarget::Python => format!("{}# {}", prefix, body),
+                _ => format!("{}// {}", prefix, body),
+            }
+        })
+        .collect()
+}
+
+/// One message per preserved comment line that [`sanitize_comment`] rewrites for `target`,
+/// naming the struct or member it belongs to.
+pub fn comment_warnings(model: &IdlModel, target: CommentTarget) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |owner: &str, line: &str| {
+        let fixed = sanitize_comment(line, target);
+        if fixed != line {
+            out.push(format!(
+                "comment on {} rewritten for {} output: {:?} -> {:?}",
+                owner,
+                target.name(),
+                line,
+                fixed
+            ));
+        }
+    };
+    for s in &model.structs {
+        for c in &s.comments {
+            check(&s.qualified_name, c);
+        }
+        for m in &s.members {
+            for c in &m.comments {
+                check(&format!("{}.{}", s.qualified_name, m.name), c);
+            }
+        }
+    }
+    out
 }
 
 /// The implicit discriminator value of a union's `default:` member (spec §7.14.2): for a

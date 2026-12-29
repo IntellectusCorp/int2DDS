@@ -4,16 +4,26 @@ use crate::{
     rtps::{
         builtin::builtin_endpoints::BUILTIN_ENDPOINT_HISTORYCACHE_CAPACITY,
         common::{entity_id::EntityId, rtps_error_code::RtpsResult, sequence::SequenceNumber},
-        entities::entity::Entity,
         entities::history::{cache_change::CacheChange, history_cache::HistoryCache},
         entities::participant::Participant,
+        entities::writer::reader_proxy::ReaderProxy,
         entities::writer::Writer,
-        task::sending_handler::{MessageType, SendingHandler},
     },
 };
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+
+/// What a writer's cache does to its matched readers when a change leaves it.
+#[derive(Debug)]
+pub(crate) enum RemovalHook {
+    /// Nothing tracks removed changes: best-effort writers and built-in writers.
+    None,
+    /// A reliable user writer's reader proxies; a removed change is dropped from their pending
+    /// repair requests. The cache caller already holds the cache lock, and taking the proxies
+    /// after it is the order the write path already uses (`add_change` → `send_unsent_changes`).
+    ReaderProxies(Weak<Mutex<Vec<ReaderProxy>>>),
+}
 
 #[derive(Debug)]
 pub struct WriterHistoryCache {
@@ -21,21 +31,25 @@ pub struct WriterHistoryCache {
     owner_id: EntityId,
     changes: BTreeMap<SequenceNumber, Arc<CacheChange>>,
     highest_sn: SequenceNumber, // Highest sequence number ever added to this cache
+    removal_hook: RemovalHook,
 }
 
 impl HistoryCache for WriterHistoryCache {
     fn remove_change(&mut self, a_change: Arc<CacheChange>) -> RtpsResult<()> {
-        self.changes.remove(&a_change.sequence_number());
+        let sn = a_change.sequence_number();
+        self.changes.remove(&sn);
 
-        if let Some(participant) = self.participant.upgrade() {
-            if let Some(handler) =
-                SendingHandler::get_instance_by_participant_guid(participant.guid())
-            {
-                handler.push_message_and_wake(MessageType::OnUserCacheChangeRemoval(
-                    true,
-                    a_change.sequence_number(),
-                    a_change.writer_guid().entity_id(),
-                ));
+        if let RemovalHook::ReaderProxies(proxies) = &self.removal_hook {
+            if let Some(proxies) = proxies.upgrade() {
+                let mut proxies = proxies.lock().map_err(|e| {
+                    RtpsError::new(
+                        RtpsErrorCode::LockError,
+                        format!("Failed to acquire reader_proxies lock: {}", e),
+                    )
+                })?;
+                for proxy in proxies.iter_mut() {
+                    proxy.remove_cached_sn_on_cache_change_removal(sn);
+                }
             }
         }
 
@@ -71,12 +85,17 @@ impl HistoryCache for WriterHistoryCache {
 }
 
 impl WriterHistoryCache {
-    pub(crate) fn new(participant: Weak<Participant>, owner_id: EntityId) -> Self {
+    pub(crate) fn new(
+        participant: Weak<Participant>,
+        owner_id: EntityId,
+        removal_hook: RemovalHook,
+    ) -> Self {
         Self {
             participant,
             owner_id,
             changes: BTreeMap::new(),
             highest_sn: SequenceNumber::new(0, 0),
+            removal_hook,
         }
     }
 
@@ -179,5 +198,98 @@ impl WriterHistoryCache {
             .range((Bound::Excluded(sn), Bound::Unbounded))
             .next()
             .map(|(_, change)| change.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::builtin::topic::publication_builtin_topic_data::PublicationBuiltinTopicData,
+        infrastructure::qos_policy::ReliabilityQosPolicyKind,
+        rtps::{
+            common::{
+                entity_kind::EntityKind,
+                guid::Guid,
+                time::RtpsDuration,
+                types::{ChangeKind, TopicKind},
+            },
+            entities::entity::Entity,
+            entities::writer::{StatefulWriter, StatelessWriter},
+            task::sending_handler::SendingHandler,
+        },
+    };
+
+    fn idle_participant() -> (Arc<Participant>, Arc<SendingHandler>) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let handler = SendingHandler::install_idle_for_test(&participant);
+        (participant, handler)
+    }
+
+    fn user_writer_id() -> EntityId {
+        EntityId::new([0x10, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY)
+    }
+
+    fn change(writer_guid: Guid, sn: i64) -> Arc<CacheChange> {
+        Arc::new(CacheChange::new(
+            ChangeKind::Alive,
+            writer_guid,
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(sn),
+            vec![1],
+            None,
+        ))
+    }
+
+    #[test]
+    fn stateless_cache_removal_enqueues_nothing() {
+        let (participant, handler) = idle_participant();
+        let id = user_writer_id();
+        let guid = Guid::new(participant.guid().prefix(), id);
+        let writer = StatelessWriter::new(
+            guid,
+            Vec::new(),
+            Vec::new(),
+            ReliabilityQosPolicyKind::BestEffort,
+            TopicKind::NoKey,
+            id,
+            true,
+            RtpsDuration::new(2, 0),
+            -1,
+            None,
+            PublicationBuiltinTopicData::default(),
+            Arc::downgrade(&participant),
+        );
+
+        writer.writer_cache().lock().unwrap().remove_change(change(guid, 1)).unwrap();
+
+        let queued = handler.queued_len();
+        SendingHandler::remove_map_guard(&participant.guid());
+        assert_eq!(queued, 0, "removing a best-effort change woke the sending thread");
+    }
+
+    #[test]
+    fn stateful_cache_removal_enqueues_nothing() {
+        let (participant, handler) = idle_participant();
+        let id = user_writer_id();
+        let guid = Guid::new(participant.guid().prefix(), id);
+        let writer = StatefulWriter::new(
+            guid,
+            Vec::new(),
+            Vec::new(),
+            ReliabilityQosPolicyKind::Reliable,
+            TopicKind::NoKey,
+            id,
+            -1,
+            None,
+            PublicationBuiltinTopicData::default(),
+            Arc::downgrade(&participant),
+        );
+
+        writer.writer_cache().lock().unwrap().remove_change(change(guid, 1)).unwrap();
+
+        let queued = handler.queued_len();
+        SendingHandler::remove_map_guard(&participant.guid());
+        assert_eq!(queued, 0, "removing a reliable change woke the sending thread");
     }
 }

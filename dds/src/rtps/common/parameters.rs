@@ -155,7 +155,7 @@ pub fn u16_to_parameter_id(value: u16) -> ParameterId {
 pub struct Parameter {
     parameter_id: ParameterId,
     // Multiple of 4
-    length: i16,
+    length: u16,
     // [u8, length]
     value: SmallVec<[u8; 16]>,
 }
@@ -166,12 +166,12 @@ impl Parameter {
         V: Into<SmallVec<[u8; 16]>>,
     {
         let value = value.into();
-        Self { parameter_id, length: value.len() as i16, value }
+        Self { parameter_id, length: value.len() as u16, value }
     }
     pub fn parameter_id(&self) -> ParameterId {
         self.parameter_id
     }
-    pub fn length(&self) -> i16 {
+    pub fn length(&self) -> u16 {
         self.length
     }
     pub fn value(&self) -> &[u8] {
@@ -183,7 +183,7 @@ impl<'a, C: Context> Readable<'a, C> for Parameter {
     #[allow(clippy::needless_maybe_sized)]
     fn read_from<T: ?Sized + Reader<'a, C>>(reader: &mut T) -> Result<Self, C::Error> {
         let parameter_id = reader.read_u16()?;
-        let length = reader.read_u16()? as i16;
+        let length = reader.read_u16()?;
         let mut value: Vec<u8> = vec![0u8; length as usize];
         reader.read_bytes(&mut value)?;
         let value = SmallVec::from_vec(value);
@@ -231,7 +231,7 @@ impl ParameterList {
         self.parameter.push(param);
     }
 
-    pub fn length(&self) -> i16 {
+    pub fn length(&self) -> u16 {
         let mut total_length = 0;
 
         for param in &self.parameter {
@@ -250,7 +250,7 @@ impl ParameterList {
         // Sentinel parameter (parameter_id(2) + length(2))
         total_length += 4;
 
-        total_length as i16
+        total_length as u16
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Parameter> + '_ {

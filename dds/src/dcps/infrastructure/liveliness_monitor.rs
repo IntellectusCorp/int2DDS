@@ -8,8 +8,8 @@
 //! The monitor runs in a background thread, periodically checking whether tracked
 //! entities have exceeded their lease duration since their last update.
 
+use crate::utils::hash::FastHashMap;
 use std::{
-    collections::HashMap,
     sync::{Arc, Condvar, Mutex},
     thread::{self, JoinHandle},
 };
@@ -43,7 +43,7 @@ impl TrackerInfo {
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
 
 pub(crate) struct LivelinessMonitor {
-    writer_trackers: Arc<Mutex<HashMap<Guid, TrackerInfo>>>,
+    writer_trackers: Arc<Mutex<FastHashMap<Guid, TrackerInfo>>>,
     monitor_task: Option<JoinHandle<()>>,
     shutdown_waker: ShutdownSignal,
     _callback: Arc<dyn Fn(Guid) -> bool + Send + Sync>,
@@ -57,7 +57,7 @@ impl Drop for LivelinessMonitor {
 
 impl LivelinessMonitor {
     pub(crate) fn new(callback: Arc<dyn Fn(Guid) -> bool + Send + Sync>) -> Self {
-        let writer_trackers = Arc::new(Mutex::new(HashMap::new()));
+        let writer_trackers = Arc::new(Mutex::new(FastHashMap::default()));
         let shutdown_waker: ShutdownSignal = Arc::new((Mutex::new(false), Condvar::new()));
 
         let monitor_task = Some(Self::spawn_monitor(
@@ -143,12 +143,12 @@ impl LivelinessMonitor {
     }
 
     fn spawn_monitor(
-        writer_trackers: Arc<Mutex<HashMap<Guid, TrackerInfo>>>,
+        writer_trackers: Arc<Mutex<FastHashMap<Guid, TrackerInfo>>>,
         shutdown_waker: ShutdownSignal,
         callback: Arc<dyn Fn(Guid) -> bool + Send + Sync>,
     ) -> JoinHandle<()> {
         thread::Builder::new()
-            .name("liveliness_monitor".to_string())
+            .name("int2-liveliness".to_string())
             .spawn(move || {
             let (lock, cvar) = &*shutdown_waker;
             loop {

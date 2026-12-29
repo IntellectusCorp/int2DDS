@@ -16,7 +16,7 @@ use crate::common::builtin::topic::publication_builtin_topic_data::PublicationBu
 use crate::common::builtin::topic::subscription_builtin_topic_data::SubscriptionBuiltinTopicData;
 use crate::infrastructure::qos_policy::LivelinessQosPolicy;
 use crate::rtps::common::rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult};
-use crate::rtps::entities::history::writer_history::WriterHistoryCache;
+use crate::rtps::entities::history::writer_history::{RemovalHook, WriterHistoryCache};
 use crate::{
     common::instance_handle::InstanceHandle,
     core::time::Duration as DcpsDuration,
@@ -94,6 +94,7 @@ impl SPDPbuiltinParticipantWriter {
             writer_cache: Arc::new(Mutex::new(WriterHistoryCache::new(
                 std::sync::Weak::new(),
                 endpoint_id,
+                RemovalHook::None,
             ))),
             in_flight_callbacks: AtomicUsize::new(0),
         }

@@ -101,7 +101,11 @@ impl SerializedWriteLoan {
     }
 }
 
-use super::{data_writer_listener::DataWriterListener, publisher::Publisher, qos::DataWriterQos};
+use super::{
+    data_writer_listener::DataWriterListener, publisher::Publisher,
+    publisher_listener::PublisherListener, qos::DataWriterQos,
+};
+use crate::domain::domain_participant_listener::DomainParticipantListener;
 
 // Since Pub/Sub must contain multiple types of DataWriter/Reader<Foo>,
 // trait objects are used for runtime polymorphism instead of generics
@@ -152,7 +156,7 @@ pub struct DataWriter<Foo> {
     listener: Arc<RwLock<Option<Arc<dyn DataWriterListener<Foo = Foo>>>>>,
     mask: Arc<RwLock<StatusMask>>,
     status_condition: Arc<Mutex<StatusCondition<DataWriterQos>>>,
-    pub(crate) self_ref: Arc<Mutex<Option<Arc<DataWriter<Foo>>>>>,
+    pub(crate) self_ref: Arc<Mutex<Option<Weak<DataWriter<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
     topic: Option<Weak<Topic>>,
@@ -186,7 +190,7 @@ impl<Foo> Debug for DataWriter<Foo> {
             )
             .field("mask", &self.mask.read().unwrap())
             .field("status_condition", &self.status_condition.lock().unwrap())
-            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Arc<DataWriter>"))
+            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Weak<DataWriter>"))
             .field("enabled", &self.enabled.load(std::sync::atomic::Ordering::Acquire))
             .field("deleted", &self.lifecycle.is_deleted())
             .field("topic", &self.topic.as_ref().map(|_| "Weak<Topic>"))
@@ -244,51 +248,6 @@ impl<Foo: 'static + Clone> Clone for DataWriter<Foo> {
             datawriter_cache: self.datawriter_cache.clone(),
             wlp_logic: self.wlp_logic.clone(),
             current_coherent_start: self.current_coherent_start.clone(),
-        }
-    }
-}
-
-// When user doesn't call delete_datawriter and automatic drop occurs when going out of scope,
-// it must not be deleted from Publisher.
-impl<Foo> Drop for DataWriter<Foo> {
-    #[allow(clippy::match_result_ok)]
-    fn drop(&mut self) {
-        // Builtin entities are managed separately, skip orphan handling
-        if self.is_builtin {
-            return;
-        }
-
-        // Only handle drop for the last reference (not clones)
-        if let Some(guard) = self.self_ref.lock().ok() {
-            if let Some(self_arc) = guard.as_ref() {
-                if Arc::strong_count(self_arc) > 1 {
-                    return;
-                }
-            }
-        } else {
-            return; // Never fully initialized
-        }
-
-        if !self.lifecycle.is_deleted() {
-            if let Some(ref publisher_weak) = self.publisher {
-                if let Some(publisher) = publisher_weak.upgrade() {
-                    if let Some(ref topic_weak) = self.topic {
-                        if let Some(topic) = topic_weak.upgrade() {
-                            match topic.get_instance_handle() {
-                                Ok(topic_handle) => {
-                                    let writer_handle = InstanceHandle::from_guid(&self.guid);
-                                    publisher.handle_writer_drop(
-                                        topic.get_name(),
-                                        &topic_handle,
-                                        &writer_handle,
-                                    );
-                                }
-                                Err(e) => log::error!("Failed to get topic handle: {:?}", e),
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -491,9 +450,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     /// Upgraded parent handle without the deep clone [`DataWriterBase::get_publisher`] performs.
     ///
     /// Same failure mode and message -- `Error` when the parent `Weak` has expired -- but two
-    /// atomic read-modify-writes instead of ~26. Needs no drop guard, unlike the participant
-    /// equivalent: the value inside the `Arc` has `self_ref: None`, so `Drop for Publisher`
-    /// early-returns either way.
+    /// atomic read-modify-writes instead of ~26. The value inside the `Arc` has `self_ref: None`.
     ///
     /// Only for internal call sites that never read `Publisher::self_ref`.
     pub(crate) fn publisher_arc(&self) -> DdsResult<Arc<Publisher>> {
@@ -516,7 +473,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         mask: StatusMask,
         publisher: &Arc<Publisher>,
         wlp_logic: Option<WlpLogic>,
-    ) -> DdsResult<Self> {
+    ) -> DdsResult<Arc<Self>> {
         let writer = Self {
             is_builtin,
             guid,
@@ -569,12 +526,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         {
             let mut datawriter_cache =
                 writer.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            datawriter_cache.set_datawriter(weak_ref);
+            datawriter_cache.set_datawriter(weak_ref.clone());
         }
         {
             let mut self_ref =
                 writer.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            *self_ref = Some(writer_arc);
+            *self_ref = Some(weak_ref);
         }
         let period = writer.get_qos_arc()?.deadline.period;
         if !period.is_infinite()
@@ -586,7 +543,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
                 writer.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))?;
             *deadline_monitor = Some(DeadlineMonitor::new(period, status_callback, true));
         }
-        Ok(writer)
+        Ok(writer_arc)
     }
 
     fn resolve_serialization_format(
@@ -866,6 +823,11 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         let seq_num;
         {
             let rtps_writer = self.get_rtps_writer()?;
+            // The identity callback needs the sequence number, so serialization happens inside
+            // this section; `current_coherent_start` is held until the cache is, which keeps
+            // changes entering the history in sequence-number order.
+            let coherent_start =
+                self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
             let change = rtps_writer.new_change_with_rpc_callback(
                 ChangeKind::Alive,
                 instance_handle,
@@ -881,6 +843,7 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             seq_num = change.sequence_number();
             let mut datawriter_cache =
                 self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            drop(coherent_start);
             datawriter_cache.add_change_with_cleanup(Arc::new(change), false)?;
         }
 
@@ -1034,32 +997,37 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             self.resolve_write_instance(key_info, InstanceHandle::NIL, timestamp)?;
 
         let rtps_writer = self.get_rtps_writer()?;
+        loan.change.reset(
+            ChangeKind::Alive,
+            rtps_writer.guid(),
+            instance_handle,
+            SequenceNumber::UNKNOWN,
+            Some(timestamp.into()),
+        );
+        unsafe {
+            loan.change.data_mut().set_len(actual_size);
+        }
+        let max_message_size = crate::common::env::send_max_message_size();
+        loan.change
+            .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
+
+        // Same ordering as `add_change_pooled_with`: hold `current_coherent_start` until the
+        // cache is held so changes enter the history in sequence-number order.
         {
-            let _allocation = self.lock_gsn_allocation()?;
+            let allocation = self.lock_gsn_allocation()?;
             let mut coherent_start =
                 self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
             let seq_num = rtps_writer.allocate_sequence_number();
-            loan.change.reset(
-                ChangeKind::Alive,
-                rtps_writer.guid(),
-                instance_handle,
-                seq_num,
-                Some(timestamp.into()),
-            );
+            loan.change.set_sequence_number(seq_num);
             self.set_presentation_info(&mut loan.change, seq_num, &mut coherent_start)?;
-        }
+            drop(allocation);
 
-        unsafe {
-            loan.change.data_mut().set_len(actual_size);
+            let mut datawriter_cache =
+                self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            drop(coherent_start);
+            datawriter_cache.add_change_with_cleanup(Arc::new(loan.change), false)?;
         }
-        let max_message_size = crate::common::env::get_max_message_size();
-        loan.change
-            .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
-
-        let mut datawriter_cache =
-            self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        datawriter_cache.add_change_with_cleanup(Arc::new(loan.change), false)?;
 
         self.update_liveliness()?;
 
@@ -1509,31 +1477,35 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             cache.acquire_change()
         };
 
-        // 2. Allocate the sequence number and the group sequence number together
+        // 2. Fill the reused buffer before taking a sequence number: serialization and
+        // fragmentation do not depend on it, and doing them here keeps them out of the
+        // section below that decides the order changes enter the history.
+        change.reset(kind, rtps_writer.guid(), handle, SequenceNumber::UNKNOWN, source_timestamp);
+        fill(change.data_mut())?;
+        let max_message_size = crate::common::env::send_max_message_size();
+        change
+            .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
+
+        // 3. Allocate the sequence number (and the group one) and add to history (may evict →
+        // release back to pool). `current_coherent_start` is let go only once the cache is held,
+        // so a concurrent write on this writer cannot enter the history ahead of a smaller SN.
         let seq_num = {
-            let _allocation = self.lock_gsn_allocation()?;
+            let allocation = self.lock_gsn_allocation()?;
             let mut coherent_start =
                 self.current_coherent_start.lock().map_err(|e| DdsError::Error(e.to_string()))?;
 
             let seq_num = rtps_writer.allocate_sequence_number();
-            change.reset(kind, rtps_writer.guid(), handle, seq_num, source_timestamp);
+            change.set_sequence_number(seq_num);
             self.set_presentation_info(&mut change, seq_num, &mut coherent_start)?;
+            // Other writers of a GROUP publisher must not wait while this one waits on its cache.
+            drop(allocation);
 
-            seq_num
-        };
-
-        // 3. Fill the reused buffer
-        fill(change.data_mut())?;
-        let max_message_size = crate::common::env::get_max_message_size();
-        change
-            .apply_fragmentation(max_message_size, rtps_writer.data_max_size_serialized() as usize);
-
-        // 4. Add to history (may evict → release back to pool)
-        {
             let mut cache =
                 self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+            drop(coherent_start);
             cache.add_change_with_cleanup(Arc::new(change), false)?;
-        }
+            seq_num
+        };
 
         // 5. Best-effort-only / no-reliable-reader writers get no ACKNACK, so the send
         // just completed is the only chance to purge. Runs after the cache lock is
@@ -1608,11 +1580,12 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
     pub(crate) fn create_status_callback(
         &self,
     ) -> DdsResult<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>> {
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
-            .as_ref()
-            .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?;
-        let weak_self = Arc::downgrade(self_ref);
+        let weak_self =
+            self.self_ref
+                .lock()
+                .map_err(|e| DdsError::Error(e.to_string()))?
+                .clone()
+                .ok_or(DdsError::Error("DataWriter is not properly initialized".to_string()))?;
         Ok(Arc::new(move |status, info| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.update_status(status, info);
@@ -1690,6 +1663,51 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
         Ok(())
     }
 
+    /// The listeners to call for `status_kind`: this writer's, then the Publisher's and the
+    /// DomainParticipant's, each only when its own mask enables the status.
+    #[allow(clippy::type_complexity)]
+    fn enabled_listeners(
+        &self,
+        status_kind: StatusKind,
+    ) -> DdsResult<(
+        Option<Arc<dyn DataWriterListener<Foo = Foo>>>,
+        Option<Arc<dyn PublisherListener>>,
+        Option<Arc<dyn DomainParticipantListener>>,
+    )> {
+        if !self.get_listener_mask()?.contains(status_kind) {
+            return Ok((None, None, None));
+        }
+        let publisher = self.publisher_arc()?;
+        let publisher_listener = if publisher.get_listener_mask()?.contains(status_kind) {
+            publisher.get_listener()?
+        } else {
+            None
+        };
+        let participant = publisher.participant_arc()?;
+        let participant_listener = if participant.get_listener_mask()?.contains(status_kind) {
+            participant.get_listener()?
+        } else {
+            None
+        };
+        Ok((self.get_listener()?, publisher_listener, participant_listener))
+    }
+
+    /// DDS 1.4 2.2.4.2.1: a status passed to a listener is reset before the call, so this
+    /// writer's flag ends FALSE, even if an earlier event had raised it. The parents' flags
+    /// are raised either way.
+    fn raise_communication_status(
+        &self,
+        status_kind: &StatusKind,
+        consumed: bool,
+    ) -> DdsResult<()> {
+        self.get_statuscondition()?.set_communication_status(status_kind, !consumed)?;
+        let publisher = self.publisher_arc()?;
+        publisher.set_communication_status(status_kind, true)?;
+        publisher.participant_arc()?.set_communication_status(status_kind, true)?;
+
+        Ok(())
+    }
+
     fn handle_offered_deadline_missed_status(
         &self,
         info: Arc<OfferedDeadlineMissedStatus>,
@@ -1706,32 +1724,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::OFFERED_DEADLINE_MISSED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_offered_deadline_missed(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_offered_deadline_missed_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::OFFERED_DEADLINE_MISSED)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_offered_deadline_missed_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::OFFERED_DEADLINE_MISSED, true)?;
+        self.raise_communication_status(&StatusKind::OFFERED_DEADLINE_MISSED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_offered_deadline_missed(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_offered_deadline_missed(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_offered_deadline_missed(self, &status);
+        }
 
         Ok(())
     }
@@ -1753,32 +1762,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             status_guard.clone()
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::OFFERED_INCOMPATIBLE_QOS) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_offered_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_offered_incompatible_qos_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::OFFERED_INCOMPATIBLE_QOS)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_offered_incompatible_qos_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::OFFERED_INCOMPATIBLE_QOS, true)?;
+        self.raise_communication_status(&StatusKind::OFFERED_INCOMPATIBLE_QOS, consumed)?;
+        if let Some(listener) = own {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_offered_incompatible_qos(self, &status);
+        }
 
         Ok(())
     }
@@ -1813,32 +1813,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::LIVELINESS_LOST) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_liveliness_lost(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_liveliness_lost_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::LIVELINESS_LOST)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_liveliness_lost_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::LIVELINESS_LOST, true)?;
+        self.raise_communication_status(&StatusKind::LIVELINESS_LOST, consumed)?;
+        if let Some(listener) = own {
+            listener.on_liveliness_lost(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_liveliness_lost(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_liveliness_lost(self, &status);
+        }
 
         Ok(())
     }
@@ -1864,32 +1855,23 @@ impl<Foo: 'static + Clone> DataWriter<Foo> {
             *status_guard
         };
 
-        // Listener
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::PUBLICATION_MATCHED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-            let publisher = self.publisher_arc()?;
-            if let Some(listener) = publisher.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-            let participant = publisher.participant_arc()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_publication_matched(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_publication_matched_status()?;
-            }
+        let (own, publisher_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::PUBLICATION_MATCHED)?;
+        let consumed =
+            own.is_some() || publisher_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_publication_matched_status()?;
         }
-
-        // StatusCondition
-        self.set_communication_status_propagation(&StatusKind::PUBLICATION_MATCHED, true)?;
+        self.raise_communication_status(&StatusKind::PUBLICATION_MATCHED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_publication_matched(self, &status);
+        }
+        if let Some(listener) = publisher_listener {
+            listener.on_publication_matched(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_publication_matched(self, &status);
+        }
 
         Ok(())
     }
@@ -2453,8 +2435,8 @@ impl<Foo: 'static + Clone> DataWriterBase for DataWriter<Foo> {
             self.publication_matched_status.lock().map_err(|e| DdsError::Error(e.to_string()))?;
         let result = *status_guard;
 
-        // 1. Reset total_count_change
         status_guard.total_count_change = 0;
+        status_guard.current_count_change = 0;
 
         self.set_communication_status_propagation(&StatusKind::PUBLICATION_MATCHED, false)?;
 
@@ -2634,7 +2616,6 @@ impl<Foo: 'static + Clone> DataWriterInternal for DataWriter<Foo> {
             cache.acquire_change()
         };
         let seq_num = rtps_writer.allocate_sequence_number();
-        drop(coherent_start);
 
         change.reset(
             ChangeKind::Alive,
@@ -2644,7 +2625,10 @@ impl<Foo: 'static + Clone> DataWriterInternal for DataWriter<Foo> {
             Some(timestamp.into()),
         );
 
+        // Let go of `current_coherent_start` only once the cache is held, so a concurrent
+        // write cannot enter the history ahead of this marker's sequence number.
         let mut cache = self.datawriter_cache.lock().map_err(|e| DdsError::Error(e.to_string()))?;
+        drop(coherent_start);
         let Some(presentation_info) = presentation_info else {
             cache.add_change_with_cleanup(Arc::new(change), false)?;
             return Ok(());
@@ -2679,22 +2663,10 @@ mod tests {
         id: u32,
     }
 
-    /// The write path reaches the participant through the writer's internal accessors, so
-    /// those accessors own the factory orphan handoff that `Publisher::get_participant`
-    /// performs today.
-    ///
-    /// `get_participant` force-sets `self_ref` on the value it returns, so when that value is
-    /// the last strong reference its `Drop` hands the participant to
-    /// `DomainParticipantFactory::orphaned_participants` instead of destroying it. An accessor
-    /// returning a bare `Arc<DomainParticipant>` drops an interior value whose `self_ref` is
-    /// `None`; `Drop` then early-returns as "never fully initialized", no handoff runs, and the
-    /// participant is torn down along with its RTPS threads.
-    ///
-    /// `test_participant_drop_without_delete` cannot catch that: it holds two clones before
-    /// dropping, so `strong_count` is 3 and `Drop` early-returns on the clone check. This test
-    /// drives the count to exactly 1 through the writer's own accessor chain.
+    // Releases the user handle first and the write path's participant handle last.
+    // The factory must still own the participant afterwards.
     #[test]
-    fn writer_participant_accessor_orphans_the_last_reference() {
+    fn participant_stays_owned_after_writer_accessor_releases_last_handle() {
         let domain_id = crate::test_utils::unique_domain_id();
         let factory = DomainParticipantFactory::get_instance();
         let participant = factory
@@ -2708,7 +2680,7 @@ mod tests {
 
         let topic = participant
             .create_topic::<TestData>(
-                "OrphanHandoffTopic",
+                "ParticipantOwnershipTopic",
                 "TestData",
                 TopicQos::default(),
                 None,
@@ -2737,17 +2709,139 @@ mod tests {
             "participant must stay alive while the write path still holds it"
         );
 
-        // Releasing the last reference must orphan the participant, not destroy it.
         drop(internal);
         assert!(
             factory.lookup_participant(domain_id).unwrap().is_some(),
-            "participant was destroyed instead of orphaned when the write path released the \
-             last reference; the internal accessor dropped the orphan handoff"
+            "participant was destroyed when the write path released the last user-side handle"
         );
 
         drop(writer);
         drop(publisher);
         drop(topic);
+        let participant = factory.lookup_participant(domain_id).unwrap().unwrap();
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writer_without_an_owner_is_freed() {
+        let domain_id = crate::test_utils::unique_domain_id();
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                domain_id,
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "UnownedWriterTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+
+        let topic_arc = participant.find_internal_topic(&topic).unwrap();
+        let publisher_arc = publisher.self_ref.clone().unwrap();
+        let type_support = participant.find_typesupport("TestData").unwrap();
+        let guid = participant
+            .get_dcps_bridge()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .next_entity_guid(EntityKind::USER_DEFINED_WRITER_WITH_KEY);
+
+        // Built without registering it in the publisher, so no parent owns it.
+        let writer_arc = DataWriter::<TestData>::new(
+            false,
+            guid,
+            type_support,
+            &topic_arc,
+            DataWriterQos::default(),
+            None,
+            StatusMask::default(),
+            &publisher_arc,
+            None,
+        )
+        .unwrap();
+        let writer_weak = Arc::downgrade(&writer_arc);
+        drop(writer_arc);
+
+        assert!(writer_weak.upgrade().is_none(), "Writer that no parent owns was not freed");
+
+        drop(publisher_arc);
+        drop(topic_arc);
+        drop(publisher);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn writer_stays_reachable_while_delete_drains_in_flight_calls() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "DrainingWriterTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // Stands in for an API call admitted before the delete starts.
+        let lifecycle = writer.lifecycle.clone();
+        let in_flight_call = lifecycle.begin_operation().unwrap();
+
+        let deleting_writer = writer.clone();
+        let deleting_publisher = publisher.clone();
+        let delete_thread =
+            std::thread::spawn(move || deleting_publisher.delete_datawriter(deleting_writer));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !lifecycle.is_deleted() {
+            assert!(std::time::Instant::now() < deadline, "delete never reached the drain");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let upgraded_writer = writer.self_ref.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        assert!(upgraded_writer.is_some(), "Writer freed before the drain finished");
+        drop(upgraded_writer);
+
+        drop(in_flight_call);
+        delete_thread.join().unwrap().unwrap();
+
+        drop(writer);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
     }
 
     #[test]
@@ -2774,12 +2868,11 @@ mod tests {
             .create_publisher(PublisherQos::default(), None, StatusMask::default())
             .unwrap();
 
-        // Check initial state of orphaned_writers
         let initial_writers_count = {
             let writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Initial orphaned writers count: {}", initial_writers_count);
+        println!("Initial writers count: {}", initial_writers_count);
 
         // Create DataWriter and verify HashMap registration
         {
@@ -2805,18 +2898,17 @@ mod tests {
             println!("Writer going out of scope without delete_writer...");
         }
 
-        // Verify added to orphaned_writers
         let writers;
         let final_writers_count = {
             writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Final orphaned writers count: {}", final_writers_count);
+        println!("Final writers count: {}", final_writers_count);
 
         assert_eq!(
             final_writers_count,
             initial_writers_count + 1,
-            "Writer should be moved to orphaned_writers"
+            "Writer should stay in the publisher after its handle is dropped"
         );
 
         domain_participant.delete_contained_entities().unwrap();
@@ -2882,21 +2974,18 @@ mod tests {
             println!("Writer still registered after delete: {}", registered_after_delete);
             assert!(!registered_after_delete, "Writer should be removed from HashMap after delete");
 
-            // Here, writer goes out of scope and is dropped
-            // However, since it's already removed from HashMap, it should not be added to orphaned_writers
             println!("Writer going out of scope after delete...");
         }
 
-        // Should not be added to orphaned_writers
         let final_writers_count = {
             let writers = publisher.get_data_writers().unwrap();
             writers.len()
         };
-        println!("Final orphaned writers count: {}", final_writers_count);
+        println!("Final writers count: {}", final_writers_count);
 
         assert_eq!(
             final_writers_count, initial_writers_count,
-            "No writers should be added to orphaned_writers when properly deleted"
+            "A deleted writer should not stay in the publisher"
         );
 
         domain_participant.delete_contained_entities().unwrap();
@@ -3348,7 +3437,7 @@ mod tests {
 
         // Wait briefly then call delete (trigger shutdown)
         thread::sleep(std::time::Duration::from_millis(50));
-        writer.delete();
+        publisher.delete_datawriter(writer).unwrap();
         println!("Writer deleted (shutdown called)");
 
         let count_before_delete = deadline_miss_count.load(Ordering::SeqCst);
@@ -3523,6 +3612,180 @@ mod tests {
 
         participant.delete_contained_entities().unwrap();
         DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn test_get_publication_matched_status_resets_change_counts() {
+        let (participant, publisher, topic) = setup_mask_test();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let delta = |d: i32| {
+            Arc::new(PublicationMatchedStatus {
+                total_count: 0,
+                total_count_change: 0,
+                current_count: 0,
+                current_count_change: d,
+                last_subscription_handle: InstanceHandle::default(),
+            })
+        };
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(delta(1))).unwrap();
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (1, 1));
+        assert_eq!((s.total_count, s.total_count_change), (1, 1));
+
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (1, 0));
+        assert_eq!((s.total_count, s.total_count_change), (1, 0));
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(delta(-1))).unwrap();
+        let s = writer.get_publication_matched_status().unwrap();
+        assert_eq!((s.current_count, s.current_count_change), (0, -1));
+        assert_eq!((s.total_count, s.total_count_change), (1, 0));
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn test_listener_consumed_status_leaves_condition_untriggered() {
+        let (participant, publisher, topic) = setup_mask_test();
+        let listener = Arc::new(MaskTestListener::new());
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                Some(listener.clone() as Arc<dyn DataWriterListener<Foo = TestData>>),
+                StatusKind::PUBLICATION_MATCHED,
+            )
+            .unwrap();
+        let condition = writer.get_statuscondition().unwrap();
+        condition.set_enabled_statuses(StatusKind::PUBLICATION_MATCHED).unwrap();
+        let wait_set = crate::dcps::infrastructure::wait_set::WaitSet::new();
+        wait_set.attach_condition(condition).unwrap();
+
+        let status = Arc::new(PublicationMatchedStatus {
+            total_count: 0,
+            total_count_change: 0,
+            current_count: 0,
+            current_count_change: 1,
+            last_subscription_handle: InstanceHandle::default(),
+        });
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(status)).unwrap();
+
+        assert!(listener.publication_matched_called.load(Ordering::SeqCst));
+        assert_eq!(
+            wait_set.wait(crate::core::time::Duration::from_millis(300)).unwrap_err(),
+            DdsError::Timeout,
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    /// Records what the writer reports from inside the listener, then keeps it busy.
+    struct InspectingListener {
+        seen: std::sync::Mutex<Option<(bool, i32)>>,
+    }
+
+    impl DataWriterListener for InspectingListener {
+        type Foo = TestData;
+
+        fn on_publication_matched(
+            &self,
+            writer: &DataWriter<TestData>,
+            _status: &PublicationMatchedStatus,
+        ) {
+            let flag =
+                writer.get_status_changes().unwrap().contains(StatusKind::PUBLICATION_MATCHED);
+            let change = writer.get_publication_matched_status().unwrap().current_count_change();
+            *self.seen.lock().unwrap() = Some((flag, change));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// (flag after, current_count_change after, flag/change seen inside the listener,
+    /// waiter blocked before the event woke, waiter started after the event woke)
+    type StatusRow = (bool, i32, Option<(bool, i32)>, Option<bool>, bool);
+
+    /// Delivers one PUBLICATION_MATCHED event, optionally after an earlier event that no
+    /// listener consumed, and with or without a listener installed for the second one.
+    fn publication_matched_row(flag_before: bool, with_listener: bool) -> StatusRow {
+        use crate::core::time::Duration;
+        let (participant, publisher, topic) = setup_mask_test();
+        let writer = publisher
+            .create_datawriter::<TestData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let condition = writer.get_statuscondition().unwrap();
+        condition.set_enabled_statuses(StatusKind::PUBLICATION_MATCHED).unwrap();
+        let wait_set = Arc::new(crate::dcps::infrastructure::wait_set::WaitSet::new());
+        wait_set.attach_condition(condition).unwrap();
+        let event = || {
+            Arc::new(PublicationMatchedStatus {
+                total_count: 0,
+                total_count_change: 0,
+                current_count: 0,
+                current_count_change: 1,
+                last_subscription_handle: InstanceHandle::default(),
+            })
+        };
+
+        if flag_before {
+            writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(event())).unwrap();
+        }
+        let listener = Arc::new(InspectingListener { seen: std::sync::Mutex::new(None) });
+        if with_listener {
+            writer
+                .set_listener(
+                    Some(listener.clone() as Arc<dyn DataWriterListener<Foo = TestData>>),
+                    StatusKind::PUBLICATION_MATCHED,
+                )
+                .unwrap();
+        }
+        // A waiter can only block while the flag is FALSE.
+        let early_waiter = (!flag_before).then(|| {
+            let wait_set = wait_set.clone();
+            std::thread::spawn(move || wait_set.wait(Duration::from_millis(1000)).is_ok())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        writer.update_status(StatusKind::PUBLICATION_MATCHED, Some(event())).unwrap();
+
+        let early_woke = early_waiter.map(|waiter| waiter.join().unwrap());
+        let flag_after =
+            writer.get_status_changes().unwrap().contains(StatusKind::PUBLICATION_MATCHED);
+        let late_woke = wait_set.wait(Duration::from_millis(200)).is_ok();
+        let change_after = writer.get_publication_matched_status().unwrap().current_count_change();
+        let seen = *listener.seen.lock().unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+        (flag_after, change_after, seen, early_woke, late_woke)
+    }
+
+    #[test]
+    fn test_publication_matched_flag_for_each_starting_state() {
+        // No listener: the flag rises and the change accumulates.
+        assert_eq!(publication_matched_row(false, false), (true, 1, None, Some(true), true));
+        assert_eq!(publication_matched_row(true, false), (true, 2, None, None, true));
+        // DDS 1.4 2.2.4.2.1: the listener sees the status already reset, and the flag ends
+        // FALSE even when an earlier unconsumed event had raised it.
+        assert_eq!(
+            publication_matched_row(false, true),
+            (false, 0, Some((false, 0)), Some(false), false)
+        );
+        assert_eq!(publication_matched_row(true, true), (false, 0, Some((false, 0)), None, false));
     }
 
     #[test]
@@ -4219,5 +4482,506 @@ mod tests {
 
         participant.delete_contained_entities().unwrap();
         DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod write_order_tests {
+    use super::*;
+    use crate::common::builtin::topic::subscription_builtin_topic_data::SubscriptionBuiltinTopicData;
+    use crate::dcps::topic::type_support::DdsType;
+    use crate::domain::domain_participant::DomainParticipant;
+    use crate::domain::domain_participant_factory::DomainParticipantFactory;
+    use crate::domain::qos::DomainParticipantQos;
+    use crate::infrastructure::qos_policy::{
+        HistoryQosPolicy, HistoryQosPolicyKind, ReliabilityQosPolicy, ReliabilityQosPolicyKind,
+    };
+    use crate::publication::qos::PublisherQos;
+    use crate::rtps::common::entity_id::EntityId;
+    use crate::rtps::common::entity_kind::EntityKind;
+    use crate::rtps::common::locator::Locator;
+    use crate::rtps::entities::writer::reader_locator::ReaderLocator;
+    use crate::rtps::entities::writer::reader_proxy::ReaderProxy;
+    use crate::rtps::entities::writer::StatelessWriter;
+    use crate::subscription::qos::{DataReaderQos, SubscriberQos};
+    use crate::topic::qos::TopicQos;
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::mpsc;
+    use std::time::Duration as StdDuration;
+
+    #[derive(DdsType)]
+    pub struct OrderData {
+        #[dds(key)]
+        id: u32,
+    }
+
+    const DATA: u8 = 0x15;
+    const DATA_FRAG: u8 = 0x16;
+    const GAP: u8 = 0x08;
+
+    /// DATA writerSNs and GAP starts seen on the socket, in arrival order.
+    #[derive(Default, Debug)]
+    struct Wire {
+        data_sns: Vec<i64>,
+        gap_starts: Vec<i64>,
+    }
+
+    fn read_sn(b: &[u8], little: bool) -> i64 {
+        let (hi, lo) = if little {
+            (
+                i32::from_le_bytes(b[0..4].try_into().unwrap()),
+                u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            )
+        } else {
+            (
+                i32::from_be_bytes(b[0..4].try_into().unwrap()),
+                u32::from_be_bytes(b[4..8].try_into().unwrap()),
+            )
+        };
+        (i64::from(hi) << 32) | i64::from(lo)
+    }
+
+    /// Drains the socket on its own thread while the test writes, so a burst of small
+    /// datagrams never overflows the default receive buffer.
+    struct Capture {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: std::thread::JoinHandle<Wire>,
+    }
+
+    impl Capture {
+        fn finish(self) -> Wire {
+            std::thread::sleep(StdDuration::from_millis(200));
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.handle.join().unwrap()
+        }
+    }
+
+    fn start_capture(socket: UdpSocket) -> Capture {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_reader = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut wire = Wire::default();
+            let mut buf = vec![0u8; 70_000];
+            loop {
+                match socket.recv(&mut buf) {
+                    Ok(n) => parse_datagram(&buf[..n], &mut wire),
+                    Err(_) if stop_reader.load(std::sync::atomic::Ordering::SeqCst) => break,
+                    Err(_) => {}
+                }
+            }
+            wire
+        });
+        Capture { stop, handle }
+    }
+
+    fn parse_datagram(msg: &[u8], wire: &mut Wire) {
+        {
+            let mut off = 20; // RTPS header
+            while off + 4 <= msg.len() {
+                let id = msg[off];
+                let little = msg[off + 1] & 1 == 1;
+                let len_bytes = [msg[off + 2], msg[off + 3]];
+                let len = if little {
+                    u16::from_le_bytes(len_bytes)
+                } else {
+                    u16::from_be_bytes(len_bytes)
+                } as usize;
+                let body = &msg[off + 4..];
+                match id {
+                    DATA | DATA_FRAG => wire.data_sns.push(read_sn(&body[12..20], little)),
+                    GAP => wire.gap_starts.push(read_sn(&body[8..16], little)),
+                    _ => {}
+                }
+                if len == 0 {
+                    break;
+                }
+                off += 4 + len;
+            }
+        }
+    }
+
+    fn wire_socket() -> (UdpSocket, Locator) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(StdDuration::from_millis(50))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, Locator::from_ip(Ipv4Addr::LOCALHOST, u32::from(port)))
+    }
+
+    fn subscription(kind: ReliabilityQosPolicyKind) -> SubscriptionBuiltinTopicData {
+        let qos = DataReaderQos {
+            reliability: ReliabilityQosPolicy {
+                kind,
+                max_blocking_time: Duration::from_millis(100),
+            },
+            ..DataReaderQos::default()
+        };
+        SubscriptionBuiltinTopicData::new(&qos, &SubscriberQos::default(), &TopicQos::default())
+    }
+
+    fn writer_with(
+        writer_reliability: ReliabilityQosPolicyKind,
+    ) -> (DomainParticipant, DataWriter<OrderData>) {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<OrderData>(
+                "WriteOrderTopic",
+                "OrderData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let qos = DataWriterQos {
+            history: HistoryQosPolicy { kind: HistoryQosPolicyKind::KeepLast(10), strict: true },
+            reliability: ReliabilityQosPolicy {
+                kind: writer_reliability,
+                max_blocking_time: Duration::from_millis(100),
+            },
+            ..Default::default()
+        };
+        let writer = publisher
+            .create_datawriter::<OrderData>(&topic, qos, None, StatusMask::default())
+            .unwrap();
+        (participant, writer)
+    }
+
+    fn remote_reader_guid() -> Guid {
+        Guid::new([7; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_READER_WITH_KEY))
+    }
+
+    fn add_proxy(writer: &DataWriter<OrderData>, locator: Locator, kind: ReliabilityQosPolicyKind) {
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let stateful = rtps_writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
+        stateful.matched_reader_add(ReaderProxy::new(
+            remote_reader_guid(),
+            EntityId::UNKNOWN,
+            vec![locator],
+            Vec::new(),
+            SequenceNumber::new(0, 0),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            subscription(kind),
+            SequenceNumber::new(0, 0),
+        ));
+    }
+
+    fn add_locator(writer: &DataWriter<OrderData>, locator: Locator) {
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let stateless = rtps_writer.as_any().downcast_ref::<StatelessWriter>().unwrap();
+        let guid = remote_reader_guid();
+        stateless.reader_locator_add(ReaderLocator::new(
+            locator,
+            None,
+            false,
+            guid.prefix(),
+            guid.entity_id(),
+            subscription(ReliabilityQosPolicyKind::BestEffort),
+        ));
+    }
+
+    /// T1 allocates its sequence number, then parks inside its fill until T2 has finished a
+    /// whole write. Returns once both writes have returned.
+    fn write_with_first_parked_in_fill(writer: &DataWriter<OrderData>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let t1 = s.spawn(move || {
+                writer.add_change_pooled_with(ChangeKind::Alive, InstanceHandle::NIL, None, |buf| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv_timeout(StdDuration::from_secs(2));
+                    buf.extend_from_slice(&[0, 1, 0, 0, 1, 0, 0, 0]);
+                    Ok(())
+                })
+            });
+            entered_rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+            let t2 = s.spawn(|| {
+                writer.add_change_pooled_with(ChangeKind::Alive, InstanceHandle::NIL, None, |buf| {
+                    buf.extend_from_slice(&[0, 1, 0, 0, 2, 0, 0, 0]);
+                    Ok(())
+                })
+            });
+            t2.join().unwrap().unwrap();
+            release_tx.send(()).unwrap();
+            t1.join().unwrap().unwrap();
+        });
+    }
+
+    fn teardown(participant: DomainParticipant) {
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
+    fn loan_commit(writer: &DataWriter<OrderData>, id: u32) -> DdsResult<()> {
+        let bytes = [0u8, 1, 0, 0, id as u8, 0, 0, 0];
+        let mut loan = writer.prepare_serialized_write(bytes.len())?;
+        // SAFETY: the loan was prepared with at least `bytes.len()` capacity.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), loan.as_mut_ptr(), bytes.len()) };
+        writer.commit_serialized_write(loan, bytes.len(), None)
+    }
+
+    #[test]
+    fn mixed_concurrent_ops_emit_contiguous_data() {
+        let (participant, writer) = writer_with(ReliabilityQosPolicyKind::Reliable);
+        let (socket, locator) = wire_socket();
+        add_proxy(&writer, locator, ReliabilityQosPolicyKind::Reliable);
+        let capture = start_capture(socket);
+
+        let writer = &writer;
+        std::thread::scope(|s| {
+            for t in 0..4u32 {
+                s.spawn(move || {
+                    let data = OrderData { id: t };
+                    for i in 0..50 {
+                        match i % 4 {
+                            0 => writer.write(&data, InstanceHandle::NIL).unwrap(),
+                            1 => loan_commit(writer, t).unwrap(),
+                            2 => writer.dispose(&data, InstanceHandle::NIL).unwrap(),
+                            _ => writer.write(&data, InstanceHandle::NIL).unwrap(),
+                        }
+                    }
+                });
+            }
+        });
+
+        // A dispose of an already disposed instance returns Ok without a change, so the
+        // expected range ends at the last SN the writer allocated; writes and loans always add.
+        let last = writer.get_rtps_writer().unwrap().last_change_sequence_number().to_i64();
+        assert!(last >= 150, "writes and loan commits alone allocate 150 SNs, got {last}");
+        let wire = capture.finish();
+        assert_eq!(wire.data_sns, (1..=last).collect::<Vec<i64>>(), "contiguous, in order");
+        assert!(wire.gap_starts.is_empty(), "no GAP for a written SN: {:?}", wire.gap_starts);
+        teardown(participant);
+    }
+
+    #[test]
+    fn blocking_write_timeout_not_extended_and_other_writer_unblocked() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<OrderData>(
+                "BlockingOrderTopic",
+                "OrderData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope =
+            crate::infrastructure::qos_policy::PresentationQosAccessScopeKind::Group;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let blocking_qos = DataWriterQos {
+            history: HistoryQosPolicy { kind: HistoryQosPolicyKind::KeepAll, strict: true },
+            reliability: ReliabilityQosPolicy {
+                kind: ReliabilityQosPolicyKind::Reliable,
+                max_blocking_time: Duration::from_millis(100),
+            },
+            resource_limits: crate::infrastructure::qos_policy::ResourceLimitsQosPolicy {
+                max_samples: 1,
+                max_instances: 1,
+                max_samples_per_instance: 1,
+            },
+            ..Default::default()
+        };
+        let blocked = publisher
+            .create_datawriter::<OrderData>(&topic, blocking_qos, None, StatusMask::default())
+            .unwrap();
+        let other = publisher
+            .create_datawriter::<OrderData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let (_socket, locator) = wire_socket();
+        add_proxy(&blocked, locator, ReliabilityQosPolicyKind::Reliable);
+        blocked.write(&OrderData { id: 1 }, InstanceHandle::NIL).unwrap();
+
+        let (blocked, other) = (&blocked, &other);
+        std::thread::scope(|s| {
+            let waiters: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(move || {
+                        let start = std::time::Instant::now();
+                        let result = blocked.write(&OrderData { id: 1 }, InstanceHandle::NIL);
+                        (result, start.elapsed())
+                    })
+                })
+                .collect();
+            std::thread::sleep(StdDuration::from_millis(20));
+            let start = std::time::Instant::now();
+            other.write(&OrderData { id: 2 }, InstanceHandle::NIL).unwrap();
+            assert!(
+                start.elapsed() < StdDuration::from_millis(50),
+                "another writer of the GROUP publisher waited {:?}",
+                start.elapsed()
+            );
+            for waiter in waiters {
+                let (result, elapsed) = waiter.join().unwrap();
+                assert_eq!(result, Err(DdsError::Timeout));
+                assert!(elapsed < StdDuration::from_millis(400), "blocked for {elapsed:?}");
+            }
+        });
+        teardown(participant);
+    }
+
+    #[test]
+    fn group_scope_end_coherent_concurrent_with_write_no_deadlock() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                crate::test_utils::unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<OrderData>(
+                "CoherentOrderTopic",
+                "OrderData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let mut publisher_qos = PublisherQos::default();
+        publisher_qos.presentation.access_scope =
+            crate::infrastructure::qos_policy::PresentationQosAccessScopeKind::Group;
+        publisher_qos.presentation.coherent_access = true;
+        let publisher =
+            participant.create_publisher(publisher_qos, None, StatusMask::default()).unwrap();
+        let writer = publisher
+            .create_datawriter::<OrderData>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let coherent_done = done_tx.clone();
+        let (publisher_c, writer_c) = (publisher.clone(), writer.clone());
+        std::thread::spawn(move || {
+            for i in 0..50 {
+                publisher_c.begin_coherent_changes().unwrap();
+                writer_c.write(&OrderData { id: i }, InstanceHandle::NIL).unwrap();
+                publisher_c.end_coherent_changes().unwrap();
+            }
+            coherent_done.send(()).unwrap();
+        });
+        let writer_w = writer.clone();
+        std::thread::spawn(move || {
+            for i in 0..50 {
+                writer_w.write(&OrderData { id: 100 + i }, InstanceHandle::NIL).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            done_rx.recv_timeout(StdDuration::from_secs(5)).expect("writers deadlocked");
+        }
+        teardown(participant);
+    }
+
+    #[test]
+    fn rpc_identity_callback_parked_keeps_sn_order() {
+        let (participant, writer) = writer_with(ReliabilityQosPolicyKind::Reliable);
+        let (socket, locator) = wire_socket();
+        add_proxy(&writer, locator, ReliabilityQosPolicyKind::Reliable);
+        let capture = start_capture(socket);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer = &writer;
+        let rpc_sn = std::thread::scope(|s| {
+            let t1 = s.spawn(move || {
+                let mut data = OrderData { id: 1 };
+                writer.write_and_obtain_sample_identity(
+                    &mut data,
+                    InstanceHandle::NIL,
+                    |_, _, _| {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(StdDuration::from_secs(2));
+                    },
+                )
+            });
+            entered_rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+            let t2 = s.spawn(|| writer.write(&OrderData { id: 2 }, InstanceHandle::NIL));
+            // Long enough for an unordered write to finish ahead of the parked one.
+            std::thread::sleep(StdDuration::from_millis(200));
+            release_tx.send(()).unwrap();
+            let (_, rpc_sn) = t1.join().unwrap().unwrap();
+            t2.join().unwrap().unwrap();
+            rpc_sn
+        });
+
+        let wire = capture.finish();
+        assert_eq!(wire.data_sns, vec![1, 2], "every written SN goes out as DATA, in order");
+        assert!(wire.gap_starts.is_empty(), "no GAP for a written SN: {:?}", wire.gap_starts);
+        assert_eq!(rpc_sn, SequenceNumber::new(0, 1), "the identity names the SN on the wire");
+        teardown(participant);
+    }
+
+    #[test]
+    fn concurrent_write_parked_in_fill_keeps_sn_order_reliable() {
+        let (participant, writer) = writer_with(ReliabilityQosPolicyKind::Reliable);
+        let (socket, locator) = wire_socket();
+        add_proxy(&writer, locator, ReliabilityQosPolicyKind::Reliable);
+        let capture = start_capture(socket);
+
+        write_with_first_parked_in_fill(&writer);
+
+        let wire = capture.finish();
+        assert_eq!(wire.data_sns, vec![1, 2], "every written SN goes out as DATA, in order");
+        assert!(wire.gap_starts.is_empty(), "no GAP for a written SN: {:?}", wire.gap_starts);
+        teardown(participant);
+    }
+
+    #[test]
+    fn concurrent_write_parked_in_fill_keeps_sn_order_best_effort_proxy() {
+        let (participant, writer) = writer_with(ReliabilityQosPolicyKind::Reliable);
+        let (socket, locator) = wire_socket();
+        add_proxy(&writer, locator, ReliabilityQosPolicyKind::BestEffort);
+        let capture = start_capture(socket);
+
+        write_with_first_parked_in_fill(&writer);
+
+        assert_eq!(capture.finish().data_sns, vec![1, 2]);
+        teardown(participant);
+    }
+
+    #[test]
+    fn concurrent_write_parked_in_fill_keeps_sn_order_stateless() {
+        let (participant, writer) = writer_with(ReliabilityQosPolicyKind::BestEffort);
+        let (socket, locator) = wire_socket();
+        add_locator(&writer, locator);
+        let capture = start_capture(socket);
+
+        write_with_first_parked_in_fill(&writer);
+
+        assert_eq!(capture.finish().data_sns, vec![1, 2]);
+        teardown(participant);
     }
 }

@@ -1,3 +1,4 @@
+use crate::utils::hash::{FastDashMap, FastHashMap};
 use dashmap::DashMap;
 use log::{debug, error, warn};
 
@@ -48,7 +49,6 @@ use crate::{
     utils::timer::{timer_handler::TimerHandler, timer_id::TimerId},
 };
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex, Weak},
     time::{Duration as StdDuration, Instant},
 };
@@ -114,6 +114,16 @@ pub(crate) fn decide_refresh_action(prev: RtpsDuration, new: RtpsDuration) -> Le
     }
 }
 
+// Whether data from a monitored writer must re-track it in the liveliness monitor. The monitor only
+// acts on lease expiry, which an infinite lease never reaches, and the writer is tracked when
+// matched; only a recovery from NOT_ALIVE needs re-tracking then.
+fn needs_retrack(was_not_alive: bool, lease_duration: crate::dcps::core::time::Duration) -> bool {
+    was_not_alive || !lease_duration.is_infinite()
+}
+
+// Remote writers this participant monitors, by participant prefix.
+type MonitoredWriters = FastDashMap<GuidPrefix, FastHashMap<Guid, WriterInfo>>;
+
 #[derive(Clone)]
 pub(crate) struct WlpLogic {
     participant: Weak<Participant>,
@@ -122,7 +132,7 @@ pub(crate) struct WlpLogic {
     // Writers whose liveliness this participant asserts (local data writers).
     asserting_writers: Arc<DashMap<Guid, WriterInfo>>,
     // Writers whose liveliness this participant monitors and fans out to readers (matched writers).
-    monitored_writers: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+    monitored_writers: Arc<MonitoredWriters>,
     // Smallest lease among local Automatic writers.
     min_automatic_lease: Arc<Mutex<RtpsDuration>>,
     // Smallest lease among local ManualByParticipant writers.
@@ -139,7 +149,7 @@ impl WlpLogic {
             transport,
             timer_handler,
             asserting_writers: Arc::new(DashMap::new()),
-            monitored_writers: Arc::new(DashMap::new()),
+            monitored_writers: Arc::new(FastDashMap::default()),
             min_automatic_lease: Arc::new(Mutex::new(RtpsDuration::ZERO)),
             min_manual_lease: Arc::new(Mutex::new(RtpsDuration::ZERO)),
             liveliness_monitor: Arc::new(Mutex::new(None)),
@@ -309,7 +319,7 @@ impl WlpLogic {
         if let Some(mut writers) = self.monitored_writers.get_mut(&prefix) {
             writers.insert(writer_guid, writer_info);
         } else {
-            let mut new_map = HashMap::new();
+            let mut new_map = FastHashMap::default();
             new_map.insert(writer_guid, writer_info);
             self.monitored_writers.insert(prefix, new_map);
         }
@@ -520,9 +530,11 @@ impl WlpLogic {
             Ok(cache) => (
                 cache.get_seq_num_min().unwrap_or(last_change_sn + 1),
                 cache.get_seq_num_max().unwrap_or(last_change_sn),
-                writer.heartbeat_count(),
+                writer.next_heartbeat_count(),
             ),
-            Err(_) => (SequenceNumber::UNKNOWN, SequenceNumber::UNKNOWN, writer.heartbeat_count()),
+            Err(_) => {
+                (SequenceNumber::UNKNOWN, SequenceNumber::UNKNOWN, writer.next_heartbeat_count())
+            }
         };
 
         let reader_proxies = writer.reader_proxies();
@@ -584,7 +596,6 @@ impl WlpLogic {
             }
         }
 
-        writer.increase_heartbeat_count();
         Ok(())
     }
 
@@ -1110,7 +1121,7 @@ impl WlpLogic {
         participant: Arc<Participant>,
         guid: Guid,
         asserting_writers: Arc<DashMap<Guid, WriterInfo>>,
-        monitored_writers: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+        monitored_writers: Arc<MonitoredWriters>,
     ) -> bool {
         // Each handler is a no-op when guid is absent from its own map.
         Self::mark_asserting_writer_lost(participant.clone(), guid, asserting_writers.clone());
@@ -1145,7 +1156,7 @@ impl WlpLogic {
     fn mark_monitored_writer_lost(
         participant: Arc<Participant>,
         guid: Guid,
-        remote_participants: Arc<DashMap<GuidPrefix, HashMap<Guid, WriterInfo>>>,
+        remote_participants: Arc<MonitoredWriters>,
     ) {
         log::debug!("[WLP] mark_monitored_writer_lost: guid={}", guid);
 
@@ -1331,9 +1342,11 @@ impl WlpLogic {
                 }
 
                 // LivelinessMonitor Timer Update (re-track if removed after LOST)
-                if let Ok(monitor) = self.liveliness_monitor.lock() {
-                    if let Some(monitor) = monitor.as_ref() {
-                        monitor.track_writer(&writer_guid, lease_duration);
+                if needs_retrack(was_not_alive, lease_duration) {
+                    if let Ok(monitor) = self.liveliness_monitor.lock() {
+                        if let Some(monitor) = monitor.as_ref() {
+                            monitor.track_writer(&writer_guid, lease_duration);
+                        }
                     }
                 }
             }
@@ -1414,6 +1427,7 @@ impl UnicastMessageProcessor for WlpLogic {
         rtps_header: &Header,
         _submessage_header: &SubmessageHeader,
         data: &Data,
+        _source_timestamp: Option<RtpsTime>,
         _message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         if data.writer_id == EntityId::P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER {
@@ -1551,7 +1565,7 @@ impl UnicastMessageProcessor for WlpLogic {
 
         let wlp_last_change_sn = writer.last_change_sequence_number();
         let heartbeat_info = Some((
-            writer.heartbeat_count(),
+            writer.next_heartbeat_count(),
             cache_guard.get_seq_num_min().unwrap_or(wlp_last_change_sn + 1),
             cache_guard.get_seq_num_max().unwrap_or(wlp_last_change_sn),
             false,
@@ -1620,7 +1634,6 @@ impl UnicastMessageProcessor for WlpLogic {
                     pool.release(send_buffer);
                 }
             }
-            writer.increase_heartbeat_count();
         }
 
         Ok(())
@@ -1666,6 +1679,22 @@ mod tests {
             kind,
             lease_duration: DdsDuration::from_seconds(secs),
         })
+    }
+
+    #[test]
+    fn an_alive_infinite_writer_is_not_retracked() {
+        assert!(!needs_retrack(false, DdsDuration::infinite()));
+    }
+
+    #[test]
+    fn a_recovering_infinite_writer_is_retracked() {
+        assert!(needs_retrack(true, DdsDuration::infinite()));
+    }
+
+    #[test]
+    fn a_finite_writer_is_retracked_on_every_sample() {
+        assert!(needs_retrack(false, DdsDuration::from_seconds(1)));
+        assert!(needs_retrack(true, DdsDuration::from_seconds(1)));
     }
 
     #[test]

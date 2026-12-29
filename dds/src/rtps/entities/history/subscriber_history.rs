@@ -28,7 +28,7 @@ const PUBLISHER_PROXY_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) struct PendingSample {
     pub(crate) reader_id: EntityId,
-    pub(crate) change: CacheChange,
+    pub(crate) change: Arc<CacheChange>,
     pub(crate) apply_filter: bool,
 }
 
@@ -628,7 +628,7 @@ impl SubscriberHistoryCache {
     pub(crate) fn add_change(
         &mut self,
         reader_id: EntityId,
-        change: CacheChange,
+        change: Arc<CacheChange>,
         apply_filter: bool,
     ) -> RtpsResult<()> {
         let writer_guid = change.writer_guid();
@@ -1063,8 +1063,8 @@ mod tests {
         EntityId::new([0, 2, key], EntityKind::USER_DEFINED_READER_WITH_KEY)
     }
 
-    fn change(writer: Guid, seq: i64, group_seq_num: Option<i64>) -> CacheChange {
-        change_with_payload_len(writer, seq, group_seq_num, 4)
+    fn change(writer: Guid, seq: i64, group_seq_num: Option<i64>) -> Arc<CacheChange> {
+        Arc::new(change_with_payload_len(writer, seq, group_seq_num, 4))
     }
 
     fn change_with_payload_len(
@@ -1358,7 +1358,7 @@ mod tests {
         seq: i64,
         group_seq_num: i64,
         group_coherent_set: i64,
-    ) -> CacheChange {
+    ) -> Arc<CacheChange> {
         coherent_member_with_payload_len(writer, seq, group_seq_num, group_coherent_set, 4)
     }
 
@@ -1368,7 +1368,7 @@ mod tests {
         group_seq_num: i64,
         group_coherent_set: i64,
         payload_len: usize,
-    ) -> CacheChange {
+    ) -> Arc<CacheChange> {
         let mut member = change_with_payload_len(writer, seq, Some(group_seq_num), payload_len);
         member.set_presentation_info(PresentationInfo {
             group_seq_num: Some(SequenceNumber::from_i64(group_seq_num)),
@@ -1376,7 +1376,7 @@ mod tests {
             ..PresentationInfo::default()
         });
 
-        member
+        Arc::new(member)
     }
 
     // The End Coherent Set marker of that set. It carries no payload.
@@ -1385,7 +1385,7 @@ mod tests {
         seq: i64,
         group_seq_num: i64,
         group_coherent_set: i64,
-    ) -> CacheChange {
+    ) -> Arc<CacheChange> {
         let mut marker = CacheChange::new(
             ChangeKind::Alive,
             writer,
@@ -1400,7 +1400,7 @@ mod tests {
             ..PresentationInfo::default()
         });
 
-        marker
+        Arc::new(marker)
     }
 
     // A set stays whole: its members pass the gate but wait for the marker, and the marker itself
@@ -1635,12 +1635,12 @@ mod tests {
             cache
                 .add_change(
                     reader_id(1),
-                    change_with_payload_len(
+                    Arc::new(change_with_payload_len(
                         writer_guid(1),
                         seq,
                         Some(group_seq_num),
                         PUBLISHER_PROXY_BUFFER_BYTES / 2,
-                    ),
+                    )),
                     true,
                 )
                 .expect("accepted");

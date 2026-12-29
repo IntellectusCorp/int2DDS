@@ -14,16 +14,19 @@ use std::time::Duration;
 
 use crate::dcps::infrastructure::qos_policy::{
     PropertyQosPolicy, PROP_ACCEPT_UNDEFINED_PEERS, PROP_DISCOVERY_MULTICAST_OFFSET,
-    PROP_DISCOVERY_UNICAST_OFFSET, PROP_DOMAIN_ID_GAIN, PROP_INITIAL_PEERS, PROP_MULTICAST_TTL,
-    PROP_PARTICIPANT_ID, PROP_PARTICIPANT_ID_GAIN, PROP_PORT_BASE, PROP_TCP_BIND_PORT,
-    PROP_TCP_CONNECT_TIMEOUT_MS, PROP_TCP_KEEPALIVE_INTERVAL_MS, PROP_TCP_KEEPALIVE_MAX_MISSES,
-    PROP_TCP_KEEPALIVE_TIMEOUT_MS, PROP_TCP_NODELAY, PROP_TCP_PEER_HANDSHAKE_TIMEOUT_MS,
-    PROP_TCP_PEER_SEARCH_SLOTS, PROP_TCP_PUBLIC_ADDRESS, PROP_TCP_SO_RCVBUF, PROP_TCP_SO_SNDBUF,
+    PROP_DISCOVERY_UNICAST_OFFSET, PROP_DOMAIN_ID_GAIN, PROP_INITIAL_PEERS,
+    PROP_INITIAL_PEERS_MULTICAST, PROP_MULTICAST_TTL, PROP_PARTICIPANT_ID,
+    PROP_PARTICIPANT_ID_GAIN, PROP_PORT_BASE, PROP_TCP_BIND_PORT, PROP_TCP_CONNECT_TIMEOUT_MS,
+    PROP_TCP_KEEPALIVE_INTERVAL_MS, PROP_TCP_KEEPALIVE_MAX_MISSES, PROP_TCP_KEEPALIVE_TIMEOUT_MS,
+    PROP_TCP_NODELAY, PROP_TCP_PEER_HANDSHAKE_TIMEOUT_MS, PROP_TCP_PEER_SEARCH_SLOTS,
+    PROP_TCP_PUBLIC_ADDRESS, PROP_TCP_SEND_QUEUE_BYTES, PROP_TCP_SO_RCVBUF, PROP_TCP_SO_SNDBUF,
     PROP_TCP_TLS_HANDSHAKE_TIMEOUT_MS, PROP_TCP_UNACKED_TIMEOUT_MS, PROP_TRANSPORT,
     PROP_USER_MULTICAST_OFFSET, PROP_USER_UNICAST_OFFSET,
 };
+use crate::rtps::transport::bind_port::{bind_port_from_property, BindPort};
 use crate::rtps::transport::peer_spec::{PeerSpec, DEFAULT_PARTICIPANTS_PER_HOST};
 use crate::rtps::transport::port_manager::PortManager;
+use crate::rtps::transport::tcp::sync_connection::SEND_QUEUE_BYTE_BUDGET;
 use crate::rtps::transport::TransportType;
 
 /// IPv4 multicast TTL fallback. Matches RFC 1112 / `IP_MULTICAST_TTL` defaults
@@ -44,6 +47,7 @@ pub(crate) struct UdpConfig {
     pub multicast_ttl: u8,
     pub port_manager: PortManager,
     pub participant_id: Option<u32>,
+    pub multicast_enabled: bool,
 }
 
 impl TransportConfig for UdpConfig {
@@ -69,15 +73,48 @@ impl TransportConfig for UdpConfig {
             })
             .or_else(crate::common::env::get_multicast_ttl_override)
             .unwrap_or(DEFAULT_MULTICAST_TTL);
-        Self { multicast_ttl, port_manager, participant_id }
+        let multicast_enabled = resolve_multicast_enabled(
+            property,
+            crate::common::env::get_initial_peers_multicast(),
+            crate::common::env::get_initial_peers(),
+        );
+        Self { multicast_ttl, port_manager, participant_id, multicast_enabled }
     }
+}
+
+/// SPDP multicast on/off: property → env → `true`. Turning it off needs at
+/// least one unicast IPv4 initial peer (property list, else the env list),
+/// otherwise nothing could be discovered.
+fn resolve_multicast_enabled(
+    property: &PropertyQosPolicy,
+    env_flag: Option<bool>,
+    env_peers: Vec<SocketAddr>,
+) -> bool {
+    let property_flag = prop_parse::<bool>(property, PROP_INITIAL_PEERS_MULTICAST);
+    if property_flag.or(env_flag).unwrap_or(true) {
+        return true;
+    }
+    let peers = match property.find_property(PROP_INITIAL_PEERS) {
+        Some(list) => crate::common::env::parse_initial_peers(list),
+        None => env_peers,
+    };
+    // The UDP sender is IPv4-only, and a group address is no peer once the group is left.
+    let has_peers =
+        peers.iter().any(|peer| matches!(peer, SocketAddr::V4(v4) if !v4.ip().is_multicast()));
+    if !has_peers {
+        log::warn!(
+            "{} is false but no unicast IPv4 initial peer is configured. Keeping SPDP multicast on.",
+            PROP_INITIAL_PEERS_MULTICAST
+        );
+    }
+    !has_peers
 }
 
 /// TCP transport parameters — all resolved per participant.
 #[derive(Debug, Clone)]
 pub(crate) struct TcpConfig {
     pub transport_type: TransportType,
-    pub bind_port: Option<u16>,
+    pub bind_port: Result<BindPort, String>,
     pub public_address: Option<SocketAddr>,
     pub initial_peers: Vec<PeerSpec>,
     pub peer_search_slots: u32,
@@ -92,6 +129,7 @@ pub(crate) struct TcpConfig {
     pub keepalive_max_misses: u32,
     pub so_rcvbuf: Option<usize>,
     pub so_sndbuf: Option<usize>,
+    pub send_queue_bytes: usize,
     pub port_manager: PortManager,
     pub participant_id: Option<u32>,
 }
@@ -109,7 +147,7 @@ impl TransportConfig for TcpConfig {
                 .find_property(PROP_TRANSPORT)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(crate::rtps::transport::get_transport_type),
-            bind_port: prop_parse::<u16>(property, PROP_TCP_BIND_PORT),
+            bind_port: bind_port_from_property(property, PROP_TCP_BIND_PORT),
             public_address: prop_parse::<SocketAddr>(property, PROP_TCP_PUBLIC_ADDRESS),
             initial_peers: property
                 .find_property(PROP_INITIAL_PEERS)
@@ -119,7 +157,11 @@ impl TransportConfig for TcpConfig {
                         .map(|peers| crate::rtps::transport::peer_spec::parse_peer_specs(&peers))
                         .unwrap_or_default()
                 }),
-            peer_search_slots: peer_search_slots(property, domain_id, &port_manager),
+            peer_search_slots: peer_search_slots(
+                property,
+                PROP_TCP_PEER_SEARCH_SLOTS,
+                tcp_peer_search_slot_limit(domain_id, &port_manager),
+            ),
             accept_undefined_peers: prop_parse::<bool>(property, PROP_ACCEPT_UNDEFINED_PEERS)
                 .unwrap_or(false),
             nodelay: prop_parse::<bool>(property, PROP_TCP_NODELAY).unwrap_or(true),
@@ -143,6 +185,9 @@ impl TransportConfig for TcpConfig {
             },
             so_rcvbuf: prop_parse::<usize>(property, PROP_TCP_SO_RCVBUF),
             so_sndbuf: prop_parse::<usize>(property, PROP_TCP_SO_SNDBUF),
+            send_queue_bytes: prop_parse::<usize>(property, PROP_TCP_SEND_QUEUE_BYTES)
+                .filter(|&bytes| bytes > 0)
+                .unwrap_or(SEND_QUEUE_BYTE_BUDGET),
             port_manager,
             participant_id,
         }
@@ -164,18 +209,48 @@ pub(crate) struct HybridConfig {
 
 impl TransportConfig for HybridConfig {
     fn from_property(property: &PropertyQosPolicy, domain_id: u32) -> Self {
-        Self {
-            udp: UdpConfig::from_property(property, domain_id),
-            tcp: TcpConfig::from_property(property, domain_id),
+        let udp = UdpConfig::from_property(property, domain_id);
+        if !udp.multicast_enabled {
+            log::warn!(
+                "{} is ignored on the hybrid transport: it discovers peers only over UDP multicast.",
+                PROP_INITIAL_PEERS_MULTICAST
+            );
+        }
+        Self { udp, tcp: TcpConfig::from_property(property, domain_id) }
+    }
+}
+
+/// The search width is bounded by `max_slots`, the slots one domain's port
+/// block holds for the transport reading it.
+pub(crate) fn peer_search_slots(property: &PropertyQosPolicy, key: &str, max_slots: u32) -> u32 {
+    if max_slots == 0 {
+        log::warn!("No search ports available for {key}; using 0 search slots");
+        return 0;
+    }
+
+    let configured = match prop_parse::<u32>(property, key) {
+        Some(slots) => Some((key, slots)),
+        None => crate::common::env::get_peer_search_slots()
+            .map(|slots| ("INT2DDS_PEER_SEARCH_SLOTS", slots)),
+    };
+
+    match configured {
+        // Keep the default search within both the domain block and the port range.
+        None => DEFAULT_PARTICIPANTS_PER_HOST.min(max_slots),
+        Some((_, slots)) if (1..=max_slots).contains(&slots) => slots,
+        Some((source, slots)) => {
+            let clamped = slots.clamp(1, max_slots);
+            log::warn!(
+                "{source} = {slots} is outside the valid search range 1..={max_slots}; using \
+                 {clamped}"
+            );
+            clamped
         }
     }
 }
 
-fn peer_search_slots(
-    property: &PropertyQosPolicy,
-    domain_id: u32,
-    port_manager: &PortManager,
-) -> u32 {
+// TCP slots of one domain block, cut short where the port range ends.
+fn tcp_peer_search_slot_limit(domain_id: u32, port_manager: &PortManager) -> u32 {
     let port_slots = port_manager
         .calculate_tcp_physical_port(domain_id, 0)
         .map(|first_port| {
@@ -183,33 +258,12 @@ fn peer_search_slots(
                 + 1
         })
         .unwrap_or(0);
-    let max_slots = (port_manager.max_tcp_participant_id() + 1).min(port_slots);
-    if max_slots == 0 {
-        log::warn!("No TCP search ports available for domain {domain_id}; using 0 search slots");
-        return 0;
-    }
-
-    let configured = prop_parse::<u32>(property, PROP_TCP_PEER_SEARCH_SLOTS)
-        .or_else(crate::common::env::get_tcp_peer_search_slots);
-
-    match configured {
-        // Keep the default search within both the domain block and the port range.
-        None => DEFAULT_PARTICIPANTS_PER_HOST.min(max_slots),
-        Some(slots) if (1..=max_slots).contains(&slots) => slots,
-        Some(slots) => {
-            let clamped = slots.clamp(1, max_slots);
-            log::warn!(
-                "{PROP_TCP_PEER_SEARCH_SLOTS} = {slots} is outside the valid TCP search range \
-                 1..={max_slots}; using {clamped}"
-            );
-            clamped
-        }
-    }
+    (port_manager.max_tcp_participant_id() + 1).min(port_slots)
 }
 
 // PB, DG, PG, d0..d3 from the participant properties. A value that does not parse,
 // or DG or PG = 0, logs a warning and keeps the default.
-fn port_manager_from_property(property: &PropertyQosPolicy) -> PortManager {
+pub(crate) fn port_manager_from_property(property: &PropertyQosPolicy) -> PortManager {
     let defaults = PortManager::default();
     let parameter = |key: &str, default: u32| match property.find_property(key) {
         None => default,
@@ -267,7 +321,7 @@ fn port_manager_from_property(property: &PropertyQosPolicy) -> PortManager {
 
 // The fixed participant id, or None when the id is to be searched from 0.
 // A value that does not parse logs a warning and is treated as absent.
-fn participant_id_from_property(property: &PropertyQosPolicy) -> Option<u32> {
+pub(crate) fn participant_id_from_property(property: &PropertyQosPolicy) -> Option<u32> {
     let raw = property.find_property(PROP_PARTICIPANT_ID)?;
 
     match raw.trim().parse::<u32>() {
@@ -280,22 +334,122 @@ fn participant_id_from_property(property: &PropertyQosPolicy) -> Option<u32> {
 }
 
 /// Parse a single text property into `T`, ignoring absent/invalid values.
-fn prop_parse<T: std::str::FromStr>(property: &PropertyQosPolicy, key: &str) -> Option<T> {
+pub(crate) fn prop_parse<T: std::str::FromStr>(
+    property: &PropertyQosPolicy,
+    key: &str,
+) -> Option<T> {
     property.find_property(key).and_then(|v| v.trim().parse::<T>().ok())
+}
+
+#[cfg(test)]
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The env is process-wide, so a test that reads or sets it holds the returned
+/// guard for its whole run.
+#[cfg(test)]
+pub(crate) fn clear_env() -> std::sync::MutexGuard<'static, ()> {
+    let guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    unsafe { std::env::remove_var("INT2DDS_MULTICAST_TTL") };
+    unsafe { std::env::remove_var("INT2DDS_PEER_SEARCH_SLOTS") };
+    guard
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn clear_env() {
-        unsafe { std::env::remove_var("INT2DDS_MULTICAST_TTL") };
-        unsafe { std::env::remove_var("INT2DDS_TCP_PEER_SEARCH_SLOTS") };
+    fn props(pairs: &[(&str, &str)]) -> PropertyQosPolicy {
+        let mut p = PropertyQosPolicy::default();
+        for (name, value) in pairs {
+            p.add_property(*name, *value, false);
+        }
+        p
+    }
+
+    fn peer() -> Vec<SocketAddr> {
+        vec!["127.0.0.1:7410".parse().unwrap()]
+    }
+
+    const PEERS: (&str, &str) = (PROP_INITIAL_PEERS, "127.0.0.1:7410");
+
+    #[test]
+    fn multicast_enabled_by_default() {
+        assert!(resolve_multicast_enabled(&PropertyQosPolicy::default(), None, Vec::new()));
+        assert!(resolve_multicast_enabled(&props(&[PEERS]), None, Vec::new()));
+    }
+
+    #[test]
+    fn false_without_peers_keeps_multicast() {
+        let p = props(&[(PROP_INITIAL_PEERS_MULTICAST, "false")]);
+        assert!(resolve_multicast_enabled(&p, None, Vec::new()));
+        assert!(resolve_multicast_enabled(&PropertyQosPolicy::default(), Some(false), Vec::new()));
+    }
+
+    #[test]
+    fn env_false_with_env_peers_disables_multicast() {
+        assert!(!resolve_multicast_enabled(&PropertyQosPolicy::default(), Some(false), peer()));
+    }
+
+    #[test]
+    fn env_peers_count_as_peers() {
+        let p = props(&[(PROP_INITIAL_PEERS_MULTICAST, "false")]);
+        assert!(!resolve_multicast_enabled(&p, None, peer()));
+    }
+
+    #[test]
+    fn property_peers_replace_env_peers() {
+        // An empty property list overrides the env list, as participant init does.
+        let p = props(&[(PROP_INITIAL_PEERS, ""), (PROP_INITIAL_PEERS_MULTICAST, "false")]);
+        assert!(resolve_multicast_enabled(&p, None, peer()));
+    }
+
+    #[test]
+    fn property_overrides_env() {
+        let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, "true")]);
+        assert!(resolve_multicast_enabled(&p, Some(false), Vec::new()));
+    }
+
+    #[test]
+    fn property_value_parses_like_other_bool_properties() {
+        let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, " false ")]);
+        assert!(!resolve_multicast_enabled(&p, None, Vec::new()));
+        for value in ["FALSE", "0"] {
+            let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, value)]);
+            assert!(resolve_multicast_enabled(&p, None, Vec::new()), "{value}");
+        }
+    }
+
+    #[test]
+    fn invalid_value_falls_back_to_env_then_default() {
+        let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, "nope")]);
+        assert!(resolve_multicast_enabled(&p, None, Vec::new()));
+        assert!(!resolve_multicast_enabled(&p, Some(false), Vec::new()));
+    }
+
+    #[test]
+    fn only_unicast_ipv4_peers_count() {
+        for peers in ["239.255.0.1:7400", "[fe80::1]:7410", "239.255.0.1:7400,[::1]:7410"] {
+            let p = props(&[(PROP_INITIAL_PEERS, peers), (PROP_INITIAL_PEERS_MULTICAST, "false")]);
+            assert!(resolve_multicast_enabled(&p, None, Vec::new()), "{peers}");
+        }
+
+        let p = props(&[
+            (PROP_INITIAL_PEERS, "239.255.0.1:7400,127.0.0.1:7410"),
+            (PROP_INITIAL_PEERS_MULTICAST, "false"),
+        ]);
+        assert!(!resolve_multicast_enabled(&p, None, Vec::new()));
+    }
+
+    #[test]
+    fn udp_config_resolves_multicast_from_property() {
+        let _env = clear_env();
+        let p = props(&[PEERS, (PROP_INITIAL_PEERS_MULTICAST, "false")]);
+        assert!(!UdpConfig::from_property(&p, 0).multicast_enabled);
     }
 
     #[test]
     fn default_when_property_missing() {
-        clear_env();
+        let _env = clear_env();
         assert_eq!(
             UdpConfig::from_property(&PropertyQosPolicy::default(), 0).multicast_ttl,
             DEFAULT_MULTICAST_TTL
@@ -304,7 +458,7 @@ mod tests {
 
     #[test]
     fn the_search_width_is_configurable_and_bounded_by_the_domain_block() {
-        clear_env();
+        let _env = clear_env();
         assert_eq!(
             TcpConfig::from_property(&PropertyQosPolicy::default(), 0).peer_search_slots,
             DEFAULT_PARTICIPANTS_PER_HOST
@@ -328,7 +482,7 @@ mod tests {
 
         // The env var carries the width where no QoS property can be set, and
         // the property still wins wherever one is.
-        unsafe { std::env::set_var("INT2DDS_TCP_PEER_SEARCH_SLOTS", "40") };
+        unsafe { std::env::set_var("INT2DDS_PEER_SEARCH_SLOTS", "40") };
         assert_eq!(
             TcpConfig::from_property(&PropertyQosPolicy::default(), 0).peer_search_slots,
             40
@@ -338,14 +492,14 @@ mod tests {
         p.add_property(PROP_TCP_PEER_SEARCH_SLOTS, "8", false);
         assert_eq!(TcpConfig::from_property(&p, 0).peer_search_slots, 8);
 
-        unsafe { std::env::set_var("INT2DDS_TCP_PEER_SEARCH_SLOTS", "100000") };
+        unsafe { std::env::set_var("INT2DDS_PEER_SEARCH_SLOTS", "100000") };
         assert_eq!(
             TcpConfig::from_property(&PropertyQosPolicy::default(), 0).peer_search_slots,
             PortManager::default().max_tcp_participant_id() + 1,
             "the ceiling holds whichever way the width arrives"
         );
 
-        clear_env();
+        unsafe { std::env::remove_var("INT2DDS_PEER_SEARCH_SLOTS") };
     }
 
     #[test]
@@ -415,7 +569,7 @@ mod tests {
 
     #[test]
     fn peer_search_slots_follow_a_smaller_domain_block() {
-        clear_env();
+        let _env = clear_env();
         let mut p = PropertyQosPolicy::default();
         p.add_property(PROP_DOMAIN_ID_GAIN, "20", false);
         p.add_property(PROP_PARTICIPANT_ID_GAIN, "2", false);
@@ -429,7 +583,7 @@ mod tests {
 
     #[test]
     fn parses_valid_u8_values_including_boundaries() {
-        clear_env();
+        let _env = clear_env();
         for raw in ["0", "1", "32", "255"] {
             let mut p = PropertyQosPolicy::default();
             p.add_property(PROP_MULTICAST_TTL, raw, false);
@@ -443,7 +597,7 @@ mod tests {
 
     #[test]
     fn invalid_values_fall_back_to_default() {
-        clear_env();
+        let _env = clear_env();
         for bad in ["abc", "256", "-1", ""] {
             let mut p = PropertyQosPolicy::default();
             p.add_property(PROP_MULTICAST_TTL, bad, false);
@@ -460,7 +614,7 @@ mod tests {
     #[test]
     fn tcp_config_defaults_when_property_missing() {
         let cfg = TcpConfig::from_property(&PropertyQosPolicy::default(), 0);
-        assert_eq!(cfg.bind_port, None);
+        assert_eq!(cfg.bind_port, Ok(BindPort::Formula));
         assert_eq!(cfg.public_address, None);
         assert!(cfg.nodelay);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1_000));
@@ -472,6 +626,22 @@ mod tests {
         assert_eq!(cfg.keepalive_max_misses, 3);
         assert_eq!(cfg.so_rcvbuf, None);
         assert_eq!(cfg.so_sndbuf, None);
+        assert_eq!(cfg.send_queue_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tcp_config_reads_the_send_queue_bytes_and_ignores_zero() {
+        let mut p = PropertyQosPolicy::default();
+        p.add_property(PROP_TCP_SEND_QUEUE_BYTES, "67108864", false);
+        assert_eq!(TcpConfig::from_property(&p, 0).send_queue_bytes, 64 * 1024 * 1024);
+
+        let mut zero = PropertyQosPolicy::default();
+        zero.add_property(PROP_TCP_SEND_QUEUE_BYTES, "0", false);
+        assert_eq!(TcpConfig::from_property(&zero, 0).send_queue_bytes, 8 * 1024 * 1024);
+
+        let mut invalid = PropertyQosPolicy::default();
+        invalid.add_property(PROP_TCP_SEND_QUEUE_BYTES, "lots", false);
+        assert_eq!(TcpConfig::from_property(&invalid, 0).send_queue_bytes, 8 * 1024 * 1024);
     }
 
     #[test]
@@ -488,7 +658,7 @@ mod tests {
         p.add_property(PROP_TCP_SO_RCVBUF, "not-a-number", false);
 
         let cfg = TcpConfig::from_property(&p, 0);
-        assert_eq!(cfg.bind_port, Some(17400));
+        assert_eq!(cfg.bind_port, Ok(BindPort::Fixed(17400)));
         assert!(!cfg.nodelay);
         assert_eq!(cfg.connect_timeout, Duration::from_millis(1111));
         assert_eq!(cfg.first_frame_timeout, Duration::from_millis(2222));

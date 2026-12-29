@@ -496,9 +496,9 @@ where
         },
         DynamicValue::Char8(v) => match resolved_kind(type_kind) {
             DynamicTypeKind::Primitive(PrimitiveKind::Char16) => {
-                serializer.serialize_u16(*v as u32 as u16).map_err(cdr_error)
+                serializer.serialize_wchar16(*v).map_err(cdr_error)
             }
-            _ => serializer.serialize_u8(*v as u8).map_err(cdr_error),
+            _ => serializer.serialize_char(*v).map_err(cdr_error),
         },
         DynamicValue::Byte(v) => serializer.serialize_u8(*v).map_err(cdr_error),
         DynamicValue::String(v) => serializer.serialize_string(v).map_err(cdr_error),

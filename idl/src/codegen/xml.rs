@@ -183,6 +183,9 @@ impl<'a> XmlGen<'a> {
             open.push_str(" autoid=\"hash\"");
         }
         open.push('>');
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::Xml) {
+            self.line(&l);
+        }
         self.line(&open);
         self.indent += 1;
         for m in &s.members {
@@ -213,6 +216,9 @@ impl<'a> XmlGen<'a> {
         }
         if m.must_understand {
             extra.push_str(" mustUnderstand=\"true\"");
+        }
+        for l in super::render_comments(&m.comments, "", super::CommentTarget::Xml) {
+            self.line(&l);
         }
         self.emit_member_named(&m.name, &m.resolved_type, &extra)
     }

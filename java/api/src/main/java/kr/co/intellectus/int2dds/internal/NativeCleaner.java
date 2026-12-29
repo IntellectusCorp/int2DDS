@@ -128,7 +128,7 @@ public final class NativeCleaner {
                                 drain();
                             }
                         },
-                        "int2dds-native-cleaner");
+                        "int2-cleaner");
         // A daemon thread does not hold the JVM open. Handles still queued at
         // exit are not released, which is harmless: the process is ending and
         // the OS reclaims everything.

@@ -8,11 +8,19 @@ use std::ops::{Index, IndexMut};
 
 use crate::rtps::common::{entity_id::EntityId, guid::Guid, parameters::KeyHash};
 
-#[derive(Default, Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct InstanceHandle {
     value: KeyHash,
     is_defined: bool,
 }
+// One write instead of the derive's three: reader maps hash an instance handle several times per
+// sample. `is_defined` is left out; equal handles still hash equal.
+impl std::hash::Hash for InstanceHandle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u128(u128::from_ne_bytes(self.value));
+    }
+}
+
 impl std::fmt::Display for InstanceHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if !self.is_defined {
@@ -129,5 +137,22 @@ mod tests {
         let nil_handle = InstanceHandle::NIL;
         let expected = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(*nil_handle.value(), expected);
+    }
+
+    #[test]
+    fn an_instance_handle_hashes_in_one_write() {
+        use crate::rtps::common::hash_probe::probe;
+        let value: [u8; 16] = core::array::from_fn(|i| i as u8 + 1);
+        let probe = probe(&InstanceHandle::new(value));
+        assert_eq!(probe.writes, 1);
+        assert_eq!(probe.bytes, value.to_vec());
+    }
+
+    #[test]
+    fn equal_handles_hash_equal() {
+        use crate::rtps::common::hash_probe::std_hash;
+        let value = [5u8; 16];
+        assert_eq!(std_hash(&InstanceHandle::new(value)), std_hash(&InstanceHandle::new(value)));
+        assert_eq!(std_hash(&InstanceHandle::NIL), std_hash(&InstanceHandle::default()));
     }
 }

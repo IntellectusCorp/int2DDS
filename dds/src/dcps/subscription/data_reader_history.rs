@@ -11,6 +11,7 @@
 //! - Ownership strength arbitration for exclusive ownership
 //! - TimeBasedFilter enforcement
 
+use crate::utils::hash::FastDashMap;
 use crate::utils::notify::{callback_handle, notify_user};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -18,7 +19,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use dashmap::DashMap;
 use log::{debug, error};
 
 use crate::{
@@ -85,7 +85,7 @@ pub(crate) struct DataReaderHistoryCache<Foo> {
     destination_order_kind: DestinationOrderQosPolicyKind,
     can_auto_remove: bool, // auto remove oldest changes when full
     ownership_kind: OwnershipQosPolicyKind,
-    owner_candidates: Arc<DashMap<InstanceHandle, BTreeSet<OwnershipInfo>>>, // Track valid writers per instance (includes writers that missed deadline or unregistered, not just strictly alive ones by Liveliness QoS)
+    owner_candidates: Arc<FastDashMap<InstanceHandle, BTreeSet<OwnershipInfo>>>, // Track valid writers per instance (includes writers that missed deadline or unregistered, not just strictly alive ones by Liveliness QoS)
     lifespan_timers: Arc<Mutex<HashMap<Guid, TimerId>>>, // writer_guid -> timer_id
     #[allow(clippy::type_complexity)]
     status_callback:
@@ -653,7 +653,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderHistoryCache<Foo> {
             destination_order_kind,
             can_auto_remove: history_qos.kind != HistoryQosPolicyKind::KeepAll
                 || reliability_qos.kind == ReliabilityQosPolicyKind::BestEffort, // 2.2.3.18 - 3. If keep_all && resource limits reached, then the behavior will depend on the RELIABILITY QoS.
-            owner_candidates: Arc::new(DashMap::new()),
+            owner_candidates: Arc::new(FastDashMap::default()),
             ownership_kind,
             lifespan_timers: Arc::new(Mutex::new(HashMap::new())),
             status_callback: Arc::new(Mutex::new(None)),
@@ -1121,7 +1121,7 @@ fn deliver_held_sample<Foo: 'static + Clone + Debug>(
         if let Some(change) = pending {
             match rtps_reader.reader_cache().lock() {
                 // Re-deliver without the filter (already decided) so it stores and notifies.
-                Ok(mut reader_cache) => match reader_cache.add_change((*change).clone(), false) {
+                Ok(mut reader_cache) => match reader_cache.add_change(change, false) {
                     Ok(delivered) => {
                         drop(reader_cache);
                         for change in delivered {
@@ -1318,17 +1318,17 @@ mod tests {
     }
 
     // Keyed coherent-set member: create_change_with_key_src plus PID_COHERENT_SET.
-    fn create_coherent_member(seq: i64, handle: InstanceHandle, set_id: i64) -> CacheChange {
+    fn create_coherent_member(seq: i64, handle: InstanceHandle, set_id: i64) -> Arc<CacheChange> {
         let mut change = create_change_with_key_src(seq, handle, RtpsTime::now());
         change.set_presentation_info(PresentationInfo {
             coherent_set: Some(SequenceNumber::from_i64(set_id)),
             ..Default::default()
         });
-        change
+        Arc::new(change)
     }
 
     // Coherent set end marker: payload-less Data with PID_COHERENT_SET = UNKNOWN.
-    fn create_coherent_end_marker_with_sn_unknown(seq: i64) -> CacheChange {
+    fn create_coherent_end_marker_with_sn_unknown(seq: i64) -> Arc<CacheChange> {
         let mut change = CacheChange::new(
             ChangeKind::Alive,
             Guid::new([1; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_WRITER_WITH_KEY)),
@@ -1341,19 +1341,19 @@ mod tests {
             coherent_set: Some(SequenceNumber::UNKNOWN),
             ..Default::default()
         });
-        change
+        Arc::new(change)
     }
 
     // End marker without a coherent set id: a payload-less Alive Data.
-    fn create_coherent_end_marker_without_id(seq: i64) -> CacheChange {
-        CacheChange::new(
+    fn create_coherent_end_marker_without_id(seq: i64) -> Arc<CacheChange> {
+        Arc::new(CacheChange::new(
             ChangeKind::Alive,
             Guid::new([1; 12], EntityId::new([0, 0, 1], EntityKind::USER_DEFINED_WRITER_WITH_KEY)),
             InstanceHandle::default(),
             SequenceNumber::from_i64(seq),
             Vec::new(),
             Some(RtpsTime::now()),
-        )
+        ))
     }
 
     #[test]
@@ -1811,7 +1811,10 @@ mod tests {
             let mut reader_cache = reader_cache.lock().unwrap();
             for seq in 1..=3 {
                 reader_cache
-                    .add_change(create_change_with_key_src(seq, handle, RtpsTime::ZERO), false)
+                    .add_change(
+                        Arc::new(create_change_with_key_src(seq, handle, RtpsTime::ZERO)),
+                        false,
+                    )
                     .unwrap();
             }
         }

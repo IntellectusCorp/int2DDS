@@ -25,6 +25,7 @@
 //! - **Conditions**: Read, query, and status conditions for event-driven reading
 //! - **Status Notifications**: Callbacks for data available, subscription matched, etc.
 
+use crate::utils::hash::FastHashMap;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use std::{
@@ -47,7 +48,9 @@ use super::{
     read_condition::ReadCondition,
     sample_info::{InstanceStateKind, SampleStateKind, ViewStateKind},
     subscriber::{OnDataOnReadersGuard, Subscriber},
+    subscriber_listener::SubscriberListener,
 };
+use crate::domain::domain_participant_listener::DomainParticipantListener;
 use crate::{
     common::{
         builtin::topic::{
@@ -78,7 +81,7 @@ use crate::{
     },
     rtps::{
         builtin::data::content_filtered_topic::ContentFilterProperty,
-        common::{guid::Guid, sequence::SequenceNumber, types::ChangeKind},
+        common::{guid::Guid, sequence::SequenceNumber, time::RtpsTime, types::ChangeKind},
         entities::{
             history::{
                 cache_change::CacheChange, history_cache::HistoryCache as _,
@@ -203,10 +206,10 @@ pub struct DataReader<Foo> {
     mask: Arc<RwLock<StatusMask>>,
     pub status_condition: Arc<Mutex<StatusCondition<DataReaderQos>>>,
     read_conditions: Arc<Mutex<Vec<Arc<dyn ReadConditionTrait + Send + Sync>>>>,
-    pub(crate) self_ref: Arc<Mutex<Option<Arc<DataReader<Foo>>>>>,
+    pub(crate) self_ref: Arc<Mutex<Option<Weak<DataReader<Foo>>>>>,
     enabled: Arc<AtomicBool>,
     lifecycle: Arc<EntityLifecycle>,
-    instance_infos: Arc<Mutex<HashMap<InstanceHandle, InstanceInfo>>>,
+    instance_infos: Arc<Mutex<FastHashMap<InstanceHandle, InstanceInfo>>>,
     read_samples: Arc<Mutex<HashMap<Guid, BTreeSet<SequenceNumber>>>>,
     topic: Option<Weak<Topic>>,
     content_filtered_topic: Option<Weak<ContentFilteredTopic>>,
@@ -241,7 +244,7 @@ impl<Foo> Debug for DataReader<Foo> {
             )
             .field("mask", &self.mask.read().unwrap())
             .field("status_condition", &self.status_condition.lock().unwrap())
-            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Arc<DataReader>"))
+            .field("self_ref", &self.self_ref.lock().unwrap().as_ref().map(|_| "Weak<DataReader>"))
             .field("enabled", &self.enabled.load(std::sync::atomic::Ordering::Acquire))
             .field("deleted", &self.lifecycle.is_deleted())
             .field("topic", &self.topic.as_ref().map(|_| "Weak<Topic>"))
@@ -304,51 +307,6 @@ impl<Foo: 'static + Clone + Debug> Clone for DataReader<Foo> {
             _phantom: self._phantom,
             datareader_cache: self.datareader_cache.clone(),
             outstanding_loans: self.outstanding_loans.clone(),
-        }
-    }
-}
-
-// When the user goes out of scope and auto-drops without calling delete_datareader,
-// it should not be deleted from Subscriber.
-impl<Foo> Drop for DataReader<Foo> {
-    #[allow(clippy::match_result_ok)]
-    fn drop(&mut self) {
-        // Builtin entities are managed separately, skip orphan handling
-        if self.is_builtin {
-            return;
-        }
-
-        // Only handle drop for the last reference (not clones)
-        if let Some(guard) = self.self_ref.lock().ok() {
-            if let Some(self_arc) = guard.as_ref() {
-                if Arc::strong_count(self_arc) > 1 {
-                    return;
-                }
-            }
-        } else {
-            return; // Never fully initialized
-        }
-
-        if !self.lifecycle.is_deleted() {
-            if let Some(ref subscriber_weak) = self.subscriber {
-                if let Some(subscriber) = subscriber_weak.upgrade() {
-                    if let Some(ref topic_weak) = self.topic {
-                        if let Some(topic) = topic_weak.upgrade() {
-                            match topic.get_instance_handle() {
-                                Ok(topic_handle) => {
-                                    let reader_handle = InstanceHandle::from_guid(&self.guid);
-                                    subscriber.handle_reader_drop(
-                                        topic.get_name(),
-                                        &topic_handle,
-                                        &reader_handle,
-                                    );
-                                }
-                                Err(e) => println!("Failed to get topic handle: {:?}", e),
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -425,12 +383,12 @@ impl<Foo: 'static + Clone + Debug> EnableChild for DataReader<Foo> {
             let status_callback = self
                 .status_callback
                 .get()
-                .ok_or(DdsError::Error("Status callback is not initialized".to_string()))?
+                .ok_or_else(|| DdsError::Error("Status callback is not initialized".to_string()))?
                 .clone();
             let change_callback = self
                 .change_callback
                 .get()
-                .ok_or(DdsError::Error("Change callback is not initialized".to_string()))?
+                .ok_or_else(|| DdsError::Error("Change callback is not initialized".to_string()))?
                 .clone();
 
             // Resolved before the bridge guard is taken, because it reaches the bridge itself.
@@ -530,7 +488,7 @@ impl<Foo: 'static + Clone + Debug> EnableChild for DataReader<Foo> {
         let dcps_bridge = participant.get_dcps_bridge()?;
         let dcps_bridge = dcps_bridge
             .as_ref()
-            .ok_or(DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("DCPS Bridge is not initialized".to_string()))?;
         dcps_bridge
             .update_reader(&rtps_reader, subscription_builtin_topic_data, content_filter_property)
             .map_err(|e| DdsError::Error(e.message))?;
@@ -1008,7 +966,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         }
     }
 
-    pub(crate) fn get_instance_infos(&self) -> DdsResult<HashMap<InstanceHandle, InstanceInfo>> {
+    pub(crate) fn get_instance_infos(
+        &self,
+    ) -> DdsResult<FastHashMap<InstanceHandle, InstanceInfo>> {
         match self.instance_infos.lock() {
             Ok(instance_infos) => Ok(instance_infos.clone()),
             Err(e) => Err(DdsError::Error(e.to_string())),
@@ -1134,9 +1094,9 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             .lock()
             .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
-            .ok_or(DdsError::Error("RTPS Reader is not initialized".to_string()))?
+            .ok_or_else(|| DdsError::Error("RTPS Reader is not initialized".to_string()))?
             .upgrade()
-            .ok_or(DdsError::Error("RTPS Reader is not initialized".to_string()))?;
+            .ok_or_else(|| DdsError::Error("RTPS Reader is not initialized".to_string()))?;
         Ok(rtps_reader)
     }
 
@@ -1144,11 +1104,10 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     pub(crate) fn create_status_callback(
         &self,
     ) -> DdsResult<Arc<dyn Fn(StatusKind, Option<Arc<dyn StatusInfo>>) + Send + Sync>> {
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
-            .as_ref()
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
-        let weak_self = Arc::downgrade(self_ref);
+        let weak_self =
+            self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?.clone().ok_or_else(
+                || DdsError::Error("DataReader is not properly initialized".to_string()),
+            )?;
         Ok(Arc::new(move |status, info| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.update_status(status, info);
@@ -1247,39 +1206,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             *status_guard
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::REQUESTED_DEADLINE_MISSED, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::REQUESTED_DEADLINE_MISSED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_requested_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_requested_deadline_missed(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_requested_deadline_missed(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_requested_deadline_missed_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::REQUESTED_DEADLINE_MISSED, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::REQUESTED_DEADLINE_MISSED)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_requested_deadline_missed_status()?;
+        }
+        self.raise_communication_status(&StatusKind::REQUESTED_DEADLINE_MISSED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_requested_deadline_missed(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_requested_deadline_missed(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_requested_deadline_missed(self, &status);
         }
 
         // Ownership is lost when deadline is missed
@@ -1306,39 +1248,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             status_guard.clone()
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::REQUESTED_INCOMPATIBLE_QOS, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::REQUESTED_INCOMPATIBLE_QOS) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_requested_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_requested_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_requested_incompatible_qos(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_requested_incompatible_qos_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::REQUESTED_INCOMPATIBLE_QOS, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::REQUESTED_INCOMPATIBLE_QOS)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_requested_incompatible_qos_status()?;
+        }
+        self.raise_communication_status(&StatusKind::REQUESTED_INCOMPATIBLE_QOS, consumed)?;
+        if let Some(listener) = own {
+            listener.on_requested_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_requested_incompatible_qos(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_requested_incompatible_qos(self, &status);
         }
 
         Ok(())
@@ -1372,39 +1297,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             *status_guard
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::SAMPLE_LOST, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::SAMPLE_LOST) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_sample_lost(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_sample_lost(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_sample_lost(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_sample_lost_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::SAMPLE_LOST, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::SAMPLE_LOST)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_sample_lost_status()?;
+        }
+        self.raise_communication_status(&StatusKind::SAMPLE_LOST, consumed)?;
+        if let Some(listener) = own {
+            listener.on_sample_lost(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_sample_lost(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_sample_lost(self, &status);
         }
 
         Ok(())
@@ -1421,39 +1329,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             *status_guard
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::SAMPLE_REJECTED, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::SAMPLE_REJECTED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_sample_rejected(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_sample_rejected(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_sample_rejected(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_sample_rejected_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::SAMPLE_REJECTED, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::SAMPLE_REJECTED)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_sample_rejected_status()?;
+        }
+        self.raise_communication_status(&StatusKind::SAMPLE_REJECTED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_sample_rejected(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_sample_rejected(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_sample_rejected(self, &status);
         }
 
         Ok(())
@@ -1464,7 +1355,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         // WaitSet::wait observes the change. Publishing it after the listeners also made the
         // flag hostage to them completing -- a listener that panics is contained at the
         // callback boundary, and the waiter would then block forever on a reader whose samples
-        // are sitting in the cache. `handle_liveliness_changed_status` uses this same order.
+        // are sitting in the cache.
         self.set_read_communication_status(true)?;
 
         let subscriber = self.subscriber_arc()?;
@@ -1523,39 +1414,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             *status_guard
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::LIVELINESS_CHANGED, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::LIVELINESS_CHANGED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_liveliness_changed(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_liveliness_changed(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_liveliness_changed(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_liveliness_changed_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::LIVELINESS_CHANGED, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::LIVELINESS_CHANGED)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_liveliness_changed_status()?;
+        }
+        self.raise_communication_status(&StatusKind::LIVELINESS_CHANGED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_liveliness_changed(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_liveliness_changed(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_liveliness_changed(self, &status);
         }
 
         Ok(())
@@ -1581,39 +1455,22 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
             *status_guard
         };
 
-        // Listener
-        // StatusCondition. DDS 1.4 2.2.4.1: the flag becomes TRUE when the status
-        // changes, which is before any listener runs, so a thread already blocked in
-        // WaitSet::wait observes the change instead of it being published only after
-        // the listener has already consumed and cleared the status.
-        self.set_communication_status_propagation(&StatusKind::SUBSCRIPTION_MATCHED, true)?;
-
-        let mask = self.get_listener_mask()?;
-        if mask.contains(StatusKind::SUBSCRIPTION_MATCHED) {
-            let mut listener_called = false;
-            if let Some(listener) = self.get_listener()? {
-                listener.on_subscription_matched(self, &status);
-                listener_called = true;
-            }
-            let subscriber = self.get_subscriber()?;
-            if let Some(listener) = subscriber.get_listener()? {
-                listener.on_subscription_matched(self, &status);
-                listener_called = true;
-            }
-            let participant = subscriber.get_participant()?;
-            if let Some(listener) = participant.get_listener()? {
-                listener.on_subscription_matched(self, &status);
-                listener_called = true;
-            }
-
-            if listener_called {
-                let _ = self.take_subscription_matched_status()?;
-                // DDS 1.4 2.2.4.1: the StatusChangedFlag is reset to FALSE when the
-                // listener returns. Only this entity's flag -- the Subscriber and
-                // DomainParticipant own theirs and may still hold unconsumed events
-                // from sibling readers.
-                self.set_communication_status(&StatusKind::SUBSCRIPTION_MATCHED, false)?;
-            }
+        let (own, subscriber_listener, participant_listener) =
+            self.enabled_listeners(StatusKind::SUBSCRIPTION_MATCHED)?;
+        let consumed =
+            own.is_some() || subscriber_listener.is_some() || participant_listener.is_some();
+        if consumed {
+            let _ = self.take_subscription_matched_status()?;
+        }
+        self.raise_communication_status(&StatusKind::SUBSCRIPTION_MATCHED, consumed)?;
+        if let Some(listener) = own {
+            listener.on_subscription_matched(self, &status);
+        }
+        if let Some(listener) = subscriber_listener {
+            listener.on_subscription_matched(self, &status);
+        }
+        if let Some(listener) = participant_listener {
+            listener.on_subscription_matched(self, &status);
         }
 
         Ok(())
@@ -1635,7 +1492,68 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         Ok(())
     }
 
+    /// The listeners to call for `status_kind`: this reader's, then the Subscriber's and the
+    /// DomainParticipant's, each only when its own mask enables the status.
+    #[allow(clippy::type_complexity)]
+    fn enabled_listeners(
+        &self,
+        status_kind: StatusKind,
+    ) -> DdsResult<(
+        Option<Arc<dyn DataReaderListener<Foo = Foo>>>,
+        Option<Arc<dyn SubscriberListener>>,
+        Option<Arc<dyn DomainParticipantListener>>,
+    )> {
+        if !self.get_listener_mask()?.contains(status_kind) {
+            return Ok((None, None, None));
+        }
+        let subscriber = self.get_subscriber()?;
+        let subscriber_listener = if subscriber.get_listener_mask()?.contains(status_kind) {
+            subscriber.get_listener()?
+        } else {
+            None
+        };
+        let participant = subscriber.get_participant()?;
+        let participant_listener = if participant.get_listener_mask()?.contains(status_kind) {
+            participant.get_listener()?
+        } else {
+            None
+        };
+        Ok((self.get_listener()?, subscriber_listener, participant_listener))
+    }
+
+    /// DDS 1.4 2.2.4.2.1: a status passed to a listener is reset before the call, so this
+    /// reader's flag ends FALSE, even if an earlier event had raised it. The parents' flags
+    /// are raised either way.
+    fn raise_communication_status(
+        &self,
+        status_kind: &StatusKind,
+        consumed: bool,
+    ) -> DdsResult<()> {
+        self.set_communication_status(status_kind, !consumed)?;
+        let subscriber = self.subscriber_arc()?;
+        subscriber.set_communication_status(status_kind, true)?;
+        subscriber.participant_arc()?.set_communication_status(status_kind, true)?;
+
+        Ok(())
+    }
+
     fn set_read_communication_status(&self, trigger_value: bool) -> DdsResult<()> {
+        if !trigger_value {
+            // A take or read clears these at every level once per call. Clearing wakes no one,
+            // so each entity clears in place without cloning its condition.
+            self.clear_communication_statuses(&[StatusKind::DATA_AVAILABLE])?;
+            let subscriber = self.subscriber_arc()?;
+            subscriber.clear_communication_statuses(&[
+                StatusKind::DATA_ON_READERS,
+                StatusKind::DATA_AVAILABLE,
+            ])?;
+            subscriber.participant_arc()?.clear_communication_statuses(&[
+                StatusKind::DATA_ON_READERS,
+                StatusKind::DATA_AVAILABLE,
+            ])?;
+            return Ok(());
+        }
+
         // 1. DataReader StatusCondition
         self.set_communication_status(&StatusKind::DATA_AVAILABLE, trigger_value)?;
 
@@ -1707,9 +1625,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     /// Upgraded parent handle without the deep clone [`DataReaderBase::get_subscriber`] performs.
     ///
     /// Same failure mode and message -- `Error` when the parent `Weak` has expired -- but two
-    /// atomic read-modify-writes instead of ~28. Needs no drop guard, unlike the participant
-    /// equivalent: the value inside the `Arc` has `self_ref: None`, so `Drop for Subscriber`
-    /// early-returns either way.
+    /// atomic read-modify-writes instead of ~28. The value inside the `Arc` has `self_ref: None`.
     ///
     /// Only for internal call sites that never read `Subscriber::self_ref`.
     pub(crate) fn subscriber_arc(&self) -> DdsResult<Arc<Subscriber>> {
@@ -1872,7 +1788,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
     // Drain pending synthetic notifications matching the filters; clears flags.
     fn drain_pending_notifications(
         &self,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
         sample_states: &[SampleStateKind],
         view_states: &[ViewStateKind],
         instance_states: &[InstanceStateKind],
@@ -1997,9 +1913,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                     let data = self.type_support.deserialize(
                         cache_change
                             .as_ref()
-                            .ok_or(DdsError::Error(
-                                "CacheChange is not properly initialized".to_string(),
-                            ))?
+                            .ok_or_else(|| {
+                                DdsError::Error(
+                                    "CacheChange is not properly initialized".to_string(),
+                                )
+                            })?
                             .data_value(),
                         None,
                     );
@@ -2038,9 +1956,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                         info.key = Arc::from(
                             cache_change
                                 .as_ref()
-                                .ok_or(DdsError::Error(
-                                    "CacheChange is not properly initialized".to_string(),
-                                ))?
+                                .ok_or_else(|| {
+                                    DdsError::Error(
+                                        "CacheChange is not properly initialized".to_string(),
+                                    )
+                                })?
                                 .data_value(),
                         );
                     }
@@ -2080,9 +2000,11 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
                         info.key = Arc::from(
                             cache_change
                                 .as_ref()
-                                .ok_or(DdsError::Error(
-                                    "CacheChange is not properly initialized".to_string(),
-                                ))?
+                                .ok_or_else(|| {
+                                    DdsError::Error(
+                                        "CacheChange is not properly initialized".to_string(),
+                                    )
+                                })?
                                 .data_value(),
                         );
                     }
@@ -2135,8 +2057,7 @@ impl<Foo: 'static + Clone + Debug> DataReader<Foo> {
         full_reclaim: bool,
     ) -> DdsResult<()> {
         // Get weak reference to self (DataReader)
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let weak_self = self_ref.as_ref().map(Arc::downgrade);
+        let weak_self = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?.clone();
 
         // Get timer handler lock
         let timer_handler = TimerHandler::get_instance(self.guid.prefix());
@@ -2173,7 +2094,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         mask: StatusMask,
         subscriber: &Arc<Subscriber>,
         rtps_reader: Option<Arc<dyn RtpsReader + Send + Sync>>,
-    ) -> DdsResult<Self> {
+    ) -> DdsResult<Arc<Self>> {
         // Builtin entities must have rtps_reader, non-builtin must not
         if is_builtin != rtps_reader.is_some() {
             return Err(DdsError::PreconditionNotMet);
@@ -2206,7 +2127,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             read_conditions: Arc::new(Mutex::new(Vec::new())),
             self_ref: Arc::new(Mutex::new(None)),
             type_support: type_support.clone(),
-            instance_infos: Arc::new(Mutex::new(HashMap::new())),
+            instance_infos: Arc::new(Mutex::new(FastHashMap::default())),
             read_samples: Arc::new(Mutex::new(HashMap::new())),
             topic: topic_weak,
             content_filtered_topic: cft_weak,
@@ -2251,11 +2172,10 @@ impl<Foo: DdsType> DataReader<Foo> {
             *status_condition = StatusCondition::new(Some(weak_ref.clone()));
         }
 
-        // Without the Arc, the new() function ends and memory is freed. StatusCondition's entity field returns None.
         {
             let mut self_ref =
                 reader.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-            *self_ref = Some(reader_arc);
+            *self_ref = Some(weak_ref.clone());
         }
 
         // The callbacks are shared with the copy held in self_ref.
@@ -2279,7 +2199,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             *reader.deadline_monitor.lock().map_err(|e| DdsError::Error(e.to_string()))? =
                 Some(DeadlineMonitor::new(period, status_callback, false));
         }
-        Ok(reader)
+        Ok(reader_arc)
     }
 
     pub fn delete_readcondition<T: Into<Arc<dyn ReadConditionTrait + Send + Sync>>>(
@@ -3200,12 +3120,7 @@ impl<Foo: DdsType> DataReader<Foo> {
                 sample_rank: 0,
                 generation_rank: 0,
                 absolute_generation_rank: 0,
-                source_timestamp: (*change.source_timestamp().as_ref().ok_or_else(|| {
-                    DdsError::Error(
-                        "CacheChange's source timestamp is not properly initialized".to_string(),
-                    )
-                })?)
-                .into(),
+                source_timestamp: change.source_timestamp().unwrap_or(RtpsTime::ZERO).into(),
                 instance_handle: change.instance_handle(),
                 publication_handle: InstanceHandle::from_guid(&change.writer_guid()),
                 valid_data: has_valid_data,
@@ -3508,11 +3423,10 @@ impl<Foo: DdsType> DataReader<Foo> {
     pub(crate) fn create_change_received_callback(
         &self,
     ) -> DdsResult<Arc<dyn Fn(Arc<CacheChange>) + Send + Sync>> {
-        let self_ref = self.self_ref.as_ref().lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
-            .clone()
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
-        let weak_self = Arc::downgrade(&self_ref);
+        let weak_self =
+            self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?.clone().ok_or_else(
+                || DdsError::Error("DataReader is not properly initialized".to_string()),
+            )?;
         Ok(Arc::new(move |change| {
             if let Some(entity) = weak_self.upgrade() {
                 let _ = entity.process_incoming_change(change);
@@ -3614,7 +3528,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        cached_instance_infos: Option<&HashMap<InstanceHandle, InstanceInfo>>,
+        cached_instance_infos: Option<&FastHashMap<InstanceHandle, InstanceInfo>>,
     ) -> DdsResult<DataSample<Foo>> {
         let owned_instance_infos;
         let instance_infos = match cached_instance_infos {
@@ -3634,7 +3548,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         change: &Arc<CacheChange>,
         instance_handle: InstanceHandle,
         sample_state: SampleStateKind,
-        instance_infos: &HashMap<InstanceHandle, InstanceInfo>,
+        instance_infos: &FastHashMap<InstanceHandle, InstanceInfo>,
     ) -> DdsResult<SampleInfo> {
         let has_valid_data = match change.kind() {
             ChangeKind::Alive | ChangeKind::AliveFiltered => true,
@@ -3644,7 +3558,7 @@ impl<Foo: DdsType> DataReader<Foo> {
         };
         let info = instance_infos
             .get(&instance_handle)
-            .ok_or(DdsError::Error("Instance not found".to_string()))?;
+            .ok_or_else(|| DdsError::Error("Instance not found".to_string()))?;
         Ok(SampleInfo {
             sample_state,
             view_state: info.view_state,
@@ -3654,10 +3568,7 @@ impl<Foo: DdsType> DataReader<Foo> {
             sample_rank: 0,
             generation_rank: 0,
             absolute_generation_rank: 0,
-            source_timestamp: (*change.source_timestamp().as_ref().ok_or(DdsError::Error(
-                "CacheChange's source timestamp is not properly initialized".to_string(),
-            ))?)
-            .into(),
+            source_timestamp: change.source_timestamp().unwrap_or(RtpsTime::ZERO).into(),
             instance_handle,
             publication_handle: InstanceHandle::from_guid(&change.writer_guid()),
             valid_data: has_valid_data,
@@ -4052,11 +3963,14 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
             On failure, this operation returns a platform-defined 'nil' value.
         */
         let _operation = self.lifecycle.begin_operation()?;
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
+        let self_ref = self
+            .self_ref
+            .lock()
+            .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
-        let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref.clone();
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| DdsError::Error("DataReader is not properly initialized".to_string()))?;
+        let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref;
         let read_condition =
             ReadCondition::new(view_states, instance_states, sample_states, &self_ref);
         let read_condition_arc = Arc::new(read_condition.clone());
@@ -4083,11 +3997,14 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
             On failure, this operation returns a platform-defined 'nil' value.
         */
         let _operation = self.lifecycle.begin_operation()?;
-        let self_ref = self.self_ref.lock().map_err(|e| DdsError::Error(e.to_string()))?;
-        let self_ref = self_ref
+        let self_ref = self
+            .self_ref
+            .lock()
+            .map_err(|e| DdsError::Error(e.to_string()))?
             .as_ref()
-            .ok_or(DdsError::Error("DataReader is not properly initialized".to_string()))?;
-        let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref.clone();
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| DdsError::Error("DataReader is not properly initialized".to_string()))?;
+        let self_ref: Arc<dyn DataReaderInternal<Qos = DataReaderQos>> = self_ref;
         let query_condition = QueryCondition::new(
             view_states,
             instance_states,
@@ -4131,16 +4048,15 @@ impl<Foo: 'static + Clone + Debug> DataReaderBase for DataReader<Foo> {
         let _operation = self.lifecycle.begin_operation()?;
 
         if let Some(weak_cft) = &self.content_filtered_topic {
-            return Ok(weak_cft
-                .upgrade()
-                .ok_or(DdsError::Error("ContentFilteredTopic has been deleted".to_string()))?
-                as Arc<dyn TopicDescription>);
+            return Ok(weak_cft.upgrade().ok_or_else(|| {
+                DdsError::Error("ContentFilteredTopic has been deleted".to_string())
+            })? as Arc<dyn TopicDescription>);
         }
 
         if let Some(weak_topic) = &self.topic {
             return Ok(weak_topic
                 .upgrade()
-                .ok_or(DdsError::Error("Topic has been deleted".to_string()))?
+                .ok_or_else(|| DdsError::Error("Topic has been deleted".to_string()))?
                 as Arc<dyn TopicDescription>);
         }
 
@@ -4336,6 +4252,7 @@ impl<Foo: 'static + Clone + Debug> DataReaderInternal for DataReader<Foo> {
 pub(crate) mod tests {
     use super::*;
     use crate::dcps::topic::type_support::DdsType;
+    use crate::domain::domain_participant::DomainParticipant;
     use crate::domain::domain_participant_factory::DomainParticipantFactory;
     use crate::domain::domain_participant_listener::DomainParticipantListener;
     use crate::domain::qos::DomainParticipantQos;
@@ -4471,6 +4388,121 @@ pub(crate) mod tests {
         #[dds(key)]
         pub index: u32,
         pub message: String,
+    }
+
+    #[test]
+    fn reader_without_an_owner_is_freed() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "UnownedReaderTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let subscriber = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+
+        let subscriber_arc = subscriber.self_ref.clone().unwrap();
+        let type_support = participant.find_typesupport("TestData").unwrap();
+        let guid = participant.get_dcps_bridge().unwrap().as_ref().unwrap().next_entity_guid(
+            crate::rtps::common::entity_kind::EntityKind::USER_DEFINED_READER_WITH_KEY,
+        );
+
+        // Built without registering it in the subscriber, so no parent owns it.
+        let reader_arc = DataReader::<TestData>::new(
+            false,
+            guid,
+            type_support,
+            &topic,
+            DataReaderQos::default(),
+            None,
+            StatusMask::default(),
+            &subscriber_arc,
+            None,
+        )
+        .unwrap();
+        let reader_weak = Arc::downgrade(&reader_arc);
+        drop(reader_arc);
+
+        assert!(reader_weak.upgrade().is_none(), "Reader that no parent owns was not freed");
+
+        drop(subscriber_arc);
+        drop(subscriber);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+    }
+
+    #[test]
+    fn reader_stays_reachable_while_delete_drains_in_flight_calls() {
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<TestData>(
+                "DrainingReaderTopic",
+                "TestData",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let subscriber = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+        let reader = subscriber
+            .create_datareader::<TestData>(
+                &topic,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        // Stands in for an API call admitted before the delete starts.
+        let lifecycle = reader.lifecycle.clone();
+        let in_flight_call = lifecycle.begin_operation().unwrap();
+
+        let deleting_reader = reader.clone();
+        let deleting_subscriber = subscriber.clone();
+        let delete_thread =
+            std::thread::spawn(move || deleting_subscriber.delete_datareader(deleting_reader));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !lifecycle.is_deleted() {
+            assert!(std::time::Instant::now() < deadline, "delete never reached the drain");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let upgraded_reader = reader.self_ref.lock().unwrap().as_ref().and_then(Weak::upgrade);
+        assert!(upgraded_reader.is_some(), "Reader freed before the drain finished");
+        drop(upgraded_reader);
+
+        drop(in_flight_call);
+        delete_thread.join().unwrap().unwrap();
+
+        drop(reader);
+        drop(topic);
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
     }
 
     #[test]
@@ -7387,7 +7419,12 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let rtps_reader = reader.get_rtps_reader();
-        assert!(rtps_reader.is_err());
+        // The text is part of the contract: building it lazily must not change it.
+        assert!(
+            matches!(&rtps_reader, Err(DdsError::Error(message)) if message == "RTPS Reader is not initialized"),
+            "unexpected error: {:?}",
+            rtps_reader.err()
+        );
 
         drop(reader);
         domain_participant.delete_contained_entities().unwrap();
@@ -7873,12 +7910,13 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-        let condition = writer.get_statuscondition().unwrap().clone();
-        condition.set_enabled_statuses(StatusMask::PUBLICATION_MATCHED).unwrap();
-        let wait_set = WaitSet::new();
-        wait_set.attach_condition(condition.clone()).unwrap();
-        wait_set.wait(Duration::from_seconds(10)).expect("timed out waiting for the reader");
-        wait_set.detach_condition(condition).unwrap();
+        // The participant listener consumes PUBLICATION_MATCHED, so the writer's StatusCondition
+        // never triggers; wait for the match through the listener instead.
+        let match_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while on_publication_matched_count.load(Ordering::Acquire) == 0 {
+            assert!(std::time::Instant::now() < match_deadline, "timed out waiting for the reader");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
         writer
             .write(&HelloWorld { index: 0, message: "sample".to_string() }, InstanceHandle::NIL)
@@ -7900,6 +7938,192 @@ pub(crate) mod tests {
 
         assert!(on_publication_matched > 0, "the participant listener was never called");
         assert_eq!(on_data_available, 1, "the reader listener must receive the sample");
+    }
+
+    // DDS 1.4 2.2.4.3.1: a parent listener whose mask leaves the status out is not enabled for it,
+    // so it neither runs nor consumes the status, and the writer's StatusCondition still triggers.
+    #[test]
+    fn test_parent_listener_outside_its_mask_leaves_publication_matched_to_the_condition() {
+        let factory = DomainParticipantFactory::get_instance();
+        let on_publication_matched_count = Arc::new(AtomicUsize::new(0));
+
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                Some(Arc::new(MatchOnlyParticipantListener {
+                    on_publication_matched_count: Arc::clone(&on_publication_matched_count),
+                })),
+                StatusMask::DATA_AVAILABLE,
+            )
+            .unwrap();
+
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "ParentListenerOutsideItsMask",
+                "HelloWorldType",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let publisher = participant
+            .create_publisher(PublisherQos::default(), None, StatusMask::default())
+            .unwrap();
+        let writer = publisher
+            .create_datawriter::<HelloWorld>(
+                &topic,
+                DataWriterQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let condition = writer.get_statuscondition().unwrap().clone();
+        condition.set_enabled_statuses(StatusMask::PUBLICATION_MATCHED).unwrap();
+        let wait_set = WaitSet::new();
+        wait_set.attach_condition(condition.clone()).unwrap();
+
+        let subscriber = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+        let _reader = subscriber
+            .create_datareader::<HelloWorld>(
+                &topic,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let woken = wait_set.wait(Duration::from_seconds(10)).is_ok();
+        wait_set.detach_condition(condition).unwrap();
+        let on_publication_matched = on_publication_matched_count.load(Ordering::Acquire);
+
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+
+        assert!(woken, "the writer's StatusCondition never triggered on the match");
+        assert_eq!(on_publication_matched, 0, "a listener outside its mask must not be called");
+    }
+
+    /// Records what the reader reports from inside the listener, then keeps it busy.
+    struct InspectingReaderListener {
+        seen: std::sync::Mutex<Option<(bool, i32)>>,
+    }
+
+    impl DataReaderListener for InspectingReaderListener {
+        type Foo = HelloWorld;
+
+        fn on_subscription_matched(
+            &self,
+            reader: &DataReader<HelloWorld>,
+            _status: &SubscriptionMatchedStatus,
+        ) {
+            let flag =
+                reader.get_status_changes().unwrap().contains(StatusKind::SUBSCRIPTION_MATCHED);
+            let change = reader.get_subscription_matched_status().unwrap().current_count_change();
+            *self.seen.lock().unwrap() = Some((flag, change));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// (flag after, current_count_change after, flag/change seen inside the listener,
+    /// waiter blocked before the event woke, waiter started after the event woke)
+    type StatusRow = (bool, i32, Option<(bool, i32)>, Option<bool>, bool);
+
+    /// Delivers one SUBSCRIPTION_MATCHED event, optionally after an earlier event that no
+    /// listener consumed, and with or without a listener installed for the second one.
+    fn subscription_matched_row(flag_before: bool, with_listener: bool) -> StatusRow {
+        use crate::dcps::infrastructure::entity::UpdateStatus;
+        let factory = DomainParticipantFactory::get_instance();
+        let participant = factory
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                "SubscriptionMatchedRow",
+                "HelloWorldType",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let subscriber = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap();
+        let reader = subscriber
+            .create_datareader::<HelloWorld>(
+                &topic,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let condition = reader.get_statuscondition().unwrap();
+        condition.set_enabled_statuses(StatusKind::SUBSCRIPTION_MATCHED).unwrap();
+        let wait_set = Arc::new(WaitSet::new());
+        wait_set.attach_condition(condition).unwrap();
+        let event = || {
+            Arc::new(SubscriptionMatchedStatus {
+                total_count: 0,
+                total_count_change: 0,
+                current_count: 0,
+                current_count_change: 1,
+                last_publication_handle: InstanceHandle::default(),
+            })
+        };
+
+        if flag_before {
+            reader.update_status(StatusKind::SUBSCRIPTION_MATCHED, Some(event())).unwrap();
+        }
+        let listener = Arc::new(InspectingReaderListener { seen: std::sync::Mutex::new(None) });
+        if with_listener {
+            reader
+                .set_listener(
+                    Some(listener.clone() as Arc<dyn DataReaderListener<Foo = HelloWorld>>),
+                    StatusKind::SUBSCRIPTION_MATCHED,
+                )
+                .unwrap();
+        }
+        // A waiter can only block while the flag is FALSE.
+        let early_waiter = (!flag_before).then(|| {
+            let wait_set = wait_set.clone();
+            std::thread::spawn(move || wait_set.wait(Duration::from_millis(1000)).is_ok())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        reader.update_status(StatusKind::SUBSCRIPTION_MATCHED, Some(event())).unwrap();
+
+        let early_woke = early_waiter.map(|waiter| waiter.join().unwrap());
+        let flag_after =
+            reader.get_status_changes().unwrap().contains(StatusKind::SUBSCRIPTION_MATCHED);
+        let late_woke = wait_set.wait(Duration::from_millis(200)).is_ok();
+        let change_after = reader.get_subscription_matched_status().unwrap().current_count_change();
+        let seen = *listener.seen.lock().unwrap();
+
+        participant.delete_contained_entities().unwrap();
+        factory.delete_participant(participant).unwrap();
+        (flag_after, change_after, seen, early_woke, late_woke)
+    }
+
+    #[test]
+    fn test_subscription_matched_flag_for_each_starting_state() {
+        // No listener: the flag rises and the change accumulates.
+        assert_eq!(subscription_matched_row(false, false), (true, 1, None, Some(true), true));
+        assert_eq!(subscription_matched_row(true, false), (true, 2, None, None, true));
+        // DDS 1.4 2.2.4.2.1: the listener sees the status already reset, and the flag ends
+        // FALSE even when an earlier unconsumed event had raised it.
+        assert_eq!(
+            subscription_matched_row(false, true),
+            (false, 0, Some((false, 0)), Some(false), false)
+        );
+        assert_eq!(subscription_matched_row(true, true), (false, 0, Some((false, 0)), None, false));
     }
 
     #[test]
@@ -7974,7 +8198,7 @@ pub(crate) mod tests {
                 },
             );
 
-            change
+            Arc::new(change)
         };
 
         // A set of three members on one instance exceeds the depth of 2. The sample after it
@@ -8001,5 +8225,110 @@ pub(crate) mod tests {
 
         participant.delete_contained_entities().unwrap();
         factory.delete_participant(participant).unwrap();
+    }
+
+    fn reader_holding_one_sample_without_a_source_timestamp(
+        topic_name: &str,
+    ) -> (DomainParticipant, DataReader<HelloWorld>) {
+        let participant = DomainParticipantFactory::get_instance()
+            .create_participant(
+                unique_domain_id(),
+                DomainParticipantQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let topic = participant
+            .create_topic::<HelloWorld>(
+                topic_name,
+                "HelloWorldType",
+                TopicQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+        let reader = participant
+            .create_subscriber(SubscriberQos::default(), None, StatusMask::default())
+            .unwrap()
+            .create_datareader::<HelloWorld>(
+                &topic,
+                DataReaderQos::default(),
+                None,
+                StatusMask::default(),
+            )
+            .unwrap();
+
+        let writer_guid = Guid::new(
+            [1; 12],
+            crate::rtps::common::entity_id::EntityId::new(
+                [0, 0, 2],
+                crate::rtps::common::entity_kind::EntityKind::USER_DEFINED_WRITER_NO_KEY,
+            ),
+        );
+        let change = Arc::new(CacheChange::new(
+            ChangeKind::Alive,
+            writer_guid,
+            InstanceHandle::NIL,
+            SequenceNumber::from_i64(1),
+            vec![0, 1, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, b'h', b'i', 0, 0],
+            None,
+        ));
+        let rtps_reader = reader.get_rtps_reader().unwrap();
+        let stored = rtps_reader
+            .reader_cache()
+            .lock()
+            .unwrap()
+            .commit_changes_to_datareader_cache(vec![(change, true)])
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        drop(rtps_reader);
+
+        (participant, reader)
+    }
+
+    #[test]
+    fn typed_read_and_take_return_a_sample_without_a_source_timestamp() {
+        let (participant, reader) =
+            reader_holding_one_sample_without_a_source_timestamp("TypedAbsentSourceTimestamp");
+        let sample_states = [SampleStateKind::ANY_SAMPLE_STATE];
+        let view_states = [ViewStateKind::ANY_VIEW_STATE];
+        let instance_states = [InstanceStateKind::ANY_INSTANCE_STATE];
+
+        let read = reader.read(1, &sample_states, &view_states, &instance_states).map(|samples| {
+            (samples[0].data().unwrap().index, samples[0].sample_info().source_timestamp)
+        });
+        let taken = reader.take(1, &sample_states, &view_states, &instance_states).map(|samples| {
+            (samples[0].data().unwrap().index, samples[0].sample_info().source_timestamp)
+        });
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+
+        let expected = (7, Time { sec: 0, nanosec: 0 });
+        assert_eq!(read.expect("read must return the sample"), expected);
+        assert_eq!(taken.expect("take must return the sample"), expected);
+    }
+
+    #[test]
+    fn serialized_read_and_take_return_a_sample_without_a_source_timestamp() {
+        let (participant, reader) =
+            reader_holding_one_sample_without_a_source_timestamp("SerializedAbsentSourceTimestamp");
+        let sample_states = [SampleStateKind::ANY_SAMPLE_STATE];
+        let view_states = [ViewStateKind::ANY_VIEW_STATE];
+        let instance_states = [InstanceStateKind::ANY_INSTANCE_STATE];
+
+        let read = reader
+            .read_serialized(1, &sample_states, &view_states, &instance_states)
+            .map(|samples| (samples.len(), samples[0].1.source_timestamp));
+        let taken = reader
+            .take_serialized(1, &sample_states, &view_states, &instance_states)
+            .map(|samples| (samples.len(), samples[0].1.source_timestamp));
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+
+        let expected = (1, Time { sec: 0, nanosec: 0 });
+        assert_eq!(read.expect("read_serialized must return the sample"), expected);
+        assert_eq!(taken.expect("take_serialized must return the sample"), expected);
     }
 }

@@ -2,6 +2,7 @@
 
 use super::ast::*;
 use super::lexer::{SpannedToken, Token};
+use crate::comments::parse_marker;
 
 #[derive(Debug)]
 pub struct ParseError {
@@ -19,11 +20,29 @@ impl std::fmt::Display for ParseError {
 pub struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
+    preserve_comments: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<SpannedToken>) -> Self {
-        Self { tokens, pos: 0 }
+        Self { tokens, pos: 0, preserve_comments: false }
+    }
+
+    pub fn with_options(tokens: Vec<SpannedToken>, opts: &super::ParseOptions) -> Self {
+        Self { tokens, pos: 0, preserve_comments: opts.preserve_comments }
+    }
+
+    /// The current token's leading marker lines when preserving, else empty.
+    fn leading_comments(&self) -> Vec<String> {
+        if !self.preserve_comments {
+            return Vec::new();
+        }
+        self.current()
+            .leading_comments
+            .iter()
+            .filter(|line| !matches!(parse_marker(line), Ok(None)))
+            .cloned()
+            .collect()
     }
 
     pub fn parse(&mut self) -> Result<Vec<Definition>, ParseError> {
@@ -259,15 +278,14 @@ impl Parser {
     // ---- Parsing ----
 
     fn parse_definition(&mut self) -> Result<Definition, ParseError> {
-        // Collect annotations
-        let annotations = self.parse_annotations()?;
+        let (annotations, comments) = self.parse_annotations_with_comments()?;
 
         match self.peek() {
             Token::Module => {
                 // Annotations (e.g. @verbatim) on modules are accepted and ignored.
                 Ok(Definition::Module(self.parse_module()?))
             }
-            Token::Struct => Ok(Definition::Struct(self.parse_struct(annotations)?)),
+            Token::Struct => Ok(Definition::Struct(self.parse_struct(annotations, comments)?)),
             Token::Enum => Ok(Definition::Enum(self.parse_enum(annotations)?)),
             Token::Typedef => {
                 // Annotations on typedefs are accepted and ignored.
@@ -294,6 +312,20 @@ impl Parser {
                 })
             }
         }
+    }
+
+    /// Annotations plus the marker lines leading them, sitting between them and following them.
+    fn parse_annotations_with_comments(
+        &mut self,
+    ) -> Result<(Vec<Annotation>, Vec<String>), ParseError> {
+        let mut comments = self.leading_comments();
+        let mut annotations = Vec::new();
+        while matches!(self.peek(), Token::At) {
+            self.advance();
+            annotations.push(self.parse_annotation()?);
+            comments.extend(self.leading_comments());
+        }
+        Ok((annotations, comments))
     }
 
     fn parse_annotations(&mut self) -> Result<Vec<Annotation>, ParseError> {
@@ -418,7 +450,11 @@ impl Parser {
         Ok(ModuleDef { name, definitions })
     }
 
-    fn parse_struct(&mut self, annotations: Vec<Annotation>) -> Result<StructDef, ParseError> {
+    fn parse_struct(
+        &mut self,
+        annotations: Vec<Annotation>,
+        comments: Vec<String>,
+    ) -> Result<StructDef, ParseError> {
         self.expect(&Token::Struct)?;
         let name = self.expect_ident()?;
 
@@ -447,16 +483,16 @@ impl Parser {
         self.expect(&Token::RightBrace)?;
         self.eat_semicolons();
 
-        Ok(StructDef { name, base_type, members, annotations })
+        Ok(StructDef { name, base_type, members, annotations, comments })
     }
 
     fn parse_struct_member(&mut self) -> Result<StructMember, ParseError> {
-        let annotations = self.parse_annotations()?;
+        let (annotations, comments) = self.parse_annotations_with_comments()?;
         let type_spec = self.parse_type_spec()?;
         let (name, type_spec) = self.parse_declarator(type_spec)?;
         self.expect(&Token::Semicolon)?;
 
-        Ok(StructMember { name, type_spec, annotations })
+        Ok(StructMember { name, type_spec, annotations, comments })
     }
 
     fn parse_enum(&mut self, annotations: Vec<Annotation>) -> Result<EnumDef, ParseError> {

@@ -149,7 +149,7 @@ impl DeadlineMonitor {
         is_writer: bool,
     ) -> JoinHandle<()> {
         thread::Builder::new()
-            .name("deadline_monitor".to_string())
+            .name("int2-deadline".to_string())
             .spawn(move || {
             debug!(
                 "[DeadlineMonitor Thread] Started - period: {:?}, mode: {}",

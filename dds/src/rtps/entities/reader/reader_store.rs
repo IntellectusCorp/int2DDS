@@ -1,3 +1,4 @@
+use crate::utils::hash::FastDashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -39,13 +40,13 @@ impl Drop for ReaderCallbackLease {
 // Dual-indexed reader storage for O(1) lookup by both EntityId and topic name.
 // Reads far outnumber writes, so we maintain two maps to avoid DashMap iteration overhead
 pub(crate) struct ReaderStore {
-    by_id: DashMap<EntityId, Arc<dyn Reader + Send + Sync>>,
+    by_id: FastDashMap<EntityId, Arc<dyn Reader + Send + Sync>>,
     by_topic: DashMap<String, Vec<Arc<dyn Reader + Send + Sync>>>, // SEDP matching requires topic-based lookup
 }
 
 impl ReaderStore {
     pub(crate) fn new() -> Self {
-        Self { by_id: DashMap::new(), by_topic: DashMap::new() }
+        Self { by_id: FastDashMap::default(), by_topic: DashMap::new() }
     }
 
     // Add a reader to the store, indexed by both EntityId and topic name

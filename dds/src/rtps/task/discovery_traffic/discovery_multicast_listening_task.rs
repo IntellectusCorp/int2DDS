@@ -7,6 +7,7 @@ use crate::rtps::entities::participant::Participant;
 use crate::rtps::logic::message_processor::participant_message_processor::ParticipantMessageProcessor as _;
 use crate::rtps::logic::spdp_logic::SpdpLogic;
 use crate::rtps::messages::message_receiver::MessageReceiver;
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::MessageSource;
 use crate::rtps::transport::socket::MAX_EVENTS;
 use crate::rtps::transport::tokens::ListenerToken;
@@ -22,7 +23,7 @@ pub(crate) struct DiscoveryMulticastListeningTask {
     guid_prefix: GuidPrefix,
     domain_id: DomainId,
     spdp_logic: Arc<Option<SpdpLogic>>,
-    shutdown_waker: Arc<OnceLock<Arc<Waker>>>,
+    shutdown_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
 }
 
 impl DiscoveryMulticastListeningTask {
@@ -33,7 +34,7 @@ impl DiscoveryMulticastListeningTask {
         Self { guid_prefix, domain_id, spdp_logic, shutdown_waker: Arc::new(OnceLock::new()) }
     }
 
-    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<Waker>>>) {
+    pub(crate) fn set_shutdown_waker(&mut self, handle: Arc<OnceLock<Arc<dyn LoopWaker>>>) {
         self.shutdown_waker = handle;
     }
 
@@ -43,8 +44,13 @@ impl DiscoveryMulticastListeningTask {
             MessageSource::Shm { .. } => {
                 unreachable!("Shm is only used by user-data unicast")
             }
-            MessageSource::Stream { .. } => {
-                unreachable!("Stream is handled by the stream unicast listening task")
+            MessageSource::Tcp { .. } => {
+                unreachable!("TCP is handled by the stream unicast listening task")
+            }
+            MessageSource::Loop(..) => {
+                unreachable!(
+                    "a transport-owned loop is handled by the stream unicast listening task"
+                )
             }
         }
     }
@@ -130,7 +136,7 @@ impl DiscoveryMulticastListeningTask {
         // participant announcement and not a parse error.
         let carries_spdp_data = message_receiver.parse_submessages().into_iter().any(|submessage| {
             matches!(submessage,
-                crate::rtps::messages::message_receiver::TypedSubmessage::Data(_, data)
+                crate::rtps::messages::message_receiver::TypedSubmessage::Data(_, data, _)
                     if data.writer_id == crate::rtps::common::entity_id::EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
         });
         if !carries_spdp_data {

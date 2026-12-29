@@ -14,6 +14,7 @@ use std::{
 use log::{debug, error, warn};
 use speedy::{Endianness, Writable};
 
+use crate::rtps::transport::plugin::LoopWaker;
 use crate::{
     common::{
         builtin::topic::{
@@ -37,18 +38,19 @@ use crate::{
             count_filter::should_accept_count,
             entity_id::EntityId,
             guid::{Guid, GuidPrefix},
-            locator::{
-                same_host_locators, Locator, LOCATOR_KIND_SHM, LOCATOR_KIND_TCP_V4,
-                LOCATOR_KIND_TCP_V6, LOCATOR_KIND_UDP_V4, LOCATOR_KIND_UDP_V6,
-            },
+            locator::{observed_quic_locators, observed_tcp_locators, same_host_locators, Locator},
             parameters::ParameterList,
             rtps_error_code::{RtpsError, RtpsErrorCode, RtpsResult},
             sequence::SequenceNumber,
+            time::RtpsTime,
             types::ChangeKind,
         },
         entities::{
             entity::Entity,
-            history::{cache_change::CacheChange, history_cache::HistoryCache},
+            history::{
+                cache_change::CacheChange, cache_change_pool::acquired_mut,
+                history_cache::HistoryCache,
+            },
             participant::Participant,
             qos::{check_qos_compatibility, check_qos_compatibility_with_policy_id},
             reader::{Reader, RemoteWriterInfo, StatefulReader, StatelessReader, WriterProxy},
@@ -141,8 +143,8 @@ pub(crate) struct SedpLogic {
     transport: Arc<dyn TransportPlugin>,
     multicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     unicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
-    multicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
-    unicast_listening_waker: Arc<std::sync::OnceLock<Arc<mio::Waker>>>,
+    multicast_listening_waker: Arc<std::sync::OnceLock<Arc<dyn LoopWaker>>>,
+    unicast_listening_waker: Arc<std::sync::OnceLock<Arc<dyn LoopWaker>>>,
     timer_handler: Arc<Mutex<TimerHandler>>,
     pub(crate) type_lookup_pending:
         Arc<Mutex<HashMap<SampleIdentity, (GuidPrefix, TypeIdentifier)>>>,
@@ -589,12 +591,12 @@ impl SedpLogic {
 
             let mc_guid = participant_guid;
             let multicast_handle = thread::Builder::new()
-                .name("discovery_traffic_multicast_listening".to_string())
+                .name("int2-rx-disc-mc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "discovery_traffic_multicast_listening",
+                            "int2-rx-disc-mc",
                             mc_guid.prefix(),
                         );
                     }
@@ -621,12 +623,12 @@ impl SedpLogic {
 
             let stream_guid = participant_guid;
             let stream_handle = thread::Builder::new()
-                .name("stream_unicast_listening".to_string())
+                .name("int2-rx-stream".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "stream_unicast_listening",
+                            "int2-rx-stream",
                             stream_guid.prefix(),
                         );
                     }
@@ -651,12 +653,12 @@ impl SedpLogic {
 
             let unicast_guid = participant_guid;
             let unicast_handle = thread::Builder::new()
-                .name("discovery_traffic_unicast_listening".to_string())
+                .name("int2-rx-disc-uc".to_string())
                 .spawn(move || {
                     {
                         use crate::rtps::task::thread_monitor::ThreadMonitor;
                         ThreadMonitor::register_current_thread_name_with_guid_prefix(
-                            "discovery_traffic_unicast_listening",
+                            "int2-rx-disc-uc",
                             unicast_guid.prefix(),
                         );
                     }
@@ -1311,12 +1313,7 @@ impl SedpLogic {
             subscription_builtin_topic_data.endpoint_guid().prefix(),
         );
         for locator in unicast_locator_list {
-            if !(locator.kind() == LOCATOR_KIND_UDP_V4
-                || locator.kind() == LOCATOR_KIND_UDP_V6
-                || locator.kind() == LOCATOR_KIND_TCP_V4
-                || locator.kind() == LOCATOR_KIND_TCP_V6
-                || locator.kind() == LOCATOR_KIND_SHM)
-            {
+            if !locator.is_routable_kind() {
                 continue;
             }
             attempted_locators += 1;
@@ -1338,12 +1335,7 @@ impl SedpLogic {
             // if !writer.multicast_locator_list().contains(&locator) {
             //     writer.add_multicast_locator(locator.clone());
             // }
-            if !(locator.kind() == LOCATOR_KIND_UDP_V4
-                || locator.kind() == LOCATOR_KIND_UDP_V6
-                || locator.kind() == LOCATOR_KIND_TCP_V4
-                || locator.kind() == LOCATOR_KIND_TCP_V6
-                || locator.kind() == LOCATOR_KIND_SHM)
-            {
+            if !locator.is_routable_kind() {
                 continue;
             }
 
@@ -1380,7 +1372,9 @@ impl SedpLogic {
     /// A SEDP announcement carries one locator per interface exactly as SPDP
     /// does, and no source address reaches this path. It does not have to:
     /// co-location was proven once from the participant's own announcement and
-    /// holds for every endpoint behind it.
+    /// holds for every endpoint behind it. The QUIC source seen from the
+    /// participant stands in the same way for a peer without a QUIC listener,
+    /// and the transport routes the locators of a peer the Bridge introduced.
     fn endpoint_unicast_locators(
         &self,
         announced: Vec<Locator>,
@@ -1389,18 +1383,31 @@ impl SedpLogic {
         let Ok(participant) = self.get_upgraded_participant() else {
             return announced;
         };
-        let same_host = participant.remote_is_same_host(remote_prefix, None);
-        if !same_host || crate::common::env::get_disable_same_host_loopback() {
-            return announced;
-        }
+        let same_host = participant.remote_is_same_host(remote_prefix, None)
+            && !crate::common::env::get_disable_same_host_loopback();
 
-        let redirected = same_host_locators(&announced, participant.same_host_ipv4_destination());
-        debug!(
-            "Redirected same-host endpoint locators of {} to [{}]",
-            Guid::guid_prefix_to_string(&remote_prefix),
-            redirected.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")
-        );
-        redirected
+        let locators = if same_host {
+            let redirected =
+                same_host_locators(&announced, participant.same_host_ipv4_destination());
+            debug!(
+                "Redirected same-host endpoint locators of {} to [{}]",
+                Guid::guid_prefix_to_string(&remote_prefix),
+                redirected.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(", ")
+            );
+            redirected
+        } else {
+            announced
+        };
+
+        let observed = match participant.quic_source(remote_prefix) {
+            Some(source) => observed_quic_locators(remote_prefix, &locators, source),
+            None => locators,
+        };
+        let observed = match participant.tcp_source(remote_prefix) {
+            Some(source) => observed_tcp_locators(remote_prefix, &observed, source),
+            None => observed,
+        };
+        participant.routed_locators(remote_prefix, observed)
     }
 
     fn handle_empty_locator_lists(
@@ -1597,15 +1604,17 @@ impl SedpLogic {
                 return Err(e);
             }
 
-            if !reader
-                .matched_writer_lookup(endpoint_guid)
+            let is_unchanged = reader
+                .with_matched_writer(endpoint_guid, |proxy| {
+                    proxy
+                        .publication_builtin_topic_data()
+                        .changeable_qos_equals(&publication_builtin_topic_data)
+                })
                 .ok_or(RtpsError::new(
                     RtpsErrorCode::MatchedEntityNotFound,
                     "There is no writer locator for reader",
-                ))?
-                .publication_builtin_topic_data()
-                .changeable_qos_equals(&publication_builtin_topic_data)
-            {
+                ))?;
+            if !is_unchanged {
                 // Still compatible with changed QoS - update builtin_topic_data
                 debug!(
                     "Syncing publication_builtin_topic_data for compatible remote writer {}",
@@ -1958,7 +1967,7 @@ impl SedpLogic {
                 Ok(writer_cache) => (
                     writer_cache.get_seq_num_min().unwrap_or(last_change_sn + 1),
                     writer_cache.get_seq_num_max().unwrap_or(last_change_sn),
-                    writer.heartbeat_count(),
+                    writer.next_heartbeat_count(),
                     writer_cache.get_seq_num_max().is_some(),
                 ),
                 Err(e) => {
@@ -2039,8 +2048,8 @@ impl SedpLogic {
             match buffer {
                 Ok(buffer) => {
                     for locator in reader_proxy.unicast_locator_list() {
-                        // SEDP heartbeat is a UDP/TCP-only path
-                        if !locator.is_udp() && !locator.is_tcp() {
+                        // The SEDP heartbeat never rides the shared-memory path.
+                        if !locator.is_routable_kind() || locator.is_shm() {
                             continue;
                         }
                         if !self.transport.can_handle(locator) {
@@ -2055,7 +2064,6 @@ impl SedpLogic {
                             }
                         }
                     }
-                    writer.increase_heartbeat_count();
                 }
                 Err(e) => {
                     warn!("Failed to create SEDP heartbeat message: {:?}", e);
@@ -2837,6 +2845,7 @@ impl UnicastMessageProcessor for SedpLogic {
         rtps_header: &Header,
         submessage_header: &SubmessageHeader,
         data: &Data,
+        source_timestamp: Option<RtpsTime>,
         message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
@@ -2885,19 +2894,29 @@ impl UnicastMessageProcessor for SedpLogic {
                 let reader = builtin_endpoint_pair.reader();
                 if let Ok(mut cache_guard) = reader.reader_cache().lock() {
                     let mut cache_change = cache_guard.acquire_change();
-                    cache_change.reset(
+                    // SAFETY: just acquired from the pool above and not cloned since.
+                    let change_mut = unsafe { acquired_mut(&mut cache_change) };
+                    change_mut.reset(
                         change_kind,
                         writer_guid,
                         instance_handle,
                         data.writer_sn,
-                        message_receiver.get_source_timestamp(),
+                        source_timestamp,
                     );
-                    cache_change.set_owned_payload(payload.as_ref().to_vec());
+                    change_mut.set_owned_payload(payload.as_ref().to_vec());
                     let _ = cache_guard.add_change(cache_change, false);
                 }
             };
 
-            let outcome = if data.writer_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER {
+            let foreign_key = inline_qos_params
+                .as_ref()
+                .and_then(|qos| qos.get_key_hash())
+                .map(|key_hash| InstanceHandle::to_guid(&key_hash))
+                .filter(|guid| !message_receiver.sender_owns(*guid));
+
+            let outcome = if let Some(foreign_key) = foreign_key {
+                Err(message_receiver.unauthenticated(foreign_key.prefix()))
+            } else if data.writer_id == EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER {
                 let is_termination = inline_qos_params
                     .as_ref()
                     .and_then(|qos| qos.get_status_info())
@@ -2946,6 +2965,9 @@ impl UnicastMessageProcessor for SedpLogic {
                             &writer_data.publication_builtin_topic_data.topic_name(),
                             "DiscoveredWriterData",
                         )?;
+                        if !message_receiver.sender_owns(endpoint_guid) {
+                            return Err(message_receiver.unauthenticated(endpoint_guid.prefix()));
+                        }
 
                         if participant.is_publication_ignored(endpoint_guid) {
                             debug!("SEDP Logic: discarding ignored publication {}", endpoint_guid);
@@ -3015,6 +3037,9 @@ impl UnicastMessageProcessor for SedpLogic {
                             &reader_data.subscription_builtin_topic_data.topic_name(),
                             "DiscoveredReaderData",
                         )?;
+                        if !message_receiver.sender_owns(endpoint_guid) {
+                            return Err(message_receiver.unauthenticated(endpoint_guid.prefix()));
+                        }
 
                         if participant.is_subscription_ignored(endpoint_guid) {
                             debug!("SEDP Logic: discarding ignored subscription {}", endpoint_guid);
@@ -3045,7 +3070,10 @@ impl UnicastMessageProcessor for SedpLogic {
             // The bytes arrived, so the sample is received (RTPS 8.4.12); re-requesting them
             // cannot make an endpoint of them. Returning would drop the submessages behind it.
             if let Err(e) = outcome {
-                if e.code == RtpsErrorCode::DeserializationError {
+                if matches!(
+                    e.code,
+                    RtpsErrorCode::DeserializationError | RtpsErrorCode::UnauthenticatedSource
+                ) {
                     warn!("[SEDP] discarding an unusable announcement from {}: {}", writer_guid, e);
                 } else {
                     return Err(e);
@@ -3074,14 +3102,21 @@ impl UnicastMessageProcessor for SedpLogic {
                 .and_then(|qos| qos.get_status_info())
                 .is_some_and(|status| status.disposed() || status.unregistered());
 
-            if is_termination {
-                let terminated_participant_guid =
-                    inline_qos_params.as_ref().and_then(|qos| qos.get_key_hash()).unwrap_or_else(
-                        || InstanceHandle::from_guid(&participant_proxy_data.participant_guid()),
-                    );
+            let named_guid = if is_termination {
+                inline_qos_params
+                    .as_ref()
+                    .and_then(|qos| qos.get_key_hash())
+                    .map(|key_hash| key_hash.to_guid())
+                    .unwrap_or_else(|| participant_proxy_data.participant_guid())
+            } else {
+                participant_proxy_data.participant_guid()
+            };
+            if !message_receiver.sender_owns(named_guid) {
+                return Err(message_receiver.unauthenticated(named_guid.prefix()));
+            }
 
-                let _ = participant
-                    .unmatch_with_remote_participant(&terminated_participant_guid.to_guid());
+            if is_termination {
+                let _ = participant.unmatch_with_remote_participant(&named_guid);
             } else {
                 return self.handle_discovered_participant_data(
                     participant_proxy_data.clone(),
@@ -3379,8 +3414,31 @@ impl UnicastMessageProcessor for SedpLogic {
             let cache_guard = writer_cache.lock().unwrap();
             for seq_num in missing_sequence_numbers {
                 match cache_guard.get_change(seq_num) {
+                    // Directed at another reader (TypeLookup): irrelevant to this one.
+                    Some(change)
+                        if change.directed_to().is_some_and(|t| t != remote_reader_guid) =>
+                    {
+                        gap_sns.push(seq_num)
+                    }
                     Some(change) => missing_changes.push(change),
                     None => gap_sns.push(seq_num),
+                }
+            }
+
+            // A full window may be all other readers' TypeLookup samples, with this reader's
+            // past it; answer the directed run beyond the window too, or each further 256
+            // sequence numbers costs a heartbeat round.
+            let state = &acknack.reader_sn_state;
+            if state.num_bits() == 256 {
+                let mut cursor = SequenceNumber::from_i64(state.bitmap_base().to_i64() + 255);
+                while let Some(change) = cache_guard.next_change_after(cursor) {
+                    let Some(target) = change.directed_to() else { break };
+                    cursor = change.sequence_number();
+                    if target == remote_reader_guid {
+                        missing_changes.push(change);
+                    } else {
+                        gap_sns.push(cursor);
+                    }
                 }
             }
         }
@@ -3770,6 +3828,7 @@ mod tests {
             &rtps_header,
             &submessage_header,
             &data,
+            None,
             &message_receiver,
         );
 
@@ -3860,6 +3919,371 @@ mod tests {
             data_submessage_count, 3,
             "each announcement already in the history has to be sent to the new peer"
         );
+    }
+
+    /// The reply writer NACKed by the reader behind `[9; 12]` for a reply directed at that reader
+    /// (`directed_at_nacker`) or at another matched reader. Returns the reply DATA and GAP
+    /// submessages the NACK drew.
+    fn nack_a_type_lookup_reply(directed_at_nacker: bool) -> (usize, usize) {
+        let outcome = nack_type_lookup_replies(&[directed_at_nacker], 1);
+        (outcome.data_sns.len(), outcome.gap_submessages)
+    }
+
+    struct NackOutcome {
+        data_sns: Vec<i64>,
+        gap_submessages: usize,
+        gapped: std::collections::BTreeSet<i64>,
+    }
+
+    /// Replies 1..=n, the i-th directed at the NACKing reader `[9; 12]` when `for_nacker[i]`,
+    /// otherwise at another matched reader; the NACK names the first `nacked` of them.
+    fn nack_type_lookup_replies(for_nacker: &[bool], nacked: usize) -> NackOutcome {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport = Arc::new(CountingTransport::default());
+        let buffers = transport.buffers.clone();
+        let mut sedp_logic = SedpLogic::new(participant.clone(), transport);
+
+        let remote_prefix = [9u8; 12];
+        let mut remote = SPDPDiscoveredParticipantData::new(
+            0,
+            remote_prefix,
+            Participant::init_builtin_endpoints(),
+        );
+        remote.add_metatraffic_unicast_locator(Locator::from_ip_v4_addr_and_port(
+            &Ipv4Addr::new(127, 0, 0, 1),
+            7410,
+        ));
+        participant.add_remote_participant_proxy_data(remote);
+        let writer = participant.type_lookup_reply_writer();
+        writer.matched_reader_add(ReaderProxy::new(
+            Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REPLY_READER),
+            EntityId::UNKNOWN,
+            vec![Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(127, 0, 0, 1), 7410)],
+            Vec::new(),
+            SequenceNumber::new(0, 0),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            SubscriptionBuiltinTopicData::builtin_reliable(),
+            SequenceNumber::new(0, 0),
+        ));
+        // The reader the reply is for, matched like the one that NACKs it.
+        let requester = Guid::new([8u8; 12], EntityId::TYPE_LOOKUP_REPLY_READER);
+        writer.matched_reader_add(ReaderProxy::new(
+            requester,
+            EntityId::UNKNOWN,
+            vec![Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(127, 0, 0, 2), 7410)],
+            Vec::new(),
+            SequenceNumber::new(0, 0),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            SubscriptionBuiltinTopicData::builtin_reliable(),
+            SequenceNumber::new(0, 0),
+        ));
+        let mut sns = Vec::with_capacity(for_nacker.len());
+        for &at_nacker in for_nacker {
+            let mut change =
+                writer.new_change(ChangeKind::Alive, vec![0u8; 8], InstanceHandle::NIL, None);
+            change.set_directed_to(Some(if at_nacker {
+                Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REPLY_READER)
+            } else {
+                requester
+            }));
+            sns.push(change.sequence_number());
+            writer
+                .writer_cache()
+                .lock()
+                .unwrap()
+                .add_change_builtin(Arc::new(change), writer.as_ref())
+                .unwrap();
+        }
+        buffers.lock().unwrap().clear();
+
+        let mut flag = SubmessageHeaderFlag::new();
+        flag.add_flag(SubmessageFlagType::EndiannessFlag, SubmessageId::ACKNACK);
+        let acknack = AckNack::new(
+            EntityId::TYPE_LOOKUP_REPLY_READER,
+            EntityId::TYPE_LOOKUP_REPLY_WRITER,
+            SequenceNumberSet::from_vec(sns[0], sns[..nacked].to_vec()),
+            1,
+        );
+        sedp_logic
+            .handle_acknack_message(
+                &Header::new(remote_prefix),
+                &SubmessageHeader::new(SubmessageId::ACKNACK, flag.flag, 0),
+                &acknack,
+            )
+            .expect("the acknack is accepted");
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut outcome = NackOutcome {
+            data_sns: Vec::new(),
+            gap_submessages: 0,
+            gapped: std::collections::BTreeSet::new(),
+        };
+        for buffer in buffers.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(remote_prefix, &addr);
+            receiver.init(&bytes::Bytes::copy_from_slice(buffer)).expect("parse datagram");
+            for submessage in receiver.parse_submessages() {
+                match submessage {
+                    TypedSubmessage::Data(_, d, _)
+                        if d.writer_id == EntityId::TYPE_LOOKUP_REPLY_WRITER =>
+                    {
+                        outcome.data_sns.push(d.writer_sn.to_i64())
+                    }
+                    TypedSubmessage::Gap(_, g) => {
+                        outcome.gap_submessages += 1;
+                        outcome
+                            .gapped
+                            .extend(g.gap_start.to_i64()..g.gap_list.bitmap_base().to_i64());
+                        outcome
+                            .gapped
+                            .extend(g.gap_list.extract_numbers().iter().map(|s| s.to_i64()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        outcome
+    }
+
+    /// A NACK fills its 256-bit window with other readers' replies, so the nacker's own reply
+    /// lies past it; answering the window alone would take a heartbeat round per 256 sequence
+    /// numbers. The run past the window is GAPped and the nacker's reply sent in the same answer.
+    #[test]
+    fn a_full_nack_window_of_other_readers_replies_also_answers_past_the_window() {
+        let mut for_nacker = vec![false; 300];
+        for_nacker[299] = true;
+        let outcome = nack_type_lookup_replies(&for_nacker, 256);
+        assert_eq!(outcome.data_sns, vec![300], "the nacker's reply past the window was not sent");
+        assert_eq!(
+            outcome.gapped,
+            (1..=299).collect(),
+            "other readers' replies were not all GAPped in one answer"
+        );
+    }
+
+    /// A TypeLookup reply is its requester's alone; another reader that NACKs it (it saw the
+    /// sequence number in a heartbeat) is told GAP, not sent the reply.
+    #[test]
+    fn a_nack_for_a_type_lookup_reply_meant_for_another_reader_is_answered_with_gap() {
+        assert_eq!(
+            nack_a_type_lookup_reply(false),
+            (0, 1),
+            "another requester's reply was resent instead of GAPped"
+        );
+    }
+
+    /// The requester itself NACKing its reply must get the reply again, not a GAP.
+    #[test]
+    fn a_nack_from_its_requester_resends_a_type_lookup_reply() {
+        assert_eq!(nack_a_type_lookup_reply(true), (1, 0), "the requester was not sent its reply");
+    }
+
+    /// TypeLookup writers have no heartbeat of their own; the per-remote SEDP pass is what
+    /// repairs a lost request, so it must reach a remote that has not acked and stop once it has.
+    #[test]
+    fn the_periodic_pass_heartbeats_a_type_lookup_writer_until_its_target_acks() {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport = Arc::new(CountingTransport::default());
+        let buffers = transport.buffers.clone();
+        let sedp_logic = SedpLogic::new(participant.clone(), transport);
+
+        let remote_prefix = [9u8; 12];
+        let locator = Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(127, 0, 0, 1), 7410);
+        let mut remote = SPDPDiscoveredParticipantData::new(
+            0,
+            remote_prefix,
+            Participant::init_builtin_endpoints(),
+        );
+        remote.add_metatraffic_unicast_locator(locator.clone());
+        participant.add_remote_participant_proxy_data(remote);
+        let target = Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REQUEST_READER);
+        let writer = participant.type_lookup_request_writer();
+        writer.matched_reader_add(ReaderProxy::new(
+            target,
+            EntityId::UNKNOWN,
+            vec![locator],
+            Vec::new(),
+            SequenceNumber::new(0, 0),
+            SequenceNumber::new(0, 0),
+            false,
+            true,
+            SubscriptionBuiltinTopicData::builtin_reliable(),
+            SequenceNumber::new(0, 0),
+        ));
+        let mut change =
+            writer.new_change(ChangeKind::Alive, vec![0u8; 8], InstanceHandle::NIL, None);
+        change.set_directed_to(Some(target));
+        let sn = change.sequence_number();
+        writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .add_change_builtin(Arc::new(change), writer.as_ref())
+            .unwrap();
+
+        let heartbeats = |sedp_logic: &SedpLogic| {
+            buffers.lock().unwrap().clear();
+            sedp_logic
+                .send_sedp_periodic_heartbeat_message(
+                    None,
+                    BUILTIN_SEDP_HB_PERIOD,
+                    Arc::new(remote_prefix),
+                    EntityId::TYPE_LOOKUP_REQUEST_WRITER,
+                )
+                .expect("the periodic pass runs");
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+            buffers
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|buffer| {
+                    let mut receiver = MessageReceiver::new(remote_prefix, &addr);
+                    receiver.init(&bytes::Bytes::copy_from_slice(buffer)).expect("parse datagram");
+                    receiver
+                        .parse_submessages()
+                        .iter()
+                        .filter(|submessage| {
+                            matches!(submessage, TypedSubmessage::Heartbeat(_, hb)
+                                if hb.writer_id == EntityId::TYPE_LOOKUP_REQUEST_WRITER)
+                        })
+                        .count()
+                })
+                .sum::<usize>()
+        };
+
+        assert_eq!(heartbeats(&sedp_logic), 1, "a target that has not acked heard no heartbeat");
+
+        {
+            let proxies = writer.reader_proxies();
+            let mut proxies = proxies.lock().unwrap();
+            proxies
+                .iter_mut()
+                .find(|p| p.remote_reader_guid() == target)
+                .unwrap()
+                .acked_changes_set(sn);
+        }
+        assert_eq!(heartbeats(&sedp_logic), 0, "a target that has acked is still heartbeated");
+    }
+
+    /// A replier with `requesters` matched TypeLookup request writers, each its own participant.
+    fn type_lookup_replier(requesters: &[GuidPrefix]) -> (SedpLogic, Arc<Participant>) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let sedp_logic =
+            SedpLogic::new(participant.clone(), Arc::new(CountingTransport::default()));
+        let reader = participant.type_lookup_request_reader();
+        for (i, prefix) in requesters.iter().enumerate() {
+            let mut remote = SPDPDiscoveredParticipantData::new(
+                0,
+                *prefix,
+                Participant::init_builtin_endpoints(),
+            );
+            remote.add_metatraffic_unicast_locator(Locator::from_ip_v4_addr_and_port(
+                &Ipv4Addr::new(127, 0, 0, 1),
+                7410 + 2 * i as u32,
+            ));
+            participant.add_remote_participant_proxy_data(remote);
+            let request_writer = Guid::new(*prefix, EntityId::TYPE_LOOKUP_REQUEST_WRITER);
+            reader.matched_writer_add(WriterProxy::new(
+                request_writer,
+                request_writer.entity_id(),
+                Vec::new(),
+                Vec::new(),
+                0,
+                PublicationBuiltinTopicData::default(),
+                reader.get_update_status_callback(),
+            ));
+        }
+        (sedp_logic, participant)
+    }
+
+    fn get_types_request(from: GuidPrefix, sn: SequenceNumber) -> (Header, Data<'static>) {
+        use crate::xtypes::{
+            GetTypesIn, RequestHeader, SampleIdentity, TypeLookupCall, TypeLookupRequest,
+        };
+        let request = TypeLookupRequest {
+            header: RequestHeader {
+                request_id: SampleIdentity::new(
+                    Guid::new(from, EntityId::TYPE_LOOKUP_REQUEST_WRITER),
+                    sn,
+                ),
+                instance_name: String::new(),
+            },
+            data: TypeLookupCall::GetTypes(GetTypesIn { type_ids: Vec::new() }),
+        };
+        let mut data = Data::new(
+            EntityId::TYPE_LOOKUP_REQUEST_READER,
+            EntityId::TYPE_LOOKUP_REQUEST_WRITER,
+            sn,
+        );
+        data.add_serialized_data(SubmessagePayload::Owned(bytes::Bytes::from(request.serialize())));
+        (Header::new(from), data)
+    }
+
+    /// A request that arrives twice (a repair, or the direct send plus the pump) must be answered
+    /// once: answering each copy is how one getTypes turns into a burst of replies.
+    #[test]
+    fn a_repeated_type_lookup_request_is_answered_once() {
+        let remote_prefix = [7u8; 12];
+        let (sedp_logic, participant) = type_lookup_replier(&[remote_prefix]);
+        let (header, data) = get_types_request(remote_prefix, SequenceNumber::new(0, 1));
+        for _ in 0..2 {
+            let _ = sedp_logic.handle_type_lookup_data(&header, &data);
+        }
+
+        let cache = participant.type_lookup_reply_writer().writer_cache();
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.len(), 1, "the second copy of one request was answered again");
+        assert_eq!(
+            cache.get_change(SequenceNumber::new(0, 1)).and_then(|c| c.directed_to()),
+            Some(Guid::new(remote_prefix, EntityId::TYPE_LOOKUP_REPLY_READER)),
+            "the reply must be for the requester's reply reader alone"
+        );
+    }
+
+    /// Before the requester's SPDP there is no writer proxy to record the request in, so copies
+    /// would each be answered; it is dropped instead and arrives again by heartbeat after matching.
+    #[test]
+    fn a_type_lookup_request_from_an_unmatched_requester_is_not_answered() {
+        let (sedp_logic, participant) = type_lookup_replier(&[]);
+        let (header, data) = get_types_request([7u8; 12], SequenceNumber::new(0, 1));
+        for _ in 0..2 {
+            let _ = sedp_logic.handle_type_lookup_data(&header, &data);
+        }
+
+        let cache = participant.type_lookup_reply_writer().writer_cache();
+        assert_eq!(
+            cache.lock().unwrap().len(),
+            0,
+            "a request from an unmatched writer was answered"
+        );
+    }
+
+    /// Guards the repeat check's key: every requester numbers its requests from 1, so the same
+    /// number from another requester is a new request.
+    #[test]
+    fn requests_from_different_requesters_are_each_answered() {
+        let requesters = [[7u8; 12], [8u8; 12], [9u8; 12]];
+        let (sedp_logic, participant) = type_lookup_replier(&requesters);
+        for prefix in requesters {
+            let (header, data) = get_types_request(prefix, SequenceNumber::new(0, 1));
+            let _ = sedp_logic.handle_type_lookup_data(&header, &data);
+        }
+
+        let cache = participant.type_lookup_reply_writer().writer_cache();
+        let cache = cache.lock().unwrap();
+        let mut targets: Vec<Option<Guid>> = (1..=3)
+            .map(|sn| cache.get_change(SequenceNumber::new(0, sn)).and_then(|c| c.directed_to()))
+            .collect();
+        targets.sort();
+        let mut expected: Vec<Option<Guid>> = requesters
+            .iter()
+            .map(|p| Some(Guid::new(*p, EntityId::TYPE_LOOKUP_REPLY_READER)))
+            .collect();
+        expected.sort();
+        assert_eq!(targets, expected, "not every requester got its own reply");
     }
 
     /// The peer may hold our acks from before we dropped it, so on discovery each SEDP reader
@@ -4083,7 +4507,7 @@ mod tests {
                 let mut receiver = MessageReceiver::new(receiver_prefix, &addr);
                 receiver.init(&bytes::Bytes::copy_from_slice(buffer)).expect("parse datagram");
                 receiver.parse_submessages().iter().any(|submessage| {
-                    matches!(submessage, TypedSubmessage::Data(_, data)
+                    matches!(submessage, TypedSubmessage::Data(_, data, _)
                         if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
                 })
             })
@@ -4236,6 +4660,35 @@ mod tests {
             0,
             "an acked SEDP writer must not put another heartbeat on the wire"
         );
+    }
+
+    /// Each periodic SEDP HEARTBEAT takes the next count, so a reader never sees a repeat.
+    #[test]
+    fn builtin_heartbeat_counts_stay_monotonic() {
+        let (sedp_logic, participant, remote_prefix, _last_sn, sends) =
+            sedp_publications_writer(false);
+        let writer = BuiltinEndpointPair::reader_writer_from_entity_id(
+            EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+            participant.clone(),
+        )
+        .unwrap()
+        .unwrap()
+        .writer();
+        writer.set_heartbeat_count_for_test(1);
+
+        for _ in 0..2 {
+            sedp_logic
+                .send_sedp_periodic_heartbeat_message(
+                    None,
+                    StdDuration::from_secs(2),
+                    Arc::new(remote_prefix),
+                    EntityId::SEDP_BUILTIN_PUBLICATIONS_WRITER,
+                )
+                .expect("the periodic pass runs");
+        }
+
+        assert_eq!(*sends.lock().expect("send counter"), 2);
+        assert_eq!(writer.next_heartbeat_count(), 3, "the two passes used counts 1 and 2");
     }
 
     /// The suppression above must not swallow a heartbeat that is still doing work: a reader
@@ -4664,7 +5117,9 @@ mod tests {
             cache
                 .add_matched_writer(reader_entity_id, matched_writer_guid, publisher_guid)
                 .expect("the writer announced a Publisher");
-            cache.add_change(reader_entity_id, change, false).expect("the sample is ordered");
+            cache
+                .add_change(reader_entity_id, Arc::new(change), false)
+                .expect("the sample is ordered");
             cache
                 .record_heartbeat_group_info(
                     matched_writer_guid,
@@ -4717,7 +5172,7 @@ mod tests {
                     let mut receiver = MessageReceiver::new([0u8; 12], &addr);
                     receiver.init(&bytes::Bytes::copy_from_slice(data)).expect("parse datagram");
                     let is_spdp = receiver.parse_submessages().iter().any(|submessage| {
-                        matches!(submessage, TypedSubmessage::Data(_, data)
+                        matches!(submessage, TypedSubmessage::Data(_, data, _)
                             if data.writer_id == EntityId::SPDP_BUILTIN_PARTICIPANT_WRITER)
                     });
                     if is_spdp {
@@ -4831,7 +5286,7 @@ mod tests {
                     prefix,
                     TcpConfig {
                         initial_peers: vec!["127.0.0.1:7400".parse().unwrap()],
-                        bind_port: Some(0),
+                        bind_port: Ok(crate::rtps::transport::bind_port::BindPort::Ephemeral),
                         ..TcpConfig::default()
                     },
                 )
@@ -5012,6 +5467,426 @@ mod tests {
 
         let monitor = participant.liveliness_monitor();
         assert!(monitor.lock().expect("liveliness monitor lock").is_none());
+    }
+
+    const BEHIND_NAT: [u8; 12] = [7u8; 12];
+
+    fn nat_source() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 40001)
+    }
+
+    fn private_quic_locator() -> Locator {
+        Locator::from_quic_v4(Ipv4Addr::new(192, 168, 1, 10), 7410)
+    }
+
+    fn logic_for_reversal() -> (Arc<Participant>, SedpLogic) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let sedp_logic =
+            SedpLogic::new(participant.clone(), Arc::new(CountingTransport::default()));
+        (participant, sedp_logic)
+    }
+
+    fn announced_from_a_private_address() -> SPDPDiscoveredParticipantData {
+        let mut data = SPDPDiscoveredParticipantData::new(
+            0,
+            BEHIND_NAT,
+            Participant::init_builtin_endpoints(),
+        );
+        data.add_metatraffic_unicast_locator(private_quic_locator());
+        data.add_default_unicast_locator(private_quic_locator());
+        data
+    }
+
+    #[test]
+    fn the_spdp_of_a_peer_with_a_quic_listener_is_kept_as_announced() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+        let mut data = announced_from_a_private_address();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
+    }
+
+    fn reply_to_nat_source() -> Locator {
+        Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::new(203, 0, 113, 5), 40001)
+    }
+
+    fn announced_without_a_quic_listener() -> SPDPDiscoveredParticipantData {
+        SPDPDiscoveredParticipantData::new(0, BEHIND_NAT, Participant::init_builtin_endpoints())
+    }
+
+    #[test]
+    fn the_spdp_of_a_dial_only_peer_gains_a_reply_locator() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+        let mut data = announced_without_a_quic_listener();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply_to_nat_source()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![reply_to_nat_source()]);
+    }
+
+    #[test]
+    fn the_spdp_of_a_co_located_dial_only_peer_gains_a_reply_locator() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        let loopback_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        participant.remote_is_same_host(BEHIND_NAT, Some(loopback_source));
+        participant.note_quic_source(BEHIND_NAT, loopback_source);
+        let mut data = announced_without_a_quic_listener();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        let reply = vec![Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::LOCALHOST, 40001)];
+        assert_eq!(data.metatraffic_unicast_locator_list(), &reply);
+        assert_eq!(data.default_unicast_locator_list(), &reply);
+    }
+
+    #[test]
+    fn the_spdp_of_a_dial_only_peer_never_heard_over_quic_gains_nothing() {
+        let (_participant, sedp_logic) = logic_for_reversal();
+        let mut data = announced_without_a_quic_listener();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert!(data.metatraffic_unicast_locator_list().is_empty());
+        assert!(data.default_unicast_locator_list().is_empty());
+    }
+
+    #[test]
+    fn the_spdp_of_a_peer_never_heard_over_quic_is_kept_as_announced() {
+        let (_participant, sedp_logic) = logic_for_reversal();
+        let mut data = announced_from_a_private_address();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
+    }
+
+    #[test]
+    fn the_spdp_of_a_co_located_peer_keeps_the_same_host_route() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        let loopback_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        participant.remote_is_same_host(BEHIND_NAT, Some(loopback_source));
+        participant.note_quic_source(BEHIND_NAT, loopback_source);
+        let mut data = announced_from_a_private_address();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
+    }
+
+    #[test]
+    fn the_endpoints_of_a_peer_with_a_quic_listener_are_left_as_announced() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], BEHIND_NAT),
+            vec![private_quic_locator()]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_dial_only_peer_go_to_its_reply_locator() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(Vec::new(), BEHIND_NAT),
+            vec![reply_to_nat_source()]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_co_located_dial_only_peer_go_to_its_reply_locator() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        let loopback_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        participant.remote_is_same_host(BEHIND_NAT, Some(loopback_source));
+        participant.note_quic_source(BEHIND_NAT, loopback_source);
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(Vec::new(), BEHIND_NAT),
+            vec![Locator::from_quic_v4_reply(BEHIND_NAT, Ipv4Addr::LOCALHOST, 40001)]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_peer_never_heard_over_quic_are_left_as_announced() {
+        let (_participant, sedp_logic) = logic_for_reversal();
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], BEHIND_NAT),
+            vec![private_quic_locator()]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_co_located_peer_keep_the_same_host_route() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        let loopback_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        participant.remote_is_same_host(BEHIND_NAT, Some(loopback_source));
+        participant.note_quic_source(BEHIND_NAT, loopback_source);
+        let announced = vec![Locator::from_quic_v4(Ipv4Addr::LOCALHOST, 7410)];
+
+        assert_eq!(sedp_logic.endpoint_unicast_locators(announced.clone(), BEHIND_NAT), announced);
+    }
+
+    /// The same-host route still applies to a peer heard over QUIC: an address
+    /// this host owns is narrowed to the loopback one, as without reversal.
+    #[test]
+    fn the_endpoints_of_a_co_located_quic_peer_are_narrowed_to_loopback() {
+        let (participant, sedp_logic) = logic_for_reversal();
+        let loopback_source = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001);
+        participant.remote_is_same_host(BEHIND_NAT, Some(loopback_source));
+        participant.note_quic_source(BEHIND_NAT, loopback_source);
+        let announced = vec![Locator::from_quic_v4(Ipv4Addr::new(127, 0, 0, 5), 7410)];
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(announced, BEHIND_NAT),
+            vec![Locator::from_quic_v4(Ipv4Addr::LOCALHOST, 7410)]
+        );
+    }
+
+    const INTRODUCED: [u8; 12] = [8u8; 12];
+
+    fn second_nic_quic_locator() -> Locator {
+        Locator::from_quic_v4(Ipv4Addr::new(172, 16, 0, 5), 7410)
+    }
+
+    fn routed_from(owner: GuidPrefix, locator: &Locator) -> Locator {
+        Locator::from_quic_v4_routed(owner, locator.to_ip_v4_addr(), locator.port())
+    }
+
+    /// Stands in for the QUIC transport: the Bridge introduced `INTRODUCED`,
+    /// which sits behind another NAT, so every locator it announced leads to
+    /// one public mapping.
+    struct RoutingTransport;
+
+    impl TransportPlugin for RoutingTransport {
+        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+        fn routed_locators(&self, owner: GuidPrefix, locators: Vec<Locator>) -> Vec<Locator> {
+            if owner != INTRODUCED {
+                return locators;
+            }
+            let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 7410);
+            crate::rtps::common::locator::routed_quic_locators(owner, &locators, |_| Some(public))
+        }
+    }
+
+    /// Records the sources the participant hands on, as the QUIC transport keeps them.
+    #[derive(Default)]
+    struct SourceRecorder {
+        heard: std::sync::Mutex<Vec<(GuidPrefix, SocketAddr)>>,
+    }
+
+    impl TransportPlugin for SourceRecorder {
+        fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn advertised_default_unicast_locators(&self) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn take_discovery_multicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_discovery_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn take_user_data_unicast_source(&self) -> Option<MessageSource> {
+            None
+        }
+        fn port(&self) -> u16 {
+            0
+        }
+        fn participant_id(&self) -> u32 {
+            0
+        }
+        fn close(&self) {}
+        fn note_quic_source(&self, owner: GuidPrefix, source: SocketAddr) {
+            self.heard.lock().unwrap().push((owner, source));
+        }
+    }
+
+    /// The transport answers reply locators where their owner was heard last,
+    /// so it hears of every source the participant notes.
+    #[test]
+    fn a_noted_quic_source_reaches_the_transport() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+        let recorder = Arc::new(SourceRecorder::default());
+        participant.set_transport_for_tests(recorder.clone());
+
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(*recorder.heard.lock().unwrap(), vec![(BEHIND_NAT, nat_source())]);
+        assert_eq!(participant.quic_source(BEHIND_NAT), Some(nat_source()));
+    }
+
+    fn logic_with_a_bridge() -> (Arc<Participant>, SedpLogic) {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let transport: Arc<dyn TransportPlugin> = Arc::new(RoutingTransport);
+        participant.set_transport_for_tests(transport.clone());
+        let sedp_logic = SedpLogic::new(participant.clone(), transport);
+        (participant, sedp_logic)
+    }
+
+    fn announced_by(prefix: GuidPrefix, locators: &[Locator]) -> SPDPDiscoveredParticipantData {
+        let mut data =
+            SPDPDiscoveredParticipantData::new(0, prefix, Participant::init_builtin_endpoints());
+        for locator in locators {
+            data.add_metatraffic_unicast_locator(locator.clone());
+            data.add_default_unicast_locator(locator.clone());
+        }
+        data
+    }
+
+    #[test]
+    fn a_transport_without_routes_leaves_locators_as_announced() {
+        let transport = CountingTransport::default();
+
+        assert_eq!(
+            transport.routed_locators(INTRODUCED, vec![private_quic_locator()]),
+            vec![private_quic_locator()]
+        );
+    }
+
+    #[test]
+    fn a_participant_without_a_transport_leaves_locators_as_announced() {
+        let participant = Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new());
+
+        assert_eq!(
+            participant.routed_locators(INTRODUCED, vec![private_quic_locator()]),
+            vec![private_quic_locator()]
+        );
+    }
+
+    /// Both unicast lists of an introduced peer are handed to the transport,
+    /// which here collapses two NICs behind one NAT into one routed locator.
+    #[test]
+    fn the_spdp_of_an_introduced_peer_is_routed_by_the_transport() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+        let mut data =
+            announced_by(INTRODUCED, &[private_quic_locator(), second_nic_quic_locator()]);
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        let routed = vec![routed_from(INTRODUCED, &private_quic_locator())];
+        assert_eq!(data.metatraffic_unicast_locator_list(), &routed);
+        assert_eq!(data.default_unicast_locator_list(), &routed);
+    }
+
+    /// Routing does not wait on the QUIC source: the Bridge's introduction is
+    /// the evidence, not where the last message came from.
+    #[test]
+    fn the_spdp_of_an_introduced_peer_is_routed_before_it_is_heard_over_quic() {
+        let (_participant, sedp_logic) = logic_with_a_bridge();
+        let mut data = announced_by(INTRODUCED, &[private_quic_locator()]);
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(
+            data.metatraffic_unicast_locator_list(),
+            &vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_spdp_of_a_peer_nobody_introduced_is_kept_as_announced() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+        let mut data = announced_from_a_private_address();
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![private_quic_locator()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![private_quic_locator()]);
+    }
+
+    /// An introduced peer without a listener is still answered over the
+    /// connection it opened: the reply locator is left to the reply path.
+    #[test]
+    fn the_spdp_of_an_introduced_dial_only_peer_keeps_its_reply_locator() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+        let mut data = announced_by(INTRODUCED, &[]);
+
+        sedp_logic.resolve_reachable_locators(&mut data).expect("redirected");
+
+        let reply = Locator::from_quic_v4_reply(INTRODUCED, Ipv4Addr::new(203, 0, 113, 5), 40001);
+        assert_eq!(data.metatraffic_unicast_locator_list(), &vec![reply.clone()]);
+        assert_eq!(data.default_unicast_locator_list(), &vec![reply]);
+    }
+
+    #[test]
+    fn the_endpoints_of_an_introduced_peer_are_routed_by_the_transport() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(INTRODUCED, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(
+                vec![private_quic_locator(), second_nic_quic_locator()],
+                INTRODUCED,
+            ),
+            vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_an_introduced_peer_are_routed_before_it_is_heard_over_quic() {
+        let (_participant, sedp_logic) = logic_with_a_bridge();
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], INTRODUCED),
+            vec![routed_from(INTRODUCED, &private_quic_locator())]
+        );
+    }
+
+    #[test]
+    fn the_endpoints_of_a_peer_nobody_introduced_are_left_as_announced() {
+        let (participant, sedp_logic) = logic_with_a_bridge();
+        participant.note_quic_source(BEHIND_NAT, nat_source());
+
+        assert_eq!(
+            sedp_logic.endpoint_unicast_locators(vec![private_quic_locator()], BEHIND_NAT),
+            vec![private_quic_locator()]
+        );
     }
 
     fn names(list: &[&str]) -> Vec<String> {

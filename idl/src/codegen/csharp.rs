@@ -875,6 +875,10 @@ impl<'a> CsGen<'a> {
         let all_members = self.collect_all_members(s);
         let has_key = all_members.iter().any(|m| m.is_key);
 
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::CSharp) {
+            self.line(&l);
+        }
+
         // DdsType attribute for runtime reflection (Topic creation uses this)
         self.line(&format!(
             "[DdsType(\"{}\", {}, {})]",
@@ -904,6 +908,9 @@ impl<'a> CsGen<'a> {
 
         // Properties (all members including inherited)
         for m in &all_members {
+            for l in super::render_comments(&m.comments, "", super::CommentTarget::CSharp) {
+                self.line(&l);
+            }
             let prop_name = cs_ident(&m.name);
             let cs_type = Self::type_to_csharp(&m.resolved_type);
             let default = self.default_value(&m.resolved_type);
@@ -930,6 +937,7 @@ impl<'a> CsGen<'a> {
             autoid: s.autoid,
             base_type: None,
             members: all_members.clone(),
+            comments: Vec::new(),
         };
 
         // SerializeCdr method

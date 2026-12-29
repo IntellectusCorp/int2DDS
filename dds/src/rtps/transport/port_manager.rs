@@ -4,8 +4,9 @@
 //! RTPS communication based on domain ID and participant ID following the RTPS
 //! specification (Figure 9.6.2.3).
 //!
-//! Also provides the TCP listening port, which follows the same shape so that
-//! several participants can share a host without leaving their domain block.
+//! Also provides the TCP listening port and the QUIC endpoint port, which follow
+//! the same shape so that several participants can share a host without leaving
+//! their domain block.
 
 use std::io;
 
@@ -108,6 +109,38 @@ impl PortManager {
         participant_id: u32,
     ) -> io::Result<u16> {
         self.calculate_port(domain_id, 0, Some(participant_id))
+    }
+
+    /// The QUIC endpoint takes the participant's own discovery unicast slot: a UDP
+    /// participant that finds it taken fails the bind and moves to the next
+    /// participant id, which a shared multicast slot could not do.
+    pub(crate) fn calculate_quic_physical_port(
+        &self,
+        domain_id: u32,
+        participant_id: u32,
+    ) -> io::Result<u16> {
+        self.calculate_discovery_traffic_unicast_port(domain_id, participant_id)
+    }
+
+    /// Highest participant id whose QUIC port still falls inside its own domain
+    /// block. Only the discovery unicast offset counts, unlike `max_unicast_participant_id`.
+    pub(crate) fn max_quic_participant_id(&self) -> io::Result<u32> {
+        let offset = self.discovery_unicast_offset;
+
+        // DG - 1 - d1: the room left for PG * participant_id, None when negative
+        let Some(last_slot_offset) =
+            self.domain_id_gain.checked_sub(1).and_then(|last| last.checked_sub(offset))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "discovery unicast offset {} does not fit below domain id gain {}",
+                    offset, self.domain_id_gain
+                ),
+            ));
+        };
+
+        Ok(last_slot_offset / self.participant_id_gain.max(1))
     }
 
     // PB + DG * domain_id + offset (+ PG * participant_id for unicast), rejected when 0 or above 65535
@@ -281,5 +314,59 @@ mod tests {
         // 7400 + 2*10 = 7420 stays below the next domain base 7400 + 21 = 7421
         let last_port = ports.calculate_tcp_physical_port(0, 10).unwrap();
         assert!(last_port < ports.calculate_tcp_physical_port(1, 0).unwrap());
+    }
+
+    #[test]
+    fn quic_ports_follow_the_domain_block_and_stay_inside_it() {
+        let ports = PortManager::default();
+        let port = |domain, participant_id| {
+            ports.calculate_quic_physical_port(domain, participant_id).unwrap()
+        };
+
+        assert_eq!(port(0, 0), 7410);
+        assert_eq!(port(1, 0), 7660);
+        assert_eq!(port(0, 1), 7412);
+        assert_eq!(port(1, 3), 7666);
+
+        // The slot is the discovery unicast one, never a multicast slot.
+        for domain in 0..3 {
+            assert_ne!(
+                port(domain, 0),
+                ports.calculate_discovery_traffic_multicast_port(domain).unwrap()
+            );
+        }
+
+        let last = port(0, ports.max_quic_participant_id().unwrap());
+        assert_eq!(last, 7648);
+        assert!(last < port(1, 0));
+        assert!(last < ports.calculate_discovery_traffic_multicast_port(1).unwrap());
+    }
+
+    #[test]
+    fn the_quic_slot_follows_the_discovery_unicast_offset() {
+        let ports = PortManager { discovery_unicast_offset: 20, ..PortManager::default() };
+
+        // 7400 + 250*1 + 20 + 2*3 = 7676
+        assert_eq!(ports.calculate_quic_physical_port(1, 3).unwrap(), 7676);
+        // (250 - 1 - 20) / 2 = 114
+        assert_eq!(ports.max_quic_participant_id().unwrap(), 114);
+    }
+
+    #[test]
+    fn a_quic_port_above_65535_is_rejected_instead_of_wrapped() {
+        let ports = PortManager::default();
+
+        // 7400 + 250*232 + 10 + 2*62 = 65534
+        assert_eq!(ports.calculate_quic_physical_port(232, 62).unwrap(), 65534);
+        // 7400 + 250*232 + 10 + 2*63 = 65536
+        let error = ports.calculate_quic_physical_port(232, 63).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_discovery_offset_past_the_domain_block_leaves_no_quic_slot() {
+        let ports = PortManager { discovery_unicast_offset: 250, ..PortManager::default() };
+
+        assert!(ports.max_quic_participant_id().is_err());
     }
 }

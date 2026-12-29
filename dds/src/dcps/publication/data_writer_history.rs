@@ -2152,6 +2152,60 @@ mod tests {
         DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
     }
 
+    /// KEEP_LAST eviction on the write path clears the evicted sequence number from a reliable
+    /// reader's pending repair requests before the write returns.
+    #[test]
+    fn keep_last_reliable_eviction_cleans_proxies_on_write_path() {
+        let writer_qos = DataWriterQos {
+            history: HistoryQosPolicy { kind: HistoryQosPolicyKind::KeepLast(2), strict: true },
+            reliability: ReliabilityQosPolicy {
+                kind: ReliabilityQosPolicyKind::Reliable,
+                max_blocking_time: Duration::from_millis(100),
+            },
+            ..Default::default()
+        };
+        let (participant, writer) = create_datawriter(writer_qos);
+        let rtps_writer = writer.get_rtps_writer().unwrap();
+        let stateful_writer = rtps_writer.as_any().downcast_ref::<StatefulWriter>().unwrap();
+        let reader = add_reliable_reader(stateful_writer, 1);
+
+        add_changes(&writer, 2);
+        {
+            let proxies = stateful_writer.reader_proxies();
+            let mut guard = proxies.lock().unwrap();
+            let proxy = guard.iter_mut().find(|p| p.remote_reader_guid() == reader).unwrap();
+            proxy.requested_changes_set(vec![SequenceNumber::from_i64(1)]);
+        }
+
+        let handle = InstanceHandle::new([1; 16]);
+        writer
+            .get_datawriter_cache()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .add_change_with_cleanup(create_change(3, handle), false)
+            .unwrap();
+
+        let requested: Vec<SequenceNumber> = {
+            let proxies = stateful_writer.reader_proxies();
+            let guard = proxies.lock().unwrap();
+            guard
+                .iter()
+                .find(|p| p.remote_reader_guid() == reader)
+                .unwrap()
+                .requested_changes()
+                .to_vec()
+        };
+        assert_eq!(changes_len(&writer), 2, "KEEP_LAST 2 keeps the two newest");
+        assert!(
+            !requested.contains(&SequenceNumber::from_i64(1)),
+            "the evicted change is still requested: {requested:?}"
+        );
+
+        participant.delete_contained_entities().unwrap();
+        DomainParticipantFactory::get_instance().delete_participant(participant).unwrap();
+    }
+
     #[test]
     fn test_mixed_readers_best_effort_does_not_hold_floor() {
         let (participant, writer) = create_datawriter(keepall_writer_qos(

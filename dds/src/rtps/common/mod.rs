@@ -21,6 +21,8 @@ pub(crate) mod count_filter;
 pub mod entity_id;
 pub mod entity_kind;
 pub mod guid;
+#[cfg(test)]
+pub(crate) mod hash_probe;
 pub mod locator;
 pub mod parameters;
 pub mod rtps_error_code;

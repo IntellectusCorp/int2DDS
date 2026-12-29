@@ -558,6 +558,10 @@ impl<'a> PyGen<'a> {
         let all_members = self.collect_all_members(s);
         let has_key = all_members.iter().any(|m| m.is_key);
 
+        for l in super::render_comments(&s.comments, "", super::CommentTarget::Python) {
+            self.line(&l);
+        }
+
         // @dataclass decorator
         self.line("@dataclass");
         self.line(&format!("class {}:", s.name));
@@ -583,6 +587,9 @@ impl<'a> PyGen<'a> {
 
         // Fields (including inherited from base structs)
         for m in &all_members {
+            for l in super::render_comments(&m.comments, "", super::CommentTarget::Python) {
+                self.line(&l);
+            }
             let field_name = naming::escape_keyword(&m.name, naming::TargetLang::Python);
             let py_type = Self::type_to_python(&m.resolved_type);
             let default = self.default_value(&m.resolved_type);
