@@ -12,7 +12,11 @@ pub fn generate(model: &IdlModel, idl_filename: &str) -> Result<String, String> 
     check_cpp_names(model)?;
     let output_name = naming::idl_to_output_name(idl_filename);
     // A distinct guard suffix lets the C and C++ headers of one IDL file share a translation unit.
-    let guard = naming::to_include_guard(&format!("{}_idl.hpp", output_name));
+    let guard = naming::to_include_guard(&format!(
+        "{}{}_idl.hpp",
+        naming::idl_output_dir(idl_filename),
+        output_name
+    ));
 
     let mut out = String::new();
     out.push_str(&format!(

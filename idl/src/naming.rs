@@ -105,11 +105,21 @@ pub fn idl_to_output_name(filename: &str) -> String {
     to_snake_case(stem)
 }
 
-/// Generate C include guard from filename.
-/// "hello_world.h" -> "HELLO_WORLD_H"
-pub fn to_include_guard(filename: &str) -> String {
-    let stem = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
-    stem.replace('.', "_").to_uppercase()
+/// The folder part of an IDL path with forward slashes and a trailing slash:
+/// "dds/ara/core.idl" -> "dds/ara/", "core.idl" -> "".
+pub fn idl_output_dir(path: &str) -> String {
+    match path.rsplit_once(['/', '\\']) {
+        Some((dir, _)) => format!("{}/", dir.replace('\\', "/")),
+        None => String::new(),
+    }
+}
+
+/// Generate an include guard from a header path, folders included.
+/// "dds/hello_world.h" -> "DDS_HELLO_WORLD_H"
+pub fn to_include_guard(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect()
 }
 
 /// Mangle a qualified type name to the ROS2-over-DDS naming convention.
@@ -285,6 +295,14 @@ mod tests {
     #[test]
     fn test_include_guard() {
         assert_eq!(to_include_guard("hello_world.h"), "HELLO_WORLD_H");
+        assert_eq!(to_include_guard("dds/ara-core/types_idl.hpp"), "DDS_ARA_CORE_TYPES_IDL_HPP");
+    }
+
+    #[test]
+    fn test_idl_output_dir() {
+        assert_eq!(idl_output_dir("core.idl"), "");
+        assert_eq!(idl_output_dir("dds/ara/core.idl"), "dds/ara/");
+        assert_eq!(idl_output_dir("dds\\ara\\core.idl"), "dds/ara/");
     }
 
     #[test]

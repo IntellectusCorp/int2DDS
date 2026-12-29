@@ -715,6 +715,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     let idl_filename = input_file.rsplit(['/', '\\']).next().unwrap_or(input_file);
     let base_name = naming::idl_to_output_name(idl_filename);
+    let source_path = idl_source_path(input_file, &args.include_dirs);
 
     // Auto-name into output_dir for languages allowed by `langs` (None = all).
     let allowed = |i: usize| args.langs.is_none_or(|s| s[i]);
@@ -748,11 +749,17 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
         .java_output
         .clone()
         .or_else(|| args.output_dir.as_ref().filter(|_| allowed(6)).cloned());
-    let cpp_path = args
-        .cpp_output
-        .as_ref()
-        .or_else(|| args.output_dir.as_ref().filter(|_| allowed(7)))
-        .map(|dir| format!("{}/{}.hpp", dir.trim_end_matches(['/', '\\']), base_name));
+    let cpp_path =
+        args.cpp_output.as_ref().or_else(|| args.output_dir.as_ref().filter(|_| allowed(7))).map(
+            |dir| {
+                format!(
+                    "{}/{}{}.hpp",
+                    dir.trim_end_matches(['/', '\\']),
+                    naming::idl_output_dir(&source_path),
+                    base_name
+                )
+            },
+        );
 
     // If no output flag and no -o are given, default to generating Rust and C.
     let (rust_path, c_path, python_path, rpc_path, csharp_path, xml_path) = if wants_default_rust_c(
@@ -889,7 +896,7 @@ fn process_file(args: &Args, input_file: &str, java_written: &mut HashMap<String
 
     // Generate C++
     if let Some(path) = &cpp_path {
-        match codegen::cpp::generate(&model, idl_filename) {
+        match codegen::cpp::generate(&model, &source_path) {
             Ok(code) => {
                 if let Err(e) = write_file(path, &code) {
                     eprintln!("error: cannot write '{}': {}", path, e);
@@ -982,6 +989,27 @@ fn build_import_modules(
     (map, paths)
 }
 
+/// `input_file` relative to the first include directory that holds it, the path an
+/// `#include` of it spells, or its bare file name when no include directory does.
+fn idl_source_path(input_file: &str, include_dirs: &[PathBuf]) -> String {
+    let path = std::path::Path::new(input_file);
+    let bare = || path.file_name().and_then(|n| n.to_str()).unwrap_or(input_file).to_string();
+    let Ok(file) = std::fs::canonicalize(path) else {
+        return bare();
+    };
+    include_dirs
+        .iter()
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .find_map(|dir| file.strip_prefix(&dir).ok().map(std::path::Path::to_path_buf))
+        .map(|rel| {
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .unwrap_or_else(bare)
+}
+
 /// The output module of an `#include`d IDL file, under the directory the directive spelled:
 /// `dds/dds_rpc.idl` -> `dds/dds_rpc`.
 fn include_module_path(spelled: &str) -> String {
@@ -1059,6 +1087,25 @@ mod tests {
     fn no_match_returns_none() {
         let comp = PathCompletion::default();
         assert!(comp.get("definitely_nonexistent_xyz").is_none());
+    }
+
+    #[test]
+    fn source_path_is_relative_to_the_include_dir_that_holds_it() {
+        let root = std::env::temp_dir().join(format!("int2dds_idl_src_{}", process::id()));
+        let file = root.join("dds/ara/core.idl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "struct S { long x; };\n").unwrap();
+        let input = file.to_str().unwrap();
+
+        let other = root.join("dds/ara");
+        assert_eq!(
+            idl_source_path(input, &[root.join("missing"), root.clone()]),
+            "dds/ara/core.idl"
+        );
+        assert_eq!(idl_source_path(input, &[other, root.clone()]), "core.idl");
+        assert_eq!(idl_source_path(input, &[]), "core.idl");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
