@@ -41,7 +41,12 @@ use crate::rtps::logic::common::{
     impl_participant_accessor, impl_unicast_thread_handler, ParticipantAccessor,
     UnicastThreadHandler,
 };
+use crate::rtps::logic::message_processor::multicast_message_processor::MulticastMessageProcessor;
 use crate::rtps::logic::message_processor::unicast_message_processor::UnicastMessageProcessor;
+use crate::rtps::logic::multicast_eligibility::{
+    group_can_carry_change, group_start_sequence_number, group_targets_by_multicast,
+    readers_listening_on,
+};
 use crate::rtps::messages::header::Header;
 use crate::rtps::messages::message_creator::{data_frag_io_slices, AckNackRequest, MessageCreator};
 use crate::rtps::messages::submessage_header::SubmessageHeader;
@@ -54,6 +59,7 @@ use crate::rtps::messages::submessages::heartbeat_frag::HeartbeatFrag;
 use crate::rtps::messages::submessages::nack_frag::NackFrag;
 use crate::rtps::messages::submessages::{gap, heartbeat};
 use crate::rtps::task::sending_handler::{MessageType, SendingHandler};
+use crate::rtps::task::user_traffic::user_multicast_listening_task::UserMulticastListeningTask;
 use crate::rtps::task::user_traffic::user_unicast_listening_task::UserUnicastListeningTask;
 use crate::rtps::transport::plugin::LoopWaker;
 use crate::rtps::transport::plugin::{MessageSource, SendTarget, TransportPlugin};
@@ -65,7 +71,8 @@ use crate::utils::timer::{timer_handler::TimerHandler, timer_id::TimerId};
 use dashmap::DashMap;
 use smallvec::SmallVec;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 
@@ -418,6 +425,148 @@ struct SendCredit {
     since: Instant,
 }
 
+enum UnsentChangeType {
+    Gap(SequenceNumber, SequenceNumber),
+    Data(SequenceNumber),
+}
+
+/// Everything one ReaderProxy needs on the wire, collected under the proxy lock so that
+/// nothing is sent while it is held.
+struct SendPlan {
+    // Copied out because the sends happen after `reader_proxies` is released; inline
+    // up to four locators so the copy does not allocate.
+    locators: SmallVec<[Locator; 4]>,
+    group_id: EntityId,
+    reliable: bool,
+    piggyback: bool,
+    content_filter: Option<crate::rtps::builtin::data::content_filtered_topic::ContentFilterInfo>,
+    unsent_change_types: Vec<UnsentChangeType>,
+}
+
+/// What one ReaderLocator needs on the wire, taken under the reader locator lock so that a
+/// send copies none of its subscription data.
+struct ReaderLocatorTarget {
+    locator: Locator,
+    guid_prefix: GuidPrefix,
+    remote_entity_id: EntityId,
+    highest_sent_change_sn: SequenceNumber,
+}
+
+impl ReaderLocatorTarget {
+    fn new(reader_locator: &ReaderLocator) -> Self {
+        Self {
+            locator: reader_locator.locator(),
+            guid_prefix: reader_locator.guid_prefix(),
+            remote_entity_id: reader_locator.remote_entity_id(),
+            highest_sent_change_sn: reader_locator.highest_sent_change_sn(),
+        }
+    }
+
+    /// The fields ReaderLocator equality compares.
+    fn identity(&self) -> (GuidPrefix, EntityId, Locator) {
+        (self.guid_prefix, self.remote_entity_id, self.locator.clone())
+    }
+}
+
+/// Plan one ReaderProxy's unsent changes, stopping after `upper_bound` when given.
+///
+/// Advances the proxy's highest-sent mark as it goes, so the caller must send what
+/// comes back.
+fn plan_reader_proxy(
+    reader_proxy: &mut ReaderProxy,
+    history_cache: &WriterHistoryCache,
+    piggyback: bool,
+    upper_bound: Option<SequenceNumber>,
+) -> Option<SendPlan> {
+    let reliable = reader_proxy.is_reliable();
+    let reader_guid = reader_proxy.remote_reader_guid();
+    let mut unsent_change_types: Vec<UnsentChangeType> = Vec::new();
+
+    loop {
+        let a_change_seq_num = reader_proxy.next_unsent_change(history_cache);
+        if a_change_seq_num == SequenceNumber::UNKNOWN {
+            break;
+        }
+
+        if upper_bound.is_some_and(|bound| a_change_seq_num > bound) {
+            break;
+        }
+
+        // RTPS 2.5 - 8.4.9.1.4 GAP the hole below the next change (reliable only).
+        if reader_proxy.highest_sent_change_sn() != SequenceNumber::UNKNOWN
+            && a_change_seq_num > reader_proxy.highest_sent_change_sn() + 1
+            && reliable
+        {
+            unsent_change_types.push(UnsentChangeType::Gap(
+                reader_proxy.highest_sent_change_sn() + 1,
+                SequenceNumber::from_i64(a_change_seq_num.to_i64() - 1),
+            ));
+        }
+
+        if let Some(a_change) = history_cache.get_change(a_change_seq_num) {
+            // Directed at another reader: send nothing. Count it acknowledged when
+            // nothing older is outstanding, so it draws no heartbeat; the GAP for it
+            // rides this reader's next directed DATA.
+            if a_change.directed_to().is_some_and(|target| target != reader_guid) {
+                if reader_proxy.max_acked_sn().to_i64() >= a_change_seq_num.to_i64() - 1 {
+                    reader_proxy.acked_changes_set(a_change_seq_num);
+                }
+                reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
+                continue;
+            }
+
+            // A change in a coherent set whose first sequence number was GAPped can never
+            // complete on this reader; answer with GAP so no DATA references a gapped set start.
+            if reader_proxy.is_change_in_gapped_coherent_set(&a_change) {
+                if reliable {
+                    unsent_change_types
+                        .push(UnsentChangeType::Gap(a_change_seq_num, a_change_seq_num));
+                }
+                reader_proxy.extend_last_irrelevant_sn(a_change_seq_num);
+                reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
+                continue;
+            }
+
+            // The heartbeat riding this DATA covers the whole history, including
+            // changes never sent here because they were for other readers.
+            if a_change.directed_to() == Some(reader_guid) {
+                if reliable {
+                    for (start, end) in directed_elsewhere_runs(
+                        history_cache,
+                        reader_guid,
+                        reader_proxy.last_gapped_elsewhere_sn(),
+                        a_change_seq_num,
+                    ) {
+                        unsent_change_types.push(UnsentChangeType::Gap(start, end));
+                    }
+                }
+                reader_proxy.set_last_gapped_elsewhere_sn(a_change_seq_num);
+            }
+            unsent_change_types.push(UnsentChangeType::Data(a_change_seq_num));
+        } else {
+            warn!(
+                "[Data] Failed to find change in history cache for seq_num: {}",
+                a_change_seq_num
+            );
+        }
+
+        reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
+    }
+
+    if unsent_change_types.is_empty() {
+        return None;
+    }
+
+    Some(SendPlan {
+        locators: reader_proxy.unicast_locator_list().iter().cloned().collect(),
+        group_id: reader_proxy.remote_group_entity_id(),
+        reliable,
+        piggyback,
+        content_filter: reader_proxy.generate_content_filter_info(),
+        unsent_change_types,
+    })
+}
+
 /// Bytes of `spent` that still count against the window at `now`.
 ///
 /// Zero once `backstop` has elapsed. Only the peer's own ACKNACK or NACK_FRAG proves the bytes
@@ -611,31 +760,6 @@ where
     ranked.into_iter().filter(|(r, _)| best == 0 || *r == best).map(|(_, l)| l).collect()
 }
 
-/// Where a stateless (best-effort) send goes: the three fields of a `ReaderLocator` the send
-/// and the follow-up `highest_sent_change_sn` update use.
-struct StatelessSendTarget {
-    locator: Locator,
-    guid_prefix: GuidPrefix,
-    remote_entity_id: EntityId,
-}
-
-impl StatelessSendTarget {
-    fn of(reader_locator: &ReaderLocator) -> Self {
-        Self {
-            locator: reader_locator.locator(),
-            guid_prefix: reader_locator.guid_prefix(),
-            remote_entity_id: reader_locator.remote_entity_id(),
-        }
-    }
-
-    /// Same key as `ReaderLocator`'s equality: one reader can sit behind several locators.
-    fn matches(&self, reader_locator: &ReaderLocator) -> bool {
-        reader_locator.guid_prefix() == self.guid_prefix
-            && reader_locator.remote_entity_id() == self.remote_entity_id
-            && reader_locator.locator() == self.locator
-    }
-}
-
 /// The backstop from `INT2DDS_SEND_CREDIT_BACKSTOP_MS`, or `SEND_CREDIT_BACKSTOP`.
 fn send_credit_backstop() -> Duration {
     crate::common::env::send_credit_backstop_ms()
@@ -705,6 +829,13 @@ pub(crate) struct UserLogic {
     send_credit: Arc<DashMap<GuidPrefix, SendCredit>>,
     unicast_listening_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     unicast_listening_waker: Arc<OnceLock<Arc<dyn LoopWaker>>>,
+    multicast_listeners: Arc<Mutex<HashMap<Ipv4Addr, MulticastListener>>>,
+}
+
+struct MulticastListener {
+    handle: JoinHandle<()>,
+    waker: Arc<OnceLock<Arc<mio::Waker>>>,
+    stop: Arc<AtomicBool>,
 }
 
 // Initialization
@@ -718,6 +849,7 @@ impl UserLogic {
             send_credit: Arc::new(DashMap::new()),
             unicast_listening_handle: Arc::new(Mutex::new(None)),
             unicast_listening_waker: Arc::new(OnceLock::new()),
+            multicast_listeners: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -725,6 +857,30 @@ impl UserLogic {
         if let Some(waker) = self.unicast_listening_waker.get() {
             let _ = waker.wake();
         }
+    }
+
+    pub(crate) fn wake_multicast_listening_thread(&self) {
+        if let Ok(listeners) = self.multicast_listeners.lock() {
+            for listener in listeners.values() {
+                if let Some(waker) = listener.waker.get() {
+                    let _ = waker.wake();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn join_multicast_listening_thread(&self) -> RtpsResult<()> {
+        let handles: Vec<JoinHandle<()>> = match self.multicast_listeners.lock() {
+            Ok(mut listener_guard) => {
+                listener_guard.drain().map(|(_, listener)| listener.handle).collect()
+            }
+            Err(e) => return Err(RtpsError::new(RtpsErrorCode::LockError, e.to_string())),
+        };
+
+        for handle in handles {
+            handle.join().map_err(|_| RtpsError::new(RtpsErrorCode::ThreadJoinError, None))?;
+        }
+        Ok(())
     }
 
     #[allow(unused_variables)]
@@ -768,6 +924,87 @@ impl UserLogic {
 
         Ok(())
     }
+
+    /// Started on demand per multicast group, so a participant without a
+    /// multicast DataReader never spawns one.
+    pub(crate) fn start_user_multicast_traffic(
+        &self,
+        group_locator: Locator,
+        multicast_source: MessageSource,
+    ) -> RtpsResult<()> {
+        let participant = self.get_upgraded_participant()?;
+
+        let group = group_locator.to_ip_v4_addr();
+        let shutdown_waker = Arc::new(OnceLock::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut user_multicast_listening_task = UserMulticastListeningTask::new(
+            participant.clone(),
+            group_locator.clone(),
+            stop.clone(),
+        );
+        user_multicast_listening_task.set_shutdown_waker(shutdown_waker.clone());
+        let participant_guid = participant.guid();
+
+        let multicast_handle = thread::Builder::new()
+            .name("int2-rx-user-mc".to_string())
+            .spawn(move || {
+                {
+                    use crate::rtps::task::thread_monitor::ThreadMonitor;
+                    ThreadMonitor::register_current_thread_name_with_guid_prefix(
+                        "int2-rx-user-mc",
+                        participant_guid.prefix(),
+                    );
+                }
+
+                let _ = user_multicast_listening_task.multicast_listening(multicast_source);
+                {
+                    use crate::rtps::task::thread_monitor::ThreadMonitor;
+                    ThreadMonitor::remove_map_guard();
+                }
+                debug!("user multicast listening thread finished");
+            })
+            .expect("Failed to create user multicast listening thread");
+
+        if let Ok(mut listener_guard) = self.multicast_listeners.lock() {
+            listener_guard.insert(
+                group,
+                MulticastListener { handle: multicast_handle, waker: shutdown_waker, stop },
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Returns once the thread has ended, so the socket is closed and its
+    /// group membership released before the caller can rejoin the same group.
+    pub(crate) fn stop_user_multicast_traffic(&self, group: Ipv4Addr) -> RtpsResult<()> {
+        let listener = match self.multicast_listeners.lock() {
+            Ok(mut listener_guard) => listener_guard.remove(&group),
+            Err(e) => return Err(RtpsError::new(RtpsErrorCode::LockError, e.to_string())),
+        };
+
+        let Some(listener) = listener else {
+            return Ok(());
+        };
+
+        listener.stop.store(true, Ordering::Release);
+        if let Some(waker) = listener.waker.get() {
+            let _ = waker.wake();
+        }
+        listener.handle.join().map_err(|_| RtpsError::new(RtpsErrorCode::ThreadJoinError, None))?;
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn multicast_listening_groups(&self) -> Vec<Ipv4Addr> {
+        let mut groups: Vec<Ipv4Addr> = match self.multicast_listeners.lock() {
+            Ok(listener_guard) => listener_guard.keys().copied().collect(),
+            Err(_) => Vec::new(),
+        };
+        groups.sort_by_key(|group| group.octets());
+        groups
+    }
 }
 
 // Writer Message Sending (Local Writer -> Remote Reader)
@@ -803,7 +1040,7 @@ impl UserLogic {
 
         // Pre-collect and store the information required for wire-level transmission
         // to minimize the duration of `writer_cache` and `reader_proxies`.
-        struct SendPlan {
+        struct ResendPlan {
             locators: Vec<Locator>,
             group_id: EntityId,
             reliable: bool,
@@ -874,7 +1111,7 @@ impl UserLogic {
             reader_proxy.empty_requested_changes();
 
             let last_sn = cache_guard.get_seq_num_max().unwrap_or(SequenceNumber::ZERO);
-            SendPlan {
+            ResendPlan {
                 locators: reader_proxy.unicast_locator_list().to_vec(),
                 group_id: reader_proxy.remote_group_entity_id(),
                 reliable: reader_proxy.is_reliable(),
@@ -889,7 +1126,7 @@ impl UserLogic {
         }
 
         // Serialize and send outside both locks, reusing one buffer.
-        let SendPlan { locators, group_id, reliable, requested_change_types, first_sn, last_sn } =
+        let ResendPlan { locators, group_id, reliable, requested_change_types, first_sn, last_sn } =
             plan;
         let piggyback = reliable && !stateful_writer.disable_piggyback_heartbeat();
 
@@ -1197,31 +1434,418 @@ impl UserLogic {
         Ok(())
     }
 
+    /// Send one ReaderProxy's planned messages. Returns whether a piggyback HEARTBEAT
+    /// reached that reader.
+    #[allow(clippy::too_many_arguments)]
+    fn send_reader_plan(
+        &self,
+        writer: &StatefulWriter,
+        history_cache: &WriterHistoryCache,
+        participant: &Participant,
+        windows: &mut SendWindows,
+        send_buffer: &mut Vec<u8>,
+        reader_guid: Guid,
+        plan: SendPlan,
+        first_sn: Option<SequenceNumber>,
+        last_sn: Option<SequenceNumber>,
+        max_message_size: usize,
+    ) -> RtpsResult<bool> {
+        if plan.unsent_change_types.is_empty() {
+            return Ok(false);
+        }
+
+        // Serialize and send each message outside reader_proxies.
+        let SendPlan {
+            locators,
+            group_id,
+            reliable,
+            piggyback,
+            content_filter,
+            unsent_change_types,
+        } = plan;
+        let mut data_sent = false;
+        for change_type in unsent_change_types {
+            match change_type {
+                UnsentChangeType::Gap(start, end) => {
+                    match MessageCreator::create_gap_msg_consecutive(
+                        participant.guid(),
+                        reader_guid,
+                        reader_guid.entity_id(),
+                        writer.endpoint_id(),
+                        start,
+                        end,
+                        writer.create_gap_group_info(history_cache, start, end),
+                    ) {
+                        Ok(buffer) => {
+                            if let Err(e) =
+                                self.send_rtps_message_to_locators(locators.iter(), &buffer[..])
+                            {
+                                warn!("[Data] Failed to send GAP: {:?}", e);
+                            }
+                        }
+                        Err(e) => warn!("[Data] Failed to build GAP: {:?}", e),
+                    }
+                }
+                UnsentChangeType::Data(a_change_seq_num) => {
+                    let Some(a_change) = history_cache.get_change(a_change_seq_num) else {
+                        warn!(
+                            "[Data] Failed to find change in history cache for seq_num: {}",
+                            a_change_seq_num
+                        );
+                        continue;
+                    };
+
+                    let (first_sn, last_sn) = match (first_sn, last_sn) {
+                        (Some(first), Some(last)) => (first, last),
+                        _ => {
+                            return Err(RtpsError::new(
+                                RtpsErrorCode::DataNotSet,
+                                "Writer cache should not be empty while sending DATA",
+                            ))
+                        }
+                    };
+
+                    if a_change.is_fragmented() {
+                        let timestamp = Utc::now();
+                        let total_fragments = a_change.total_fragments();
+                        let frags_per_msg: NonZeroU32 =
+                            a_change.fragments_per_submessage(max_message_size).into();
+                        let plan = fragment_send_plan(&[(1, total_fragments)], frags_per_msg);
+
+                        // Bound the burst by this participant's receive buffer; what is left
+                        // over is dropped and re-requested off the window's heartbeat.
+                        let plan = windows.bound_plan_to_window(
+                            participant,
+                            reader_guid.prefix(),
+                            reliable,
+                            plan,
+                            a_change.fragment_size() as usize,
+                            a_change.data_value().len(),
+                            self.locators_to_send_to(locators.iter()).len(),
+                            reliable && piggyback,
+                        );
+
+                        for (fragment_num, count, is_last) in plan {
+                            let Some(fragment_data) =
+                                a_change.get_fragment_range_data(fragment_num, count as u16)
+                            else {
+                                continue;
+                            };
+
+                            // The heartbeat rides the last datagram of the window, not only
+                            // the last of the sample, or the reader has no trigger to re-ask.
+                            let heartbeat_info = if reliable && piggyback && is_last {
+                                Some((
+                                    writer.next_heartbeat_count(),
+                                    first_sn,
+                                    last_sn,
+                                    false,
+                                    false,
+                                    writer.create_heartbeat_group_info(
+                                        history_cache,
+                                        first_sn,
+                                        last_sn,
+                                    ),
+                                ))
+                            } else {
+                                None
+                            };
+
+                            if self
+                                .send_data_frag_to_locators(
+                                    locators.iter(),
+                                    &a_change,
+                                    reader_guid,
+                                    group_id,
+                                    writer.endpoint_id(),
+                                    fragment_num,
+                                    count as u16,
+                                    fragment_data,
+                                    heartbeat_info,
+                                    timestamp,
+                                    send_buffer,
+                                )
+                                .is_ok()
+                            {
+                                data_sent = true;
+                            }
+                        }
+                    } else {
+                        let heartbeat_info = if reliable && piggyback {
+                            Some((
+                                writer.next_heartbeat_count(),
+                                first_sn,
+                                last_sn,
+                                false,
+                                false,
+                                writer.create_heartbeat_group_info(
+                                    history_cache,
+                                    first_sn,
+                                    last_sn,
+                                ),
+                            ))
+                        } else {
+                            None
+                        };
+
+                        MessageCreator::create_data_msg(
+                            &a_change,
+                            reader_guid,
+                            group_id,
+                            writer.endpoint_id(),
+                            heartbeat_info,
+                            true, // Use inline QoS (default)
+                            content_filter.clone(),
+                            send_buffer,
+                        )
+                        .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
+
+                        if self.send_rtps_message_to_locators(locators.iter(), send_buffer).is_ok()
+                        {
+                            data_sent = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(data_sent && piggyback)
+    }
+
+    /// Serve one multicast group: a single datagram per eligible sample, and unicast for
+    /// everything the group cannot carry. `members` holds (GUID, starting position, reliable)
+    /// per member and must be sorted by GUID.
+    #[allow(clippy::too_many_arguments)]
+    fn send_unsent_changes_to_reader_proxy_group(
+        &self,
+        writer: &StatefulWriter,
+        history_cache: &WriterHistoryCache,
+        participant: &Participant,
+        group_locator: &Locator,
+        members: &[(Guid, SequenceNumber, bool)],
+        piggyback: bool,
+        windows: &mut SendWindows,
+        send_buffer: &mut Vec<u8>,
+        max_message_size: usize,
+    ) -> RtpsResult<Vec<Guid>> {
+        let first_sn = history_cache.get_seq_num_min();
+        let last_sn = history_cache.get_seq_num_max();
+        let mut readers_with_sent_data: Vec<Guid> = Vec::new();
+        let group_start =
+            group_start_sequence_number(members.iter().map(|&(_, start_sn, _)| start_sn));
+
+        // A member that joined behind the group is filled over unicast first, so the group
+        // send can start from a single sequence number.
+        if members.iter().any(|&(_, start_sn, _)| start_sn != group_start) {
+            readers_with_sent_data.extend(self.send_group_members_up_to(
+                writer,
+                history_cache,
+                participant,
+                members,
+                group_start,
+                piggyback,
+                windows,
+                send_buffer,
+                first_sn,
+                last_sn,
+                max_message_size,
+            )?);
+        }
+
+        let is_piggyback_wanted = piggyback && members.iter().any(|&(_, _, reliable)| reliable);
+        let mut is_any_heartbeat_sent = false;
+
+        let mut group_sent_sn = group_start;
+        while let Some(change) = history_cache.next_change_after(group_sent_sn) {
+            let change_sn = change.sequence_number();
+
+            if !group_can_carry_change(&change, group_sent_sn) {
+                // The hole below the change needs a GAP, and only per-reader state knows how
+                // far back it runs, so the single-reader path is handed the change.
+                self.advance_group_highest_sent_change_sn(writer, members, group_sent_sn)?;
+                readers_with_sent_data.extend(self.send_group_members_up_to(
+                    writer,
+                    history_cache,
+                    participant,
+                    members,
+                    change_sn,
+                    piggyback,
+                    windows,
+                    send_buffer,
+                    first_sn,
+                    last_sn,
+                    max_message_size,
+                )?);
+
+                group_sent_sn = change_sn;
+                continue;
+            }
+
+            let heartbeat_info = match (is_piggyback_wanted, first_sn, last_sn) {
+                (true, Some(first), Some(last)) => Some((
+                    writer.next_heartbeat_count(),
+                    first,
+                    last,
+                    false,
+                    false,
+                    writer.create_heartbeat_group_info(history_cache, first, last),
+                )),
+                _ => None,
+            };
+
+            let is_heartbeat_sent = if change.is_fragmented() {
+                let frags_per_msg: NonZeroU32 =
+                    change.fragments_per_submessage(max_message_size).into();
+                let plan = fragment_send_plan(&[(1, change.total_fragments())], frags_per_msg);
+
+                self.send_data_frag_to_group(
+                    &change,
+                    writer.endpoint_id(),
+                    group_locator,
+                    &plan,
+                    heartbeat_info,
+                    Utc::now(),
+                    send_buffer,
+                )
+            } else {
+                let carries_heartbeat = heartbeat_info.is_some();
+                match MessageCreator::create_data_msg_multicast(
+                    &change,
+                    writer.endpoint_id(),
+                    heartbeat_info,
+                    true, // Use inline QoS (default)
+                    send_buffer,
+                ) {
+                    Ok(()) => match self.send_rtps_message_to_locators(
+                        std::slice::from_ref(group_locator),
+                        send_buffer,
+                    ) {
+                        Ok(_) => carries_heartbeat,
+                        Err(e) => {
+                            warn!("[Data] Failed to send multicast DATA message: {:?}", e);
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        warn!("[Data] Failed to create multicast DATA message: {}", e);
+                        false
+                    }
+                }
+            };
+
+            is_any_heartbeat_sent |= is_heartbeat_sent;
+
+            group_sent_sn = change_sn;
+        }
+
+        self.advance_group_highest_sent_change_sn(writer, members, group_sent_sn)?;
+
+        if is_any_heartbeat_sent {
+            readers_with_sent_data.extend(
+                members
+                    .iter()
+                    .filter(|&&(_, _, reliable)| reliable)
+                    .map(|&(reader_guid, _, _)| reader_guid),
+            );
+        }
+
+        Ok(readers_with_sent_data)
+    }
+
+    /// Send each group member whatever it still owes up to `upper_bound`, over unicast.
+    /// `members` must be sorted by GUID.
+    #[allow(clippy::too_many_arguments)]
+    fn send_group_members_up_to(
+        &self,
+        writer: &StatefulWriter,
+        history_cache: &WriterHistoryCache,
+        participant: &Participant,
+        members: &[(Guid, SequenceNumber, bool)],
+        upper_bound: SequenceNumber,
+        piggyback: bool,
+        windows: &mut SendWindows,
+        send_buffer: &mut Vec<u8>,
+        first_sn: Option<SequenceNumber>,
+        last_sn: Option<SequenceNumber>,
+        max_message_size: usize,
+    ) -> RtpsResult<Vec<Guid>> {
+        let plans: Vec<(Guid, SendPlan)> = {
+            let reader_proxies_lock = writer.reader_proxies();
+            let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
+                RtpsError::new(
+                    RtpsErrorCode::LockError,
+                    "[Data] Failed to acquire reader proxies lock",
+                )
+            })?;
+
+            reader_proxies
+                .iter_mut()
+                .filter(|rp| {
+                    members
+                        .binary_search_by_key(&rp.remote_reader_guid(), |&(reader_guid, _, _)| {
+                            reader_guid
+                        })
+                        .is_ok()
+                })
+                .filter_map(|rp| {
+                    let reader_guid = rp.remote_reader_guid();
+                    plan_reader_proxy(rp, history_cache, piggyback, Some(upper_bound))
+                        .map(|plan| (reader_guid, plan))
+                })
+                .collect()
+        };
+
+        let mut readers_with_sent_data = Vec::new();
+        for (reader_guid, plan) in plans {
+            if self.send_reader_plan(
+                writer,
+                history_cache,
+                participant,
+                windows,
+                send_buffer,
+                reader_guid,
+                plan,
+                first_sn,
+                last_sn,
+                max_message_size,
+            )? {
+                readers_with_sent_data.push(reader_guid);
+            }
+        }
+        Ok(readers_with_sent_data)
+    }
+
+    /// `members` must be sorted by GUID.
+    fn advance_group_highest_sent_change_sn(
+        &self,
+        writer: &StatefulWriter,
+        members: &[(Guid, SequenceNumber, bool)],
+        sent_sn: SequenceNumber,
+    ) -> RtpsResult<()> {
+        let reader_proxies_lock = writer.reader_proxies();
+        let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
+            RtpsError::new(RtpsErrorCode::LockError, "[Data] Failed to acquire reader proxies lock")
+        })?;
+
+        for reader_proxy in reader_proxies.iter_mut().filter(|rp| {
+            members
+                .binary_search_by_key(&rp.remote_reader_guid(), |&(reader_guid, _, _)| reader_guid)
+                .is_ok()
+        }) {
+            if reader_proxy.highest_sent_change_sn() < sent_sn {
+                reader_proxy.set_highest_sent_change_sn(sent_sn);
+            }
+        }
+
+        Ok(())
+    }
+
     fn send_unsent_changes_of_stateful_writer(
         &self,
         writer: &StatefulWriter,
         history_cache: &WriterHistoryCache,
     ) -> RtpsResult<()> {
         let participant = self.get_upgraded_participant()?;
-
-        enum UnsentChangeType {
-            Gap(SequenceNumber, SequenceNumber),
-            Data(SequenceNumber),
-        }
-
-        // Pre-collect and store the information required for wire-level transmission
-        // to minimize the duration of `reader_proxies`.
-        struct SendPlan {
-            // Copied out because the sends happen after `reader_proxies` is released; inline
-            // up to four locators so the copy does not allocate.
-            locators: SmallVec<[Locator; 4]>,
-            group_id: EntityId,
-            reliable: bool,
-            piggyback: bool,
-            content_filter:
-                Option<crate::rtps::builtin::data::content_filtered_topic::ContentFilterInfo>,
-            unsent_change_types: Vec<UnsentChangeType>,
-        }
 
         let first_sn = history_cache.get_seq_num_min();
         let last_sn = history_cache.get_seq_num_max();
@@ -1242,13 +1866,13 @@ impl UserLogic {
             })?
             .acquire();
 
-        // Plan every reader in ONE pass under a single lock.
-        //
-        // Batching across readers needs every plan in hand before anything goes out,
-        // so the plans are collected first. Nothing is sent while the lock is held -
-        // the property the pre-collect exists for - and the per-reader re-lock plus
-        // linear `find` (O(N^2) in fan-out) disappears with it.
-        let plans: Vec<(Guid, SendPlan)> = {
+        let piggyback = !writer.disable_piggyback_heartbeat();
+
+        // One pass under one lock: a reader no group can serve is planned on the spot, and a
+        // group member records the position it starts from, which the group's common starting
+        // point is derived from, and whether it is reliable, so the group send needs no second
+        // look at the proxies for it. Nothing is sent while the lock is held.
+        let (mut multicast_groups, plans) = {
             let reader_proxies_lock = writer.reader_proxies();
             let mut reader_proxies = reader_proxies_lock.lock().map_err(|_| {
                 RtpsError::new(
@@ -1257,100 +1881,51 @@ impl UserLogic {
                 )
             })?;
 
-            let mut plans: Vec<(Guid, SendPlan)> = Vec::with_capacity(reader_proxies.len());
-            for reader_proxy in reader_proxies.iter_mut() {
-                let reader_guid = reader_proxy.remote_reader_guid();
-                let reliable = reader_proxy.is_reliable();
-                let piggyback = !writer.disable_piggyback_heartbeat();
-                let mut unsent_change_types: Vec<UnsentChangeType> = Vec::new();
-
-                loop {
-                    let a_change_seq_num = reader_proxy.next_unsent_change(history_cache);
-                    if a_change_seq_num == SequenceNumber::UNKNOWN {
-                        break;
+            let mut plans: Vec<(Guid, SendPlan)> = Vec::new();
+            let multicast_groups = group_targets_by_multicast(
+                reader_proxies.iter_mut(),
+                |rp| {
+                    (rp.subscription_builtin_topic_data(), rp.content_filter_signatures().is_some())
+                },
+                |group, reader_unicast_locators| {
+                    self.transport.can_reach_group(group, reader_unicast_locators)
+                },
+                |rp| {
+                    (
+                        rp.remote_reader_guid(),
+                        std::cmp::max(rp.highest_sent_change_sn(), rp.last_irrelevant_sn()),
+                        rp.is_reliable(),
+                    )
+                },
+                |rp| {
+                    let reader_guid = rp.remote_reader_guid();
+                    if let Some(plan) = plan_reader_proxy(rp, history_cache, piggyback, None) {
+                        plans.push((reader_guid, plan));
                     }
-
-                    // RTPS 2.5 - 8.4.9.1.4 GAP the hole below the next change (reliable only).
-                    if reader_proxy.highest_sent_change_sn() != SequenceNumber::UNKNOWN
-                        && a_change_seq_num > reader_proxy.highest_sent_change_sn() + 1
-                        && reliable
-                    {
-                        unsent_change_types.push(UnsentChangeType::Gap(
-                            reader_proxy.highest_sent_change_sn() + 1,
-                            SequenceNumber::from_i64(a_change_seq_num.to_i64() - 1),
-                        ));
-                    }
-
-                    if let Some(a_change) = history_cache.get_change(a_change_seq_num) {
-                        // Directed at another reader: send nothing. Count it acknowledged when
-                        // nothing older is outstanding, so it draws no heartbeat; the GAP for it
-                        // rides this reader's next directed DATA.
-                        if a_change.directed_to().is_some_and(|target| target != reader_guid) {
-                            if reader_proxy.max_acked_sn().to_i64() >= a_change_seq_num.to_i64() - 1
-                            {
-                                reader_proxy.acked_changes_set(a_change_seq_num);
-                            }
-                            reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
-                            continue;
-                        }
-
-                        // A change in a coherent set whose first sequence number was GAPped can never
-                        // complete on this reader; answer with GAP so no DATA references a gapped set start.
-                        if reader_proxy.is_change_in_gapped_coherent_set(&a_change) {
-                            if reliable {
-                                unsent_change_types.push(UnsentChangeType::Gap(
-                                    a_change_seq_num,
-                                    a_change_seq_num,
-                                ));
-                            }
-                            reader_proxy.extend_last_irrelevant_sn(a_change_seq_num);
-                            reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
-                            continue;
-                        }
-
-                        // The heartbeat riding this DATA covers the whole history, including
-                        // changes never sent here because they were for other readers.
-                        if a_change.directed_to() == Some(reader_guid) {
-                            if reliable {
-                                for (start, end) in directed_elsewhere_runs(
-                                    history_cache,
-                                    reader_guid,
-                                    reader_proxy.last_gapped_elsewhere_sn(),
-                                    a_change_seq_num,
-                                ) {
-                                    unsent_change_types.push(UnsentChangeType::Gap(start, end));
-                                }
-                            }
-                            reader_proxy.set_last_gapped_elsewhere_sn(a_change_seq_num);
-                        }
-                        unsent_change_types.push(UnsentChangeType::Data(a_change_seq_num));
-                    } else {
-                        warn!(
-                            "[Data] Failed to find change in history cache for seq_num: {}",
-                            a_change_seq_num
-                        );
-                    }
-
-                    reader_proxy.set_highest_sent_change_sn(a_change_seq_num);
-                }
-
-                plans.push((
-                    reader_guid,
-                    SendPlan {
-                        locators: reader_proxy.unicast_locator_list().iter().cloned().collect(),
-                        group_id: reader_proxy.remote_group_entity_id(),
-                        reliable,
-                        piggyback,
-                        content_filter: reader_proxy.generate_content_filter_info(),
-                        unsent_change_types,
-                    },
-                ));
-            }
-            plans
+                },
+            );
+            (multicast_groups, plans)
         };
 
         // Readers whose DATA reached the wire.
         let mut readers_with_sent_data: Vec<Guid> = Vec::new();
+
+        // Readers reachable on a group locator: one datagram serves the whole group.
+        for group in &mut multicast_groups {
+            group.reader_list.sort_unstable_by_key(|&(reader_guid, _, _)| reader_guid);
+
+            readers_with_sent_data.extend(self.send_unsent_changes_to_reader_proxy_group(
+                writer,
+                history_cache,
+                &participant,
+                &group.locator,
+                &group.reader_list,
+                piggyback,
+                &mut windows,
+                &mut send_buffer,
+                max_message_size,
+            )?);
+        }
 
         //---------------------------------------------------------------------
         // Batched path: one datagram per destination participant.
@@ -1543,168 +2118,18 @@ impl UserLogic {
         // Original per-reader path for everything the batcher left behind.
         //---------------------------------------------------------------------
         for (reader_guid, plan) in deferred {
-            if plan.unsent_change_types.is_empty() {
-                continue;
-            }
-
-            // Serialize and send each message outside reader_proxies.
-            let SendPlan {
-                locators,
-                group_id,
-                reliable,
-                piggyback,
-                content_filter,
-                unsent_change_types,
-            } = plan;
-            let mut data_sent = false;
-            for change_type in unsent_change_types {
-                match change_type {
-                    UnsentChangeType::Gap(start, end) => {
-                        match MessageCreator::create_gap_msg_consecutive(
-                            participant.guid(),
-                            reader_guid,
-                            reader_guid.entity_id(),
-                            writer.endpoint_id(),
-                            start,
-                            end,
-                            writer.create_gap_group_info(history_cache, start, end),
-                        ) {
-                            Ok(buffer) => {
-                                if let Err(e) =
-                                    self.send_rtps_message_to_locators(locators.iter(), &buffer[..])
-                                {
-                                    warn!("[Data] Failed to send GAP: {:?}", e);
-                                }
-                            }
-                            Err(e) => warn!("[Data] Failed to build GAP: {:?}", e),
-                        }
-                    }
-                    UnsentChangeType::Data(a_change_seq_num) => {
-                        let Some(a_change) = history_cache.get_change(a_change_seq_num) else {
-                            warn!(
-                                "[Data] Failed to find change in history cache for seq_num: {}",
-                                a_change_seq_num
-                            );
-                            continue;
-                        };
-
-                        let (first_sn, last_sn) = match (first_sn, last_sn) {
-                            (Some(first), Some(last)) => (first, last),
-                            _ => {
-                                return Err(RtpsError::new(
-                                    RtpsErrorCode::DataNotSet,
-                                    "Writer cache should not be empty while sending DATA",
-                                ))
-                            }
-                        };
-
-                        if a_change.is_fragmented() {
-                            let timestamp = Utc::now();
-                            let total_fragments = a_change.total_fragments();
-                            let frags_per_msg: NonZeroU32 =
-                                a_change.fragments_per_submessage(max_message_size).into();
-                            let plan = fragment_send_plan(&[(1, total_fragments)], frags_per_msg);
-
-                            // Bound the burst by this participant's receive buffer; what is left
-                            // over is dropped and re-requested off the window's heartbeat.
-                            let plan = windows.bound_plan_to_window(
-                                &participant,
-                                reader_guid.prefix(),
-                                reliable,
-                                plan,
-                                a_change.fragment_size() as usize,
-                                a_change.data_value().len(),
-                                self.locators_to_send_to(locators.iter()).len(),
-                                reliable && piggyback,
-                            );
-
-                            for (fragment_num, count, is_last) in plan {
-                                let Some(fragment_data) =
-                                    a_change.get_fragment_range_data(fragment_num, count as u16)
-                                else {
-                                    continue;
-                                };
-
-                                // The heartbeat rides the last datagram of the window, not only
-                                // the last of the sample, or the reader has no trigger to re-ask.
-                                let heartbeat_info = if reliable && piggyback && is_last {
-                                    Some((
-                                        writer.next_heartbeat_count(),
-                                        first_sn,
-                                        last_sn,
-                                        false,
-                                        false,
-                                        writer.create_heartbeat_group_info(
-                                            history_cache,
-                                            first_sn,
-                                            last_sn,
-                                        ),
-                                    ))
-                                } else {
-                                    None
-                                };
-
-                                if self
-                                    .send_data_frag_to_locators(
-                                        locators.iter(),
-                                        &a_change,
-                                        reader_guid,
-                                        group_id,
-                                        writer.endpoint_id(),
-                                        fragment_num,
-                                        count as u16,
-                                        fragment_data,
-                                        heartbeat_info,
-                                        timestamp,
-                                        &mut send_buffer,
-                                    )
-                                    .is_ok()
-                                {
-                                    data_sent = true;
-                                }
-                            }
-                        } else {
-                            let heartbeat_info = if reliable && piggyback {
-                                Some((
-                                    writer.next_heartbeat_count(),
-                                    first_sn,
-                                    last_sn,
-                                    false,
-                                    false,
-                                    writer.create_heartbeat_group_info(
-                                        history_cache,
-                                        first_sn,
-                                        last_sn,
-                                    ),
-                                ))
-                            } else {
-                                None
-                            };
-
-                            MessageCreator::create_data_msg(
-                                &a_change,
-                                reader_guid,
-                                group_id,
-                                writer.endpoint_id(),
-                                heartbeat_info,
-                                true, // Use inline QoS (default)
-                                content_filter.clone(),
-                                &mut send_buffer,
-                            )
-                            .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
-
-                            if self
-                                .send_rtps_message_to_locators(locators.iter(), &send_buffer)
-                                .is_ok()
-                            {
-                                data_sent = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if data_sent && piggyback {
+            if self.send_reader_plan(
+                writer,
+                history_cache,
+                &participant,
+                &mut windows,
+                &mut send_buffer,
+                reader_guid,
+                plan,
+                first_sn,
+                last_sn,
+                max_message_size,
+            )? {
                 readers_with_sent_data.push(reader_guid);
             }
         }
@@ -1743,14 +2168,131 @@ impl UserLogic {
         Ok(())
     }
 
+    /// Send one change to one reader locator, as DATA or as a DATA_FRAG burst.
+    fn send_change_to_reader_locator(
+        &self,
+        change: &CacheChange,
+        reader_locator: &ReaderLocatorTarget,
+        writer_entity_id: EntityId,
+        max_message_size: usize,
+        send_buffer: &mut Vec<u8>,
+    ) {
+        if change.is_fragmented() {
+            let timestamp = Utc::now();
+            let total_fragments = change.total_fragments();
+            let frags_per_msg: NonZeroU32 =
+                change.fragments_per_submessage(max_message_size).into();
+
+            // A stateless writer's reader locators are not reliability-tracked, so
+            // there is no heartbeat to piggyback and the plan's `is_last` is unused.
+            // No receive window either: with no heartbeat and no repair path, a bounded
+            // burst would drop the remainder with nothing able to ask for it back.
+            for (fragment_num, count, _is_last) in
+                fragment_send_plan(&[(1, total_fragments)], frags_per_msg)
+            {
+                let Some(fragment_data) =
+                    change.get_fragment_range_data(fragment_num, count as u16)
+                else {
+                    continue;
+                };
+
+                if let Err(e) = self.send_data_frag_to_locators(
+                    std::slice::from_ref(&reader_locator.locator),
+                    change,
+                    Guid::new(reader_locator.guid_prefix, EntityId::PARTICIPANT),
+                    reader_locator.remote_entity_id,
+                    writer_entity_id,
+                    fragment_num,
+                    count as u16,
+                    fragment_data,
+                    None,
+                    timestamp,
+                    send_buffer,
+                ) {
+                    warn!("Failed to send DATA_FRAG message: {:?}", e);
+                }
+            }
+        } else {
+            match MessageCreator::create_data_msg(
+                change,
+                Guid::new(reader_locator.guid_prefix, EntityId::PARTICIPANT),
+                reader_locator.remote_entity_id,
+                writer_entity_id,
+                None, // No heartbeat
+                true, // Use inline QoS (default)
+                None, // No content filter for stateless writer
+                send_buffer,
+            ) {
+                Ok(()) => {
+                    if let Err(e) = self.send_rtps_message_to_locators(
+                        std::slice::from_ref(&reader_locator.locator),
+                        send_buffer,
+                    ) {
+                        warn!("Failed to send DATA message: {:?}", e);
+                        // Continue sending other messages instead of aborting
+                    }
+                }
+                Err(e) => warn!("Failed to create DATA message: {}", e),
+            }
+        }
+    }
+
+    /// One datagram per multicast group for the samples a group can carry, one per
+    /// reader locator for everything else.
+    ///
+    /// A fragmented sample goes out as one DATA_FRAG burst covering every fragment. No
+    /// receive window bounds it: a best-effort reader never asks for what it missed, so a
+    /// fragment held back here would be lost outright rather than deferred.
+    fn send_change_to_multicast_group(
+        &self,
+        change: &CacheChange,
+        group_locator: &Locator,
+        writer_entity_id: EntityId,
+        max_message_size: usize,
+        send_buffer: &mut Vec<u8>,
+    ) {
+        if change.is_fragmented() {
+            let frags_per_msg: NonZeroU32 =
+                change.fragments_per_submessage(max_message_size).into();
+            let plan = fragment_send_plan(&[(1, change.total_fragments())], frags_per_msg);
+            self.send_data_frag_to_group(
+                change,
+                writer_entity_id,
+                group_locator,
+                &plan,
+                None,
+                Utc::now(),
+                send_buffer,
+            );
+        } else {
+            match MessageCreator::create_data_msg_multicast(
+                change,
+                writer_entity_id,
+                None,
+                true, // Use inline QoS (default)
+                send_buffer,
+            ) {
+                Ok(()) => {
+                    if let Err(e) = self.send_rtps_message_to_locators(
+                        std::slice::from_ref(group_locator),
+                        send_buffer,
+                    ) {
+                        warn!("[Data] Failed to send multicast DATA message: {:?}", e);
+                    }
+                }
+                Err(e) => warn!("[Data] Failed to create multicast DATA message: {}", e),
+            }
+        }
+    }
+
     fn send_unsent_changes_of_stateless_writer(
         &self,
         writer: &StatelessWriter,
         cache: &WriterHistoryCache,
     ) -> RtpsResult<()> {
-        // Plan under the lock with only what the send needs; a ReaderLocator also carries the
-        // reader's whole SubscriptionBuiltinTopicData, which is not worth copying per write.
-        let reader_tasks: Vec<(StatelessSendTarget, Vec<Arc<CacheChange>>)> = {
+        // Grouped while the subscription data is borrowed under the lock, so that no send runs
+        // while it is held and the snapshot carries only what goes on the wire.
+        let (targets, multicast_groups, unicast_only_indices) = {
             let reader_locators = writer.reader_locator();
             let reader_locators_guard = reader_locators.lock().map_err(|e| {
                 RtpsError::new(
@@ -1759,34 +2301,35 @@ impl UserLogic {
                 )
             })?;
 
-            let mut tasks = Vec::new();
-            for reader_locator in reader_locators_guard.iter() {
-                let mut changes_to_send = Vec::new();
-                let mut current_sn = reader_locator.highest_sent_change_sn();
-
-                // Collect cache changes not yet sent to the Remote Reader (Arc clone occurs)
-                while let Some(change) = cache.next_change_after(current_sn) {
-                    current_sn = change.sequence_number();
-                    changes_to_send.push(change);
-                }
-
-                if !changes_to_send.is_empty() {
-                    tasks.push((StatelessSendTarget::of(reader_locator), changes_to_send));
-                }
+            let has_unsent_change = reader_locators_guard.iter().any(|reader_locator| {
+                cache.next_change_after(reader_locator.highest_sent_change_sn()).is_some()
+            });
+            if !has_unsent_change {
+                return Ok(());
             }
-            tasks
+
+            let mut unicast_only_indices: Vec<usize> = Vec::new();
+            let multicast_groups = group_targets_by_multicast(
+                reader_locators_guard.iter().enumerate(),
+                |&(_, reader_locator)| (reader_locator.subscription_builtin_topic_data(), false),
+                |group, reader_unicast_locators| {
+                    self.transport.can_reach_group(group, reader_unicast_locators)
+                },
+                |(index, _)| index,
+                |(index, _)| unicast_only_indices.push(index),
+            );
+            let targets: Vec<ReaderLocatorTarget> =
+                reader_locators_guard.iter().map(ReaderLocatorTarget::new).collect();
+
+            (targets, multicast_groups, unicast_only_indices)
         };
 
-        if reader_tasks.is_empty() {
-            return Ok(()); // Nothing to send
-        }
-
         let participant = self.get_upgraded_participant()?;
+        let writer_entity_id = writer.endpoint_id();
 
         // Read once per call: bounds how many fragments ride in one DATA_FRAG.
         let max_message_size = crate::common::env::send_max_message_size();
 
-        // One buffer for the whole call, handed back on every exit.
         let mut send_buffer = participant
             .wire_buffer_pool()
             .lock()
@@ -1794,108 +2337,103 @@ impl UserLogic {
                 RtpsError::new(RtpsErrorCode::LockError, "Failed to lock wire buffer pool")
             })?
             .acquire();
-        let send_result =
-            self.send_stateless_plan(writer, &reader_tasks, max_message_size, &mut send_buffer);
+
+        let mut highest_sent: Vec<SequenceNumber> =
+            targets.iter().map(|target| target.highest_sent_change_sn).collect();
+
+        for group in &multicast_groups {
+            let group_start = group
+                .reader_list
+                .iter()
+                .map(|&index| highest_sent[index])
+                .max()
+                .unwrap_or(SequenceNumber::UNKNOWN);
+
+            // A Reader that joined behind the group is filled over unicast first, so the
+            // group send can start from a single sequence number.
+            for &index in &group.reader_list {
+                while let Some(change) = cache.next_change_after(highest_sent[index]) {
+                    if change.sequence_number() > group_start {
+                        break;
+                    }
+
+                    self.send_change_to_reader_locator(
+                        &change,
+                        &targets[index],
+                        writer_entity_id,
+                        max_message_size,
+                        &mut send_buffer,
+                    );
+                    highest_sent[index] = change.sequence_number();
+                }
+            }
+
+            let mut current_sn = group_start;
+            while let Some(change) = cache.next_change_after(current_sn) {
+                current_sn = change.sequence_number();
+
+                self.send_change_to_multicast_group(
+                    &change,
+                    &group.locator,
+                    writer_entity_id,
+                    max_message_size,
+                    &mut send_buffer,
+                );
+            }
+
+            for &index in &group.reader_list {
+                highest_sent[index] = current_sn;
+            }
+        }
+
+        // Readers with no usable group take one send per unicast locator.
+        for &index in &unicast_only_indices {
+            while let Some(change) = cache.next_change_after(highest_sent[index]) {
+                self.send_change_to_reader_locator(
+                    &change,
+                    &targets[index],
+                    writer_entity_id,
+                    max_message_size,
+                    &mut send_buffer,
+                );
+                highest_sent[index] = change.sequence_number();
+            }
+        }
+
         if let Ok(mut pool) = participant.wire_buffer_pool().lock() {
             pool.release(send_buffer);
         }
-        send_result?;
 
-        {
-            let reader_locators = writer.reader_locator();
-            let mut reader_locators_guard = reader_locators.lock().map_err(|e| {
+        // The list may have changed since the snapshot, so each entry is found by identity
+        // rather than by its position in the snapshot.
+        let advanced: HashMap<(GuidPrefix, EntityId, Locator), SequenceNumber> = targets
+            .iter()
+            .zip(&highest_sent)
+            .filter(|(target, sent_sn)| **sent_sn != target.highest_sent_change_sn)
+            .map(|(target, sent_sn)| (target.identity(), *sent_sn))
+            .collect();
+
+        if !advanced.is_empty() {
+            let reader_locators_lock = writer.reader_locator();
+            let mut reader_locators_guard = reader_locators_lock.lock().map_err(|e| {
                 RtpsError::new(
                     RtpsErrorCode::LockError,
                     format!("Failed to acquire reader_locators lock for update: {}", e),
                 )
             })?;
 
-            for (target, changes) in reader_tasks.iter() {
-                if let Some(last_change) = changes.last() {
-                    let last_sn = last_change.sequence_number();
-
-                    // Find and update matching reader_locator
-                    if let Some(reader_locator) =
-                        reader_locators_guard.iter_mut().find(|rl| target.matches(rl))
-                    {
-                        reader_locator.set_highest_sent_change_sn(last_sn);
-                    }
+            for reader_locator in reader_locators_guard.iter_mut() {
+                let identity = (
+                    reader_locator.guid_prefix(),
+                    reader_locator.remote_entity_id(),
+                    reader_locator.locator(),
+                );
+                if let Some(&sent_sn) = advanced.get(&identity) {
+                    reader_locator.set_highest_sent_change_sn(sent_sn);
                 }
             }
         }
 
-        Ok(())
-    }
-
-    /// Puts every planned change on the wire, one target at a time, reusing `send_buffer`.
-    /// A DATA that cannot be built aborts the call before any `highest_sent_change_sn` moves;
-    /// a DATA_FRAG that cannot be built is skipped. Transport errors are logged and skipped.
-    fn send_stateless_plan(
-        &self,
-        writer: &StatelessWriter,
-        tasks: &[(StatelessSendTarget, Vec<Arc<CacheChange>>)],
-        max_message_size: usize,
-        send_buffer: &mut Vec<u8>,
-    ) -> RtpsResult<()> {
-        for (target, changes) in tasks {
-            let destination = Guid::new(target.guid_prefix, EntityId::PARTICIPANT);
-            let locator = std::slice::from_ref(&target.locator);
-            for change in changes {
-                if change.is_fragmented() {
-                    let timestamp = Utc::now();
-                    let total_fragments = change.total_fragments();
-                    let frags_per_msg: NonZeroU32 =
-                        change.fragments_per_submessage(max_message_size).into();
-
-                    // A stateless writer's reader locators are not reliability-tracked, so
-                    // there is no heartbeat to piggyback and the plan's `is_last` is unused.
-                    // No receive window either: with no heartbeat and no repair path, a bounded
-                    // burst would drop the remainder with nothing able to ask for it back.
-                    for (fragment_num, count, _is_last) in
-                        fragment_send_plan(&[(1, total_fragments)], frags_per_msg)
-                    {
-                        let Some(fragment_data) =
-                            change.get_fragment_range_data(fragment_num, count as u16)
-                        else {
-                            continue;
-                        };
-
-                        if let Err(e) = self.send_data_frag_to_locators(
-                            locator,
-                            change,
-                            destination,
-                            target.remote_entity_id,
-                            writer.endpoint_id(),
-                            fragment_num,
-                            count as u16,
-                            fragment_data,
-                            None,
-                            timestamp,
-                            send_buffer,
-                        ) {
-                            warn!("Failed to send DATA_FRAG message: {:?}", e);
-                        }
-                    }
-                } else {
-                    MessageCreator::create_data_msg(
-                        change,
-                        destination,
-                        target.remote_entity_id,
-                        writer.endpoint_id(),
-                        None, // No heartbeat
-                        true, // Use inline QoS (default)
-                        None, // No content filter for stateless writer
-                        send_buffer,
-                    )
-                    .map_err(|e| RtpsError::new(RtpsErrorCode::Io, e.to_string()))?;
-
-                    if let Err(e) = self.send_rtps_message_to_locators(locator, send_buffer) {
-                        warn!("Failed to send DATA message: {:?}", e);
-                        // Continue sending other messages instead of aborting
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1938,6 +2476,63 @@ impl UserLogic {
                 .is_ok();
         }
         false
+    }
+
+    /// Send the planned fragment runs of one change to a multicast group, one datagram per run,
+    /// with `heartbeat_info` riding the run marked last. Returns whether that heartbeat went
+    /// out; a run that cannot be built or sent is skipped and repaired off a later heartbeat.
+    #[allow(clippy::too_many_arguments)]
+    fn send_data_frag_to_group(
+        &self,
+        change: &CacheChange,
+        writer_id: EntityId,
+        group_locator: &Locator,
+        plan: &[(u32, u32, bool)],
+        heartbeat_info: Option<(
+            u32,
+            SequenceNumber,
+            SequenceNumber,
+            bool,
+            bool,
+            Option<heartbeat::GroupInfo>,
+        )>,
+        timestamp: DateTime<Utc>,
+        send_buffer: &mut Vec<u8>,
+    ) -> bool {
+        let mut is_heartbeat_sent = false;
+        for &(fragment_num, count, is_last) in plan {
+            let Some(fragment_data) = change.get_fragment_range_data(fragment_num, count as u16)
+            else {
+                continue;
+            };
+
+            let run_heartbeat = if is_last { heartbeat_info } else { None };
+            let carries_heartbeat = run_heartbeat.is_some();
+
+            if let Err(e) = MessageCreator::create_data_frag_msg_multicast(
+                change,
+                writer_id,
+                fragment_num,
+                count as u16,
+                change.fragment_size() as u16,
+                change.data_value().len() as u32,
+                fragment_data,
+                run_heartbeat,
+                timestamp,
+                send_buffer,
+            ) {
+                warn!("[Data] Failed to create multicast DATA_FRAG message: {}", e);
+                continue;
+            }
+
+            match self
+                .send_rtps_message_to_locators(std::slice::from_ref(group_locator), send_buffer)
+            {
+                Ok(_) => is_heartbeat_sent |= carries_heartbeat,
+                Err(e) => warn!("[Data] Failed to send multicast DATA_FRAG message: {:?}", e),
+            }
+        }
+        is_heartbeat_sent
     }
 
     // Sending heartbeat message to all matched reader proxies of the given writer
@@ -3142,6 +3737,51 @@ impl UserLogic {
         Ok(matched_readers)
     }
 
+    fn deliver_data_change_to_reader(
+        &self,
+        reader: &Arc<dyn Reader + Send + Sync>,
+        remote_writer_guid: Guid,
+        data: &Data,
+        payload: &bytes::Bytes,
+        source_timestamp: Option<RtpsTime>,
+    ) -> RtpsResult<()> {
+        let mut change = match reader.reader_cache().lock() {
+            Ok(mut cache) => cache.acquire_change(),
+            Err(_) => {
+                return Err(RtpsError::new(
+                    RtpsErrorCode::LockError,
+                    "Failed to acquire reader cache lock",
+                ));
+            }
+        };
+        // SAFETY: just acquired from the pool above and not cloned since.
+        let change_mut = unsafe { acquired_mut(&mut change) };
+        change_mut.reset(
+            ChangeKind::Alive,
+            remote_writer_guid,
+            InstanceHandle::NIL,
+            data.writer_sn,
+            source_timestamp,
+        );
+        // Every matched reader shares the one detached copy made by the caller, so
+        // fanning out costs a refcount bump per reader, not a payload copy.
+        change_mut.set_shared_payload(payload.clone());
+
+        self.apply_writer_attributes_to_change(reader.clone(), remote_writer_guid, change_mut)?;
+
+        if let Some(inline_qos) = data.inline_qos() {
+            self.apply_inline_qos_to_change(&inline_qos, change_mut)?;
+        }
+
+        self.deliver_change_to_reader(
+            change,
+            reader.as_ref(),
+            data.writer_sn,
+            remote_writer_guid,
+            None,
+        )
+    }
+
     fn find_stateful_writer(
         &self,
         entity_id: EntityId,
@@ -3276,107 +3916,229 @@ impl UserLogic {
             writer_proxy.forget_fragments(seq_num);
         }
     }
+
+    /// Files the fragments of one DATA_FRAG into each given reader's own buffer and delivers
+    /// every sample that becomes complete. Which readers the datagram reaches is the caller's
+    /// decision, so unicast and multicast arrivals share this path.
+    fn store_fragments_for_readers(
+        &mut self,
+        readers: &[ReaderCallbackLease],
+        remote_writer_guid: Guid,
+        data_frag: &DataFrag,
+        source_timestamp: Option<RtpsTime>,
+    ) -> RtpsResult<()> {
+        let total_size = data_frag.sample_size;
+
+        let payload = data_frag.serialized_bytes();
+
+        // The key carries the reader, so the fragments go into each matched reader's own
+        // buffer. Completion is then single-reader: a buffer belongs to exactly one.
+        for reader in readers {
+            let key = (remote_writer_guid, reader.guid().entity_id(), data_frag.writer_sn);
+
+            // Only the fragments the buffer actually took. A submessage may claim more than
+            // its payload holds, and the ledger drives NACK_FRAG.
+            let mut accepted: Vec<u32> = Vec::new();
+
+            // One map lookup per reader, plus `remove` on completion. Only a DATA_FRAG that opens
+            // a buffer pays for the cap check, since `len` read-locks every shard.
+            let (total_fragments, complete) = {
+                let mut buffer = match self.fragment_buffers.get_mut(&key) {
+                    Some(buffer) => buffer,
+                    None => {
+                        let footprint = self.fragment_sample_footprint(
+                            remote_writer_guid,
+                            data_frag.reader_id,
+                            readers.len(),
+                            total_size,
+                        )?;
+                        if footprint > FRAGMENT_BUFFER_BYTES {
+                            warn!(
+                                "[UserLogic] Sample sn={:?} from {} needs {} bytes of reassembly buffers, over the {} byte budget; dropping its fragments",
+                                data_frag.writer_sn, remote_writer_guid, footprint, FRAGMENT_BUFFER_BYTES
+                            );
+                            continue;
+                        }
+                        self.evict_fragment_buffers_if_full(
+                            remote_writer_guid,
+                            readers,
+                            data_frag.writer_sn,
+                            total_size as usize,
+                        );
+                        let Some(new_buffer) = FragmentBuffer::new(
+                            data_frag.writer_sn,
+                            total_size,
+                            data_frag.fragment_size,
+                        ) else {
+                            warn!(
+                                "[UserLogic] Cannot allocate {} bytes to reassemble sn={:?} from {}; dropping its fragments",
+                                total_size, data_frag.writer_sn, remote_writer_guid
+                            );
+                            continue;
+                        };
+                        self.insert_fragment_buffer(key, new_buffer)
+                    }
+                };
+
+                if buffer.source_timestamp.is_none() {
+                    // timestamp does not be set in buffer.source_timestmap yet
+                    if let Some(ts) = source_timestamp {
+                        buffer.source_timestamp = Some(ts); // store source_timestamp from first fragment that equals to INFO_TS
+                    }
+                }
+
+                // The sample's inline QoS rides its first fragment, so keep it for assembly.
+                if buffer.inline_qos.is_none() {
+                    buffer.inline_qos = data_frag.inline_qos();
+                }
+
+                // Fragments are copied straight out of the datagram; a per-fragment `Bytes::slice`
+                // would only add a refcount round trip.
+                if let Some(serialized_bytes) = payload {
+                    let frag_size = data_frag.fragment_size as usize;
+                    let total_len = serialized_bytes.len();
+                    for i in 0..data_frag.fragments_in_submessage {
+                        let fragment_num = data_frag.fragment_starting_num + i as u32;
+                        let frag_data_start = i as usize * frag_size;
+                        // A submessage may claim more fragments than it carries; slicing past
+                        // the payload would panic.
+                        if frag_data_start >= total_len {
+                            break;
+                        }
+                        let frag_data_end = std::cmp::min(frag_data_start + frag_size, total_len);
+                        if buffer.copy_fragment_data(
+                            fragment_num,
+                            &serialized_bytes[frag_data_start..frag_data_end],
+                        ) {
+                            accepted.push(fragment_num);
+                        }
+                    }
+                }
+                (buffer.total_fragments, buffer.all_fragments_received())
+            }; // buffer RefMut is dropped here, releasing its shard
+
+            // Update this reader's ChangeFromWriter state from the buffer that just took them.
+            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
+                let writer_proxies = stateful_reader.writer_proxies();
+                let mut matched_writers = writer_proxies.lock().map_err(|e| {
+                    RtpsError::new(
+                        RtpsErrorCode::LockError,
+                        format!("Failed to acquire writer_proxies lock: {}", e),
+                    )
+                })?;
+
+                if let Some(writer_proxy) = matched_writers
+                    .iter_mut()
+                    .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
+                {
+                    // Update fragment information with what the buffer took
+                    writer_proxy.mark_frag_received(
+                        data_frag.writer_sn,
+                        total_fragments,
+                        accepted.iter().copied(),
+                    );
+                }
+            }
+
+            if !complete {
+                continue;
+            }
+            // complete here; delivery FragmentInfo's set is unused when is_complete
+            let received_fragments = FragmentSet::new();
+
+            // Move payload from buffer without cloning
+            let Some(mut buffer) = self.remove_fragment_buffer(&key) else {
+                continue;
+            };
+            let assembled_inline_qos = buffer.inline_qos.take();
+            let assembled_timestamp = buffer.source_timestamp;
+
+            let mut ownership_strength = None;
+            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
+                let writer_proxies = stateful_reader.writer_proxies();
+                let matched_writers = writer_proxies.lock().ok();
+                if let Some(guard) = matched_writers {
+                    if let Some(writer_proxy) =
+                        guard.iter().find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
+                    {
+                        ownership_strength = Some(writer_proxy.get_ownership_strength());
+                    }
+                }
+            }
+
+            // Fragments were written straight into one buffer, so this is already the
+            // assembled sample and carries no receive-arena chunk with it.
+            let payload = buffer.into_bytes();
+
+            let mut assembled_change = match reader.reader_cache().lock() {
+                Ok(mut cache) => cache.acquire_change(),
+                Err(_) => {
+                    // The buffer is already gone; retract the ledger so this reader re-asks
+                    // instead of acknowledging a sample it never actually received.
+                    debug!(
+                        "[UserLogic] Poisoned reader cache for reader={} sn={:?}; retracting its \
+                         fragment ledger",
+                        reader.guid(),
+                        data_frag.writer_sn
+                    );
+                    Self::forget_reader_frag_ledger(
+                        reader,
+                        remote_writer_guid,
+                        data_frag.writer_sn,
+                    );
+                    continue;
+                }
+            };
+            // SAFETY: just acquired from the pool above and not cloned since.
+            let change_mut = unsafe { acquired_mut(&mut assembled_change) };
+            change_mut.reset(
+                ChangeKind::Alive,
+                remote_writer_guid,
+                InstanceHandle::NIL,
+                data_frag.writer_sn,
+                assembled_timestamp,
+            );
+            change_mut.set_shared_payload(payload);
+            change_mut.set_ownership_strength(ownership_strength);
+
+            if let Some(inline_qos) = &assembled_inline_qos {
+                self.apply_inline_qos_to_change(inline_qos, change_mut)?;
+            }
+
+            let _ = self.deliver_change_to_reader(
+                assembled_change,
+                reader.as_ref(),
+                data_frag.writer_sn,
+                remote_writer_guid,
+                Some(FragmentInfo {
+                    total_fragments,
+                    received_fragments,
+                    is_complete: true,
+                    last_nack: None,
+                }),
+            );
+        }
+
+        Ok(())
+    }
 }
 
 impl_participant_accessor!(UserLogic);
 impl_unicast_thread_handler!(UserLogic);
 
-impl UnicastMessageProcessor for UserLogic {
-    fn handle_data_message(
+impl UserLogic {
+    /// Act on one HEARTBEAT for each of `matched_readers`, however they were picked: the
+    /// unicast path takes every reader the submessage addresses, the multicast path only
+    /// those listening on the group it arrived on.
+    fn apply_heartbeat_to_readers(
         &mut self,
-        rtps_header: &Header,
-        _submessage_header: &SubmessageHeader,
-        data: &Data,
-        source_timestamp: Option<RtpsTime>,
-        _message_receiver: &MessageReceiver,
-    ) -> RtpsResult<()> {
-        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data.writer_id);
-
-        let matched_readers = self.get_matched_readers(remote_writer_guid, data.reader_id)?;
-
-        if matched_readers.is_empty() {
-            debug!(
-                "[DATA] No matched readers found for remote writer: {}, skipping data handling.",
-                remote_writer_guid
-            );
-            return Ok(());
-        }
-
-        // Detach from the receive arena before retaining. A `Bytes` slice keeps its
-        // whole arena chunk resident, so copy once here and let every matched reader
-        // share that right-sized copy.
-        let detached_payload = bytes::Bytes::copy_from_slice(&data.serialized_data());
-
-        for reader in matched_readers {
-            let mut change = match reader.reader_cache().lock() {
-                Ok(mut cache) => cache.acquire_change(),
-                Err(_) => {
-                    return Err(RtpsError::new(
-                        RtpsErrorCode::LockError,
-                        "Failed to acquire reader cache lock",
-                    ));
-                }
-            };
-            //SAFETY: just acquired from the pool above and not cloned since!
-            let change_mut = unsafe { acquired_mut(&mut change) };
-            change_mut.reset(
-                ChangeKind::Alive,
-                remote_writer_guid,
-                InstanceHandle::NIL,
-                data.writer_sn,
-                source_timestamp,
-            );
-            // Every matched reader shares the one detached copy made above, so
-            // fanning out costs a refcount bump per reader, not a payload copy.
-            change_mut.set_shared_payload(detached_payload.clone());
-
-            self.apply_writer_attributes_to_change(reader.clone(), remote_writer_guid, change_mut)?;
-
-            if let Some(inline_qos) = data.inline_qos() {
-                self.apply_inline_qos_to_change(&inline_qos, change_mut)?;
-            }
-
-            self.deliver_change_to_reader(
-                change,
-                reader.as_ref(),
-                data.writer_sn,
-                remote_writer_guid,
-                None,
-            )?;
-        }
-
-        if let Some(wlp) = self.get_upgraded_participant()?.wlp_logic() {
-            wlp.mark_monitored_writer_alive(remote_writer_guid)?;
-        }
-
-        Ok(())
-    }
-
-    fn handle_heartbeat_message(
-        &mut self,
-        rtps_header: &Header,
+        remote_writer_guid: Guid,
         submessage_header: &SubmessageHeader,
         heartbeat: &Heartbeat,
+        matched_readers: Vec<ReaderCallbackLease>,
     ) -> RtpsResult<()> {
-        // Temporarily commented out the seemingly unnecessary liveliness heartbeat logic in UserLogic.
-        // let participant = self.get_upgraded_participant()?;
-        // let is_liveliness_heartbeat = submessage_header.liveliness_flag().unwrap_or(false);
-
-        // if is_liveliness_heartbeat {
-        //     if let Some(wlp) = participant.wlp_logic() {
-        //         let _ = wlp.handle_heartbeat_message_inner(
-        //             heartbeat,
-        //             Guid::new(rtps_header.guid_prefix(), heartbeat.writer_id),
-        //             submessage_header.final_flag().unwrap_or(false),
-        //             true,
-        //         );
-        //     }
-        // } else {
         let final_flag = submessage_header.final_flag().unwrap_or(false);
-        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat.writer_id);
-
         let participant = self.get_upgraded_participant()?;
-        let matched_readers = self.get_matched_readers(remote_writer_guid, heartbeat.reader_id)?;
 
         if matched_readers.is_empty() {
             debug!(
@@ -3422,7 +4184,7 @@ impl UnicastMessageProcessor for UserLogic {
                 false,
                 now,
             ) {
-                return Ok(());
+                continue;
             }
 
             writer_proxy.set_last_heartbeat_count(heartbeat.count);
@@ -3578,15 +4340,96 @@ impl UnicastMessageProcessor for UserLogic {
         Ok(())
     }
 
-    fn handle_heartbeatfrag_message(
+    /// Act on one GAP for each of `matched_readers`, picked as for
+    /// [`Self::apply_heartbeat_to_readers`].
+    fn apply_gap_to_readers(
         &mut self,
-        rtps_header: &Header,
-        heartbeat_frag: &HeartbeatFrag,
+        remote_writer_guid: Guid,
+        gap: &Gap,
+        matched_readers: Vec<ReaderCallbackLease>,
     ) -> RtpsResult<()> {
-        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat_frag.writer_id);
-        let matched_readers =
-            self.get_matched_readers(remote_writer_guid, heartbeat_frag.reader_id)?;
+        if matched_readers.is_empty() {
+            debug!(
+                "[Gap] No matched readers found for remote writer: {}, skipping data handling.",
+                remote_writer_guid
+            );
+            return Ok(());
+        }
 
+        let subscriber_history_caches = Self::get_subscriber_history_caches(&matched_readers);
+
+        for reader in matched_readers {
+            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
+                // Same rule as the DATA and HEARTBEAT paths: the batch is decided under the
+                // guard and delivered after it, because delivery ends in the user's listener
+                // and that listener may re-lock this mutex.
+                let mut pending_delivery: Vec<Arc<CacheChange>> = Vec::new();
+
+                let writer_proxies_arc = stateful_reader.writer_proxies();
+                let mut writer_proxies = writer_proxies_arc.lock().map_err(|_| {
+                    RtpsError::new(
+                        RtpsErrorCode::LockError,
+                        "[GAP] Failed to acquire writer proxies lock",
+                    )
+                })?;
+
+                let writer_proxy = writer_proxies
+                    .iter_mut()
+                    .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
+                    .ok_or_else(|| RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, None))?;
+
+                // Collect irrelevant changes from GAP message
+                let capacity =
+                    (gap.gap_list.bitmap_base().to_i64() - gap.gap_start.to_i64()).max(0) as usize;
+                let mut irrelevant_changes = Vec::with_capacity(capacity);
+
+                for sn in gap.gap_start.to_i64()..gap.gap_list.bitmap_base().to_i64() {
+                    irrelevant_changes.push(SequenceNumber::from_i64(sn));
+                }
+
+                irrelevant_changes.extend(gap.gap_list.extract_numbers().iter());
+
+                // Flush buffered changes if expected_sn is affected.
+                if let Some(last) = irrelevant_changes.last() {
+                    if last >= &writer_proxy.expected_sn() {
+                        writer_proxy.set_expected_sn(SequenceNumber::from_i64(last.to_i64() + 1));
+                        pending_delivery = writer_proxy.flush_buffered_changes();
+                    }
+                }
+
+                for seq_num in irrelevant_changes {
+                    writer_proxy.irrelevant_change_set(seq_num);
+                }
+
+                drop(writer_proxies);
+                if !pending_delivery.is_empty() {
+                    self.add_change_to_reader_cache_and_notify(stateful_reader, pending_delivery)?;
+                }
+            }
+        }
+
+        // Nothing else in this Gap depends on the group gate, and a failure here is already
+        // logged where it is made.
+        if let Some(group_info) = gap.group_info {
+            let _ = self.record_gap_group_info_and_flush(
+                &subscriber_history_caches,
+                remote_writer_guid,
+                group_info,
+                gap.filtered_count,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Act on one HEARTBEAT_FRAG for each of `matched_readers`, picked as for
+    /// [`Self::apply_heartbeat_to_readers`].
+    fn apply_heartbeat_frag_to_readers(
+        &mut self,
+        remote_writer_guid: Guid,
+        heartbeat_frag: &HeartbeatFrag,
+        matched_readers: Vec<ReaderCallbackLease>,
+    ) -> RtpsResult<()> {
         if matched_readers.is_empty() {
             debug!(
                 "[HeartbeatFrag] No matched readers found for remote writer: {:?}, skipping.",
@@ -3636,8 +4479,13 @@ impl UnicastMessageProcessor for UserLogic {
 
             // Respond immediately with NACK_FRAG (zero response delay); the
             // count check above suppresses duplicates per announcement.
-            let mut missing_fragments =
-                writer_proxy.get_ascending_missing_fn_list(heartbeat_frag.writer_sn);
+            // Fragments past lastFragmentNum have not been sent yet, so asking for
+            // them only makes the writer send them twice.
+            let mut missing_fragments: Vec<u32> = writer_proxy
+                .get_ascending_missing_fn_list(heartbeat_frag.writer_sn)
+                .into_iter()
+                .take_while(|fragment| *fragment <= heartbeat_frag.last_fragment_num)
+                .collect();
             if missing_fragments.is_empty() {
                 continue;
             }
@@ -3671,6 +4519,93 @@ impl UnicastMessageProcessor for UserLogic {
         }
 
         Ok(())
+    }
+}
+
+impl UnicastMessageProcessor for UserLogic {
+    fn handle_data_message(
+        &mut self,
+        rtps_header: &Header,
+        _submessage_header: &SubmessageHeader,
+        data: &Data,
+        source_timestamp: Option<RtpsTime>,
+        _message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data.writer_id);
+
+        let matched_readers = self.get_matched_readers(remote_writer_guid, data.reader_id)?;
+
+        if matched_readers.is_empty() {
+            debug!(
+                "[DATA] No matched readers found for remote writer: {}, skipping data handling.",
+                remote_writer_guid
+            );
+            return Ok(());
+        }
+
+        // Detach from the receive arena before retaining. A `Bytes` slice keeps its
+        // whole arena chunk resident, so copy once here and let every matched reader
+        // share that right-sized copy.
+        let detached_payload = bytes::Bytes::copy_from_slice(&data.serialized_data());
+
+        for reader in matched_readers {
+            self.deliver_data_change_to_reader(
+                &reader,
+                remote_writer_guid,
+                data,
+                &detached_payload,
+                source_timestamp,
+            )?;
+        }
+
+        if let Some(wlp) = self.get_upgraded_participant()?.wlp_logic() {
+            wlp.mark_monitored_writer_alive(remote_writer_guid)?;
+        }
+
+        Ok(())
+    }
+
+    fn handle_heartbeat_message(
+        &mut self,
+        rtps_header: &Header,
+        submessage_header: &SubmessageHeader,
+        heartbeat: &Heartbeat,
+    ) -> RtpsResult<()> {
+        // Temporarily commented out the seemingly unnecessary liveliness heartbeat logic in UserLogic.
+        // let participant = self.get_upgraded_participant()?;
+        // let is_liveliness_heartbeat = submessage_header.liveliness_flag().unwrap_or(false);
+
+        // if is_liveliness_heartbeat {
+        //     if let Some(wlp) = participant.wlp_logic() {
+        //         let _ = wlp.handle_heartbeat_message_inner(
+        //             heartbeat,
+        //             Guid::new(rtps_header.guid_prefix(), heartbeat.writer_id),
+        //             submessage_header.final_flag().unwrap_or(false),
+        //             true,
+        //         );
+        //     }
+        // } else {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat.writer_id);
+        let matched_readers = self.get_matched_readers(remote_writer_guid, heartbeat.reader_id)?;
+
+        self.apply_heartbeat_to_readers(
+            remote_writer_guid,
+            submessage_header,
+            heartbeat,
+            matched_readers,
+        )
+    }
+
+    fn handle_heartbeatfrag_message(
+        &mut self,
+        rtps_header: &Header,
+        heartbeat_frag: &HeartbeatFrag,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat_frag.writer_id);
+        let matched_readers =
+            self.get_matched_readers(remote_writer_guid, heartbeat_frag.reader_id)?;
+
+        self.apply_heartbeat_frag_to_readers(remote_writer_guid, heartbeat_frag, matched_readers)
     }
 
     fn handle_acknack_message(
@@ -3851,7 +4786,6 @@ impl UnicastMessageProcessor for UserLogic {
         _message_receiver: &MessageReceiver,
     ) -> RtpsResult<()> {
         let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data_frag.writer_id);
-        let total_size = data_frag.sample_size;
 
         // `reader_id` addresses the datagram, not the sample: UNKNOWN is one burst that reached
         // every matched reader, a directed repair only the reader it names.
@@ -3865,197 +4799,12 @@ impl UnicastMessageProcessor for UserLogic {
             return Ok(());
         }
 
-        let payload = data_frag.serialized_bytes();
-
-        // The key carries the reader, so the fragments go into each matched reader's own
-        // buffer. Completion is then single-reader: a buffer belongs to exactly one.
-        for reader in &matched_readers {
-            let key = (remote_writer_guid, reader.guid().entity_id(), data_frag.writer_sn);
-
-            // Only the fragments the buffer actually took. A submessage may claim more than
-            // its payload holds, and the ledger drives NACK_FRAG.
-            let mut accepted: Vec<u32> = Vec::new();
-
-            // One map lookup per reader, plus `remove` on completion. Only a DATA_FRAG that opens
-            // a buffer pays for the cap check, since `len` read-locks every shard.
-            let (total_fragments, complete) = {
-                let mut buffer = match self.fragment_buffers.get_mut(&key) {
-                    Some(buffer) => buffer,
-                    None => {
-                        let footprint = self.fragment_sample_footprint(
-                            remote_writer_guid,
-                            data_frag.reader_id,
-                            matched_readers.len(),
-                            total_size,
-                        )?;
-                        if footprint > FRAGMENT_BUFFER_BYTES {
-                            warn!(
-                                "[UserLogic] Sample sn={:?} from {} needs {} bytes of reassembly buffers, over the {} byte budget; dropping its fragments",
-                                data_frag.writer_sn, remote_writer_guid, footprint, FRAGMENT_BUFFER_BYTES
-                            );
-                            continue;
-                        }
-                        self.evict_fragment_buffers_if_full(
-                            remote_writer_guid,
-                            &matched_readers,
-                            data_frag.writer_sn,
-                            total_size as usize,
-                        );
-                        let Some(new_buffer) = FragmentBuffer::new(
-                            data_frag.writer_sn,
-                            total_size,
-                            data_frag.fragment_size,
-                        ) else {
-                            warn!(
-                                "[UserLogic] Cannot allocate {} bytes to reassemble sn={:?} from {}; dropping its fragments",
-                                total_size, data_frag.writer_sn, remote_writer_guid
-                            );
-                            continue;
-                        };
-                        self.insert_fragment_buffer(key, new_buffer)
-                    }
-                };
-
-                if buffer.source_timestamp.is_none() {
-                    // timestamp does not be set in buffer.source_timestmap yet
-                    if let Some(ts) = source_timestamp {
-                        buffer.source_timestamp = Some(ts); // store source_timestamp from first fragment that equals to INFO_TS
-                    }
-                }
-
-                // The sample's inline QoS rides its first fragment, so keep it for assembly.
-                if buffer.inline_qos.is_none() {
-                    buffer.inline_qos = data_frag.inline_qos();
-                }
-
-                // Fragments are copied straight out of the datagram; a per-fragment `Bytes::slice`
-                // would only add a refcount round trip.
-                if let Some(serialized_bytes) = payload {
-                    let frag_size = data_frag.fragment_size as usize;
-                    let total_len = serialized_bytes.len();
-                    for i in 0..data_frag.fragments_in_submessage {
-                        let fragment_num = data_frag.fragment_starting_num + i as u32;
-                        let frag_data_start = i as usize * frag_size;
-                        // A submessage may claim more fragments than it carries; slicing past
-                        // the payload would panic.
-                        if frag_data_start >= total_len {
-                            break;
-                        }
-                        let frag_data_end = std::cmp::min(frag_data_start + frag_size, total_len);
-                        if buffer.copy_fragment_data(
-                            fragment_num,
-                            &serialized_bytes[frag_data_start..frag_data_end],
-                        ) {
-                            accepted.push(fragment_num);
-                        }
-                    }
-                }
-                (buffer.total_fragments, buffer.all_fragments_received())
-            }; // buffer RefMut is dropped here, releasing its shard
-
-            // Update this reader's ChangeFromWriter state from the buffer that just took them.
-            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
-                let writer_proxies = stateful_reader.writer_proxies();
-                let mut matched_writers = writer_proxies.lock().map_err(|e| {
-                    RtpsError::new(
-                        RtpsErrorCode::LockError,
-                        format!("Failed to acquire writer_proxies lock: {}", e),
-                    )
-                })?;
-
-                if let Some(writer_proxy) = matched_writers
-                    .iter_mut()
-                    .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
-                {
-                    // Update fragment information with what the buffer took
-                    writer_proxy.mark_frag_received(
-                        data_frag.writer_sn,
-                        total_fragments,
-                        accepted.iter().copied(),
-                    );
-                }
-            }
-
-            if !complete {
-                continue;
-            }
-            // complete here; delivery FragmentInfo's set is unused when is_complete
-            let received_fragments = FragmentSet::new();
-
-            // Move payload from buffer without cloning
-            let Some(mut buffer) = self.remove_fragment_buffer(&key) else {
-                continue;
-            };
-            let assembled_inline_qos = buffer.inline_qos.take();
-            let assembled_timestamp = buffer.source_timestamp;
-
-            let mut ownership_strength = None;
-            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
-                let writer_proxies = stateful_reader.writer_proxies();
-                let matched_writers = writer_proxies.lock().ok();
-                if let Some(guard) = matched_writers {
-                    if let Some(writer_proxy) =
-                        guard.iter().find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
-                    {
-                        ownership_strength = Some(writer_proxy.get_ownership_strength());
-                    }
-                }
-            }
-
-            // Fragments were written straight into one buffer, so this is already the
-            // assembled sample and carries no receive-arena chunk with it.
-            let payload = buffer.into_bytes();
-
-            let mut assembled_change = match reader.reader_cache().lock() {
-                Ok(mut cache) => cache.acquire_change(),
-                Err(_) => {
-                    // The buffer is already gone; retract the ledger so this reader re-asks
-                    // instead of acknowledging a sample it never actually received.
-                    debug!(
-                        "[UserLogic] Poisoned reader cache for reader={} sn={:?}; retracting its \
-                         fragment ledger",
-                        reader.guid(),
-                        data_frag.writer_sn
-                    );
-                    Self::forget_reader_frag_ledger(
-                        reader,
-                        remote_writer_guid,
-                        data_frag.writer_sn,
-                    );
-                    continue;
-                }
-            };
-            // SAFETY: just acquired from the pool above and not cloned since.
-            let change_mut = unsafe { acquired_mut(&mut assembled_change) };
-            change_mut.reset(
-                ChangeKind::Alive,
-                remote_writer_guid,
-                InstanceHandle::NIL,
-                data_frag.writer_sn,
-                assembled_timestamp,
-            );
-            change_mut.set_shared_payload(payload);
-            change_mut.set_ownership_strength(ownership_strength);
-
-            if let Some(inline_qos) = &assembled_inline_qos {
-                self.apply_inline_qos_to_change(inline_qos, change_mut)?;
-            }
-
-            let _ = self.deliver_change_to_reader(
-                assembled_change,
-                reader.as_ref(),
-                data_frag.writer_sn,
-                remote_writer_guid,
-                Some(FragmentInfo {
-                    total_fragments,
-                    received_fragments,
-                    is_complete: true,
-                    last_nack: None,
-                }),
-            );
-        }
-
-        Ok(())
+        self.store_fragments_for_readers(
+            &matched_readers,
+            remote_writer_guid,
+            data_frag,
+            source_timestamp,
+        )
     }
 
     fn handle_nackfrag_message(
@@ -4173,78 +4922,147 @@ impl UnicastMessageProcessor for UserLogic {
         let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), gap.writer_id);
         let matched_readers = self.get_matched_readers(remote_writer_guid, gap.reader_id)?;
 
-        if matched_readers.is_empty() {
-            debug!(
-                "[Gap] No matched readers found for remote writer: {}, skipping data handling.",
-                remote_writer_guid
-            );
-            return Ok(());
-        }
+        self.apply_gap_to_readers(remote_writer_guid, gap, matched_readers)
+    }
+}
 
-        let subscriber_history_caches = Self::get_subscriber_history_caches(&matched_readers);
+impl UserLogic {
+    /// The readers matched with `remote_writer_guid` that listen on the group a multicast
+    /// datagram arrived on. A group datagram usually names no reader, so the group is the
+    /// only thing that tells its members from the other readers of the same writer.
+    fn readers_on_arrival_group(
+        &self,
+        remote_writer_guid: Guid,
+        reader_id: EntityId,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<Vec<ReaderCallbackLease>> {
+        let arrival_group = message_receiver.arrival_multicast_group().ok_or_else(|| {
+            RtpsError::new(
+                RtpsErrorCode::InvalidDestinationGuid,
+                "A multicast message carries no arrival group",
+            )
+        })?;
 
-        for reader in matched_readers {
-            if let Some(stateful_reader) = reader.as_any().downcast_ref::<StatefulReader>() {
-                // Same rule as the DATA and HEARTBEAT paths: the batch is decided under the
-                // guard and delivered after it, because delivery ends in the user's listener
-                // and that listener may re-lock this mutex.
-                let mut pending_delivery: Vec<Arc<CacheChange>> = Vec::new();
+        // The lease travels with the reader through the filter: dropping it early
+        // would reopen the reader to deletion mid-delivery.
+        let candidates = self.get_matched_readers(remote_writer_guid, reader_id)?;
 
-                let writer_proxies_arc = stateful_reader.writer_proxies();
-                let mut writer_proxies = writer_proxies_arc.lock().map_err(|_| {
-                    RtpsError::new(
-                        RtpsErrorCode::LockError,
-                        "[GAP] Failed to acquire writer proxies lock",
-                    )
-                })?;
+        Ok(readers_listening_on(candidates, arrival_group, |reader| reader.multicast_locators()))
+    }
+}
 
-                let writer_proxy = writer_proxies
-                    .iter_mut()
-                    .find(|proxy| proxy.remote_writer_guid() == remote_writer_guid)
-                    .ok_or_else(|| RtpsError::new(RtpsErrorCode::MatchedEntityNotFound, None))?;
+impl MulticastMessageProcessor for UserLogic {
+    fn handle_multicast_data_message(
+        &mut self,
+        rtps_header: &Header,
+        data: &Data,
+        source_timestamp: Option<RtpsTime>,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data.writer_id);
+        let readers =
+            self.readers_on_arrival_group(remote_writer_guid, data.reader_id, message_receiver)?;
 
-                // Collect irrelevant changes from GAP message
-                let capacity =
-                    (gap.gap_list.bitmap_base().to_i64() - gap.gap_start.to_i64()).max(0) as usize;
-                let mut irrelevant_changes = Vec::with_capacity(capacity);
+        // A group shared by several topics also brings samples no local reader wants, so the
+        // payload is detached from the receive arena only when someone will retain it.
+        if !readers.is_empty() {
+            let detached_payload = bytes::Bytes::copy_from_slice(&data.serialized_data());
 
-                for sn in gap.gap_start.to_i64()..gap.gap_list.bitmap_base().to_i64() {
-                    irrelevant_changes.push(SequenceNumber::from_i64(sn));
-                }
-
-                irrelevant_changes.extend(gap.gap_list.extract_numbers().iter());
-
-                // Flush buffered changes if expected_sn is affected.
-                if let Some(last) = irrelevant_changes.last() {
-                    if last >= &writer_proxy.expected_sn() {
-                        writer_proxy.set_expected_sn(SequenceNumber::from_i64(last.to_i64() + 1));
-                        pending_delivery = writer_proxy.flush_buffered_changes();
-                    }
-                }
-
-                for seq_num in irrelevant_changes {
-                    writer_proxy.irrelevant_change_set(seq_num);
-                }
-
-                drop(writer_proxies);
-                if !pending_delivery.is_empty() {
-                    self.add_change_to_reader_cache_and_notify(stateful_reader, pending_delivery)?;
-                }
+            for reader in readers {
+                self.deliver_data_change_to_reader(
+                    &reader,
+                    remote_writer_guid,
+                    data,
+                    &detached_payload,
+                    source_timestamp,
+                )?;
             }
         }
 
-        // Nothing else in this Gap depends on the group gate, and a failure here is already
-        // logged where it is made.
-        if let Some(group_info) = gap.group_info {
-            let _ = self.record_gap_group_info_and_flush(
-                &subscriber_history_caches,
-                remote_writer_guid,
-                group_info,
-                gap.filtered_count,
-            );
+        // The writer proved itself alive by sending, whether or not this
+        // participant has a reader in the group it sent to.
+        if let Some(wlp) = self.get_upgraded_participant()?.wlp_logic() {
+            wlp.mark_monitored_writer_alive(remote_writer_guid)?;
         }
 
         Ok(())
+    }
+
+    fn handle_multicast_datafrag_message(
+        &mut self,
+        rtps_header: &Header,
+        data_frag: &DataFrag,
+        source_timestamp: Option<RtpsTime>,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), data_frag.writer_id);
+        let readers = self.readers_on_arrival_group(
+            remote_writer_guid,
+            data_frag.reader_id,
+            message_receiver,
+        )?;
+        if !readers.is_empty() {
+            self.store_fragments_for_readers(
+                &readers,
+                remote_writer_guid,
+                data_frag,
+                source_timestamp,
+            )?;
+        }
+
+        // The writer proved itself alive by sending, whether or not this
+        // participant has a reader in the group it sent to.
+        if let Some(wlp) = self.get_upgraded_participant()?.wlp_logic() {
+            wlp.mark_monitored_writer_alive(remote_writer_guid)?;
+        }
+
+        Ok(())
+    }
+
+    fn handle_multicast_heartbeat_message(
+        &mut self,
+        rtps_header: &Header,
+        submessage_header: &SubmessageHeader,
+        heartbeat: &Heartbeat,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat.writer_id);
+        let readers = self.readers_on_arrival_group(
+            remote_writer_guid,
+            heartbeat.reader_id,
+            message_receiver,
+        )?;
+
+        self.apply_heartbeat_to_readers(remote_writer_guid, submessage_header, heartbeat, readers)
+    }
+
+    fn handle_multicast_gap_message(
+        &mut self,
+        rtps_header: &Header,
+        gap: &Gap,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), gap.writer_id);
+        let readers =
+            self.readers_on_arrival_group(remote_writer_guid, gap.reader_id, message_receiver)?;
+
+        self.apply_gap_to_readers(remote_writer_guid, gap, readers)
+    }
+
+    fn handle_multicast_heartbeat_frag_message(
+        &mut self,
+        rtps_header: &Header,
+        heartbeat_frag: &HeartbeatFrag,
+        message_receiver: &MessageReceiver,
+    ) -> RtpsResult<()> {
+        let remote_writer_guid = Guid::new(rtps_header.guid_prefix(), heartbeat_frag.writer_id);
+        let readers = self.readers_on_arrival_group(
+            remote_writer_guid,
+            heartbeat_frag.reader_id,
+            message_receiver,
+        )?;
+
+        self.apply_heartbeat_frag_to_readers(remote_writer_guid, heartbeat_frag, readers)
     }
 }
 
@@ -4816,6 +5634,12 @@ mod tests {
     }
 
     impl TransportPlugin for DatagramRecorder {
+        fn advertised_default_multicast_locators(&self, _groups: Vec<Ipv4Addr>) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
+            Ok(())
+        }
         fn accepts_vectored(&self, target: &SendTarget) -> bool {
             match target {
                 SendTarget::UserData(locator) => {
@@ -4853,6 +5677,9 @@ mod tests {
             Ok(())
         }
         fn can_handle(&self, _locator: &Locator) -> bool {
+            true
+        }
+        fn can_reach_group(&self, _group: &Locator, _reader_unicast: &[Locator]) -> bool {
             true
         }
         fn advertised_metatraffic_unicast_locators(&self) -> Vec<Locator> {
@@ -5263,6 +6090,12 @@ mod tests {
     }
 
     impl TransportPlugin for StatelessTestTransport {
+        fn advertised_default_multicast_locators(&self, _groups: Vec<Ipv4Addr>) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
+            Ok(())
+        }
         fn accepts_vectored(&self, target: &SendTarget) -> bool {
             self.recorder.accepts_vectored(target)
         }
@@ -6274,6 +7107,12 @@ mod tests {
     struct NullTransport;
 
     impl TransportPlugin for NullTransport {
+        fn advertised_default_multicast_locators(&self, _groups: Vec<Ipv4Addr>) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
+            Ok(())
+        }
         fn send(&self, _data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
             Ok(())
         }
@@ -7486,6 +8325,12 @@ mod tests {
     }
 
     impl TransportPlugin for RecordingTransport {
+        fn advertised_default_multicast_locators(&self, _groups: Vec<Ipv4Addr>) -> Vec<Locator> {
+            Vec::new()
+        }
+        fn ensure_user_multicast_listener(&self, _group: Ipv4Addr) -> std::io::Result<()> {
+            Ok(())
+        }
         fn send(&self, data: &[u8], _target: &SendTarget) -> std::io::Result<()> {
             self.sends.lock().expect("sends lock").push(Instant::now());
             self.payloads.lock().expect("payloads lock").push(data.to_vec());
@@ -7662,6 +8507,493 @@ mod tests {
         let cache = reader.reader_cache();
         let guard = cache.lock().expect("reader cache lock");
         assert_eq!(guard.get_seq_num_max(), Some(SequenceNumber::from_i64(sn.to_i64() + 4)));
+    }
+
+    /// The count check is per reader: one reader that already saw a newer HEARTBEAT, for
+    /// example one sent to it alone, must not keep the others from acting on this one.
+    #[test]
+    fn a_heartbeat_one_reader_already_passed_still_reaches_the_others() {
+        let transport: Arc<dyn TransportPlugin> = Arc::new(RecordingTransport {
+            sends: Arc::new(Mutex::new(Vec::new())),
+            payloads: Arc::new(Mutex::new(Vec::new())),
+        });
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let mut user_logic = UserLogic::new(participant.clone(), transport);
+        participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+        let writer_guid = Guid::new(
+            [0xD2; 12],
+            EntityId::new([0x03, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY),
+        );
+        for key in [0xB1, 0xB2] {
+            let entity_id =
+                EntityId::new([key, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY);
+            let reader = Arc::new(StatefulReader::new(
+                Guid::new(participant.guid().prefix(), entity_id),
+                TopicKind::NoKey,
+                ReliabilityQosPolicyKind::Reliable,
+                Vec::new(),
+                Vec::new(),
+                entity_id,
+                false,
+                None,
+                None,
+                SubscriptionBuiltinTopicData::new(
+                    &DataReaderQos::default(),
+                    &SubscriberQos::default(),
+                    &TopicQos::default(),
+                ),
+                participant.guid(),
+            ));
+            reader.matched_writer_add(WriterProxy::new(
+                writer_guid,
+                writer_guid.entity_id(),
+                vec![Locator::from_ip_v4_addr_and_port(&Ipv4Addr::LOCALHOST, 17000)],
+                Vec::new(),
+                0,
+                PublicationBuiltinTopicData::default(),
+                reader.get_update_status_callback(),
+            ));
+            participant.add_reader("heartbeat_count_test_topic", reader);
+        }
+
+        // Readers are visited in store order, which is not fixed, so the reader that already
+        // passed this count is whichever one the handler reaches first.
+        let order = participant
+            .find_readers_matched_with_remote_writer(writer_guid)
+            .expect("matched readers");
+        let proxy_state = |reader: &Arc<dyn Reader + Send + Sync>| {
+            let stateful = reader.as_any().downcast_ref::<StatefulReader>().unwrap();
+            stateful.writer_proxies()
+        };
+        {
+            let proxies = proxy_state(&order[0]);
+            let mut guard = proxies.lock().unwrap();
+            let proxy = guard.iter_mut().find(|p| p.remote_writer_guid() == writer_guid).unwrap();
+            proxy.set_last_heartbeat_count(13);
+            proxy.set_last_heartbeat_at(Instant::now());
+        }
+
+        let first_sn = SequenceNumber::new(0, 1);
+        let heartbeat = MessageCreator::create_heartbeat_message(
+            writer_guid.prefix(),
+            participant.guid().prefix(),
+            12,
+            EntityId::UNKNOWN,
+            writer_guid.entity_id(),
+            first_sn,
+            SequenceNumber::new(0, 3),
+            false,
+            false,
+            None,
+        )
+        .expect("heartbeat message");
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut receiver = MessageReceiver::new(participant.guid().prefix(), &from_addr);
+        receiver.init(&bytes::Bytes::from(heartbeat.to_vec())).expect("parse heartbeat");
+        user_logic.handle_rtps_message(receiver).expect("heartbeat is handled");
+
+        let proxies = proxy_state(&order[1]);
+        let guard = proxies.lock().unwrap();
+        let later = guard.iter().find(|p| p.remote_writer_guid() == writer_guid).unwrap();
+        assert_eq!(
+            later.expected_sn(),
+            first_sn,
+            "a reader that never saw count 12 must act on it even after another reader skipped it"
+        );
+    }
+
+    /// One participant holding two readers of the same remote writer: one listening on `group`,
+    /// one served over unicast only.
+    struct GroupFixture {
+        participant: Arc<Participant>,
+        user_logic: UserLogic,
+        group: Locator,
+        writer_guid: Guid,
+        member: Arc<StatefulReader>,
+        unicast_only: Arc<StatefulReader>,
+    }
+
+    impl GroupFixture {
+        fn new(group_octet: u8, writer_key: u8) -> Self {
+            let transport: Arc<dyn TransportPlugin> = Arc::new(RecordingTransport {
+                sends: Arc::new(Mutex::new(Vec::new())),
+                payloads: Arc::new(Mutex::new(Vec::new())),
+            });
+            let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+            let user_logic = UserLogic::new(participant.clone(), transport);
+            participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+            let group =
+                Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(239, 255, 0, group_octet), 29151);
+            let writer_guid = Guid::new(
+                [writer_key; 12],
+                EntityId::new([writer_key, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY),
+            );
+            let new_reader = |key: u8, on_group: bool| {
+                let entity_id =
+                    EntityId::new([key, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY);
+                let mut subscription_data = SubscriptionBuiltinTopicData::new(
+                    &DataReaderQos::default(),
+                    &SubscriberQos::default(),
+                    &TopicQos::default(),
+                );
+                let joined_groups = if on_group { vec![group.clone()] } else { Vec::new() };
+                for locator in &joined_groups {
+                    subscription_data.add_multicast_locator(locator.clone());
+                }
+                let reader = Arc::new(StatefulReader::new(
+                    Guid::new(participant.guid().prefix(), entity_id),
+                    TopicKind::NoKey,
+                    ReliabilityQosPolicyKind::Reliable,
+                    Vec::new(),
+                    joined_groups,
+                    entity_id,
+                    false,
+                    None,
+                    None,
+                    subscription_data,
+                    participant.guid(),
+                ));
+                reader.matched_writer_add(WriterProxy::new(
+                    writer_guid,
+                    writer_guid.entity_id(),
+                    vec![Locator::from_ip_v4_addr_and_port(&Ipv4Addr::LOCALHOST, 17000)],
+                    Vec::new(),
+                    0,
+                    PublicationBuiltinTopicData::default(),
+                    reader.get_update_status_callback(),
+                ));
+                participant.add_reader("group_fixture_topic", reader.clone());
+                reader
+            };
+            let member = new_reader(0xA1, true);
+            let unicast_only = new_reader(0xA2, false);
+
+            Self { participant, user_logic, group, writer_guid, member, unicast_only }
+        }
+
+        /// Hand `datagram` to the receive path as if it had arrived on the group's socket.
+        fn receive_on_group(&mut self, datagram: &[u8]) {
+            let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+            let mut receiver = MessageReceiver::new_multicast(
+                self.participant.guid().prefix(),
+                &from_addr,
+                self.group.clone(),
+            );
+            receiver.init(&bytes::Bytes::from(datagram.to_vec())).expect("parse datagram");
+            self.user_logic.handle_multicast_rtps_message(receiver).expect("datagram is handled");
+        }
+
+        fn with_proxy<T>(
+            &self,
+            reader: &StatefulReader,
+            f: impl FnOnce(&mut WriterProxy) -> T,
+        ) -> T {
+            let proxies = reader.writer_proxies();
+            let mut guard = proxies.lock().expect("writer proxies lock");
+            let proxy = guard
+                .iter_mut()
+                .find(|proxy| proxy.remote_writer_guid() == self.writer_guid)
+                .expect("the writer is matched");
+            f(proxy)
+        }
+    }
+
+    /// A HEARTBEAT_FRAG on the group tells a member which fragments of a sample exist, which is
+    /// what it repairs a partly received sample from.
+    #[test]
+    fn a_heartbeat_frag_on_a_group_reaches_only_the_readers_listening_on_it() {
+        let mut fixture = GroupFixture::new(7, 0xD4);
+
+        // No builder exists, since int2DDS never sends one: RTPS header, then a little-endian
+        // HEARTBEAT_FRAG for sample 1 announcing 4 fragments, count 1.
+        let mut datagram = Vec::new();
+        datagram.extend_from_slice(b"RTPS");
+        datagram.extend_from_slice(&[2, 5, 0x01, 0x10]);
+        datagram.extend_from_slice(&fixture.writer_guid.prefix());
+        datagram.extend_from_slice(&[0x13, 0x01]);
+        datagram.extend_from_slice(&24u16.to_le_bytes());
+        datagram.extend_from_slice(&[0, 0, 0, 0]);
+        datagram.extend_from_slice(&[0xD4, 0x00, 0x00, 0x03]);
+        datagram.extend_from_slice(&0i32.to_le_bytes());
+        datagram.extend_from_slice(&1u32.to_le_bytes());
+        datagram.extend_from_slice(&4u32.to_le_bytes());
+        datagram.extend_from_slice(&1u32.to_le_bytes());
+        fixture.receive_on_group(&datagram);
+
+        assert_eq!(
+            fixture.with_proxy(&fixture.member, |proxy| proxy.last_heartbeat_frag_count()),
+            Some(1),
+            "a reader listening on the group must act on its HEARTBEAT_FRAG"
+        );
+        assert_eq!(
+            fixture.with_proxy(&fixture.unicast_only, |proxy| proxy.last_heartbeat_frag_count()),
+            None,
+            "a reader that does not listen on the group must not act on its HEARTBEAT_FRAG"
+        );
+    }
+
+    /// A GAP sent to the group is the only word a member gets that those changes will never
+    /// come; without it the member waits on them and holds back everything after.
+    #[test]
+    fn a_gap_on_a_group_reaches_only_the_readers_listening_on_it() {
+        let mut fixture = GroupFixture::new(6, 0xD3);
+        let start_sn = SequenceNumber::new(0, 1);
+        for reader in [fixture.member.clone(), fixture.unicast_only.clone()] {
+            fixture.with_proxy(&reader, |proxy| proxy.set_expected_sn(start_sn));
+        }
+
+        let gap = MessageCreator::create_gap_msg_consecutive(
+            fixture.writer_guid,
+            fixture.participant.guid(),
+            EntityId::UNKNOWN,
+            fixture.writer_guid.entity_id(),
+            start_sn,
+            SequenceNumber::new(0, 2),
+            None,
+        )
+        .expect("gap message");
+        fixture.receive_on_group(&gap);
+
+        assert_eq!(
+            fixture.with_proxy(&fixture.member, |proxy| proxy.expected_sn()),
+            SequenceNumber::new(0, 3),
+            "a reader listening on the group must move past the changes the GAP rules out"
+        );
+        assert_eq!(
+            fixture.with_proxy(&fixture.unicast_only, |proxy| proxy.expected_sn()),
+            start_sn,
+            "a reader that does not listen on the group must not act on its GAP"
+        );
+    }
+
+    /// Other vendors send HEARTBEATs to the group their readers advertise. A group member that
+    /// ignores them never learns where the writer starts, and holds every DATA undelivered.
+    #[test]
+    fn a_heartbeat_on_a_group_reaches_only_the_readers_listening_on_it() {
+        let mut fixture = GroupFixture::new(5, 0xD1);
+        let first_sn = SequenceNumber::new(0, 1);
+
+        let heartbeat = MessageCreator::create_heartbeat_message(
+            fixture.writer_guid.prefix(),
+            fixture.participant.guid().prefix(),
+            1,
+            EntityId::UNKNOWN,
+            fixture.writer_guid.entity_id(),
+            first_sn,
+            SequenceNumber::new(0, 3),
+            false,
+            false,
+            None,
+        )
+        .expect("heartbeat message");
+        fixture.receive_on_group(&heartbeat);
+
+        assert_eq!(
+            fixture.with_proxy(&fixture.member, |proxy| proxy.expected_sn()),
+            first_sn,
+            "a reader listening on the group must start from the heartbeat's first sequence number"
+        );
+        assert_eq!(
+            fixture.with_proxy(&fixture.unicast_only, |proxy| proxy.expected_sn()),
+            SequenceNumber::UNKNOWN,
+            "a reader that does not listen on the group must not act on its heartbeat"
+        );
+    }
+
+    /// A writer whose matched readers all listen on one group, one remote participant per
+    /// reader so each also has a unicast locator of its own. `reliabilities[i]` is reader i's
+    /// reliability.
+    #[allow(clippy::type_complexity)]
+    fn group_writer(
+        reliabilities: &[bool],
+        disable_piggyback_heartbeat: bool,
+    ) -> (Arc<Participant>, UserLogic, Arc<DatagramRecorder>, Arc<StatefulWriter>, Locator, Vec<Guid>)
+    {
+        let participant = Arc::new(Participant::new(0, 0, Vec::new(), Vec::new(), Vec::new()));
+        let recorder = Arc::new(DatagramRecorder::default());
+        let transport: Arc<dyn TransportPlugin> = recorder.clone();
+        let user_logic = UserLogic::new(participant.clone(), transport);
+        participant.set_user_logic(Arc::new(Some(user_logic.clone())));
+
+        let writer_entity_id =
+            EntityId::new([0x30, 0x00, 0x00], EntityKind::USER_DEFINED_WRITER_NO_KEY);
+        let writer_qos = crate::publication::qos::DataWriterQos {
+            writer_reliability_extension:
+                crate::infrastructure::qos_policy::WriterReliabilityExtensionQosPolicy {
+                    disable_piggyback_heartbeat,
+                    ..crate::infrastructure::qos_policy::WriterReliabilityExtensionQosPolicy::DEFAULT
+                },
+            ..Default::default()
+        };
+        let topic_data = PublicationBuiltinTopicData::new(
+            &writer_qos,
+            &crate::publication::qos::PublisherQos::default(),
+            &crate::topic::qos::TopicQos::default(),
+        );
+        let writer = Arc::new(StatefulWriter::new(
+            Guid::new(participant.guid().prefix(), writer_entity_id),
+            Vec::new(),
+            Vec::new(),
+            ReliabilityQosPolicyKind::Reliable,
+            TopicKind::NoKey,
+            writer_entity_id,
+            -1,
+            None,
+            topic_data,
+            Weak::new(),
+        ));
+
+        let group = Locator::from_ip_v4_addr_and_port(&Ipv4Addr::new(239, 255, 0, 31), 29151);
+        let mut reader_guids = Vec::new();
+        for (index, &is_reliable) in reliabilities.iter().enumerate() {
+            let mut reader_qos = DataReaderQos::default();
+            reader_qos.reliability.kind = if is_reliable {
+                ReliabilityQosPolicyKind::Reliable
+            } else {
+                ReliabilityQosPolicyKind::BestEffort
+            };
+            let mut subscription = SubscriptionBuiltinTopicData::new(
+                &reader_qos,
+                &SubscriberQos::default(),
+                &TopicQos::default(),
+            );
+            subscription.add_multicast_locator(group.clone());
+
+            let reader_guid = Guid::new(
+                [0xE0 + index as u8; 12],
+                EntityId::new([0x40, 0x00, 0x00], EntityKind::USER_DEFINED_READER_NO_KEY),
+            );
+            writer.matched_reader_add(ReaderProxy::new(
+                reader_guid,
+                EntityId::UNKNOWN,
+                vec![Locator::from_ip(Ipv4Addr::new(127, 0, 0, index as u8 + 1), 7411)],
+                Vec::new(),
+                SequenceNumber::new(0, 0),
+                SequenceNumber::new(0, 0),
+                false,
+                true,
+                subscription,
+                SequenceNumber::new(0, 0),
+            ));
+            reader_guids.push(reader_guid);
+        }
+
+        participant.add_writer("group_writer_topic", writer.clone()).unwrap();
+        (participant, user_logic, recorder, writer, group, reader_guids)
+    }
+
+    fn stage_small_sample(writer: &Arc<StatefulWriter>, n: u32) {
+        let change = CacheChange::new(
+            ChangeKind::Alive,
+            writer.guid(),
+            InstanceHandle::NIL,
+            SequenceNumber::new(0, n),
+            vec![0x5A; 64],
+            None,
+        );
+        writer
+            .writer_cache()
+            .lock()
+            .unwrap()
+            .add_change(Arc::new(change), writer.as_ref())
+            .unwrap();
+    }
+
+    fn is_first_heartbeat_sent(writer: &StatefulWriter, reader_guid: Guid) -> bool {
+        let proxies = writer.reader_proxies();
+        let guard = proxies.lock().unwrap();
+        guard
+            .iter()
+            .find(|proxy| proxy.remote_reader_guid() == reader_guid)
+            .expect("the reader is matched")
+            .is_first_hb_sent()
+    }
+
+    /// The group datagram itself carries the heartbeat, so the members need no unicast one.
+    #[test]
+    fn a_group_send_with_a_reliable_member_piggybacks_its_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, readers) =
+            group_writer(&[true, false], false);
+        stage_small_sample(&writer, 1);
+        let count_before = writer.next_heartbeat_count();
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(sent.len(), 1, "one sample to one group is one datagram: {sent:?}");
+        assert_eq!(sent[0].locator, group, "the sample went somewhere other than the group");
+        assert!(sent[0].carries_heartbeat, "the group DATA did not carry the heartbeat");
+        assert_eq!(sent[0].heartbeat_first_sn, Some(1));
+        assert_eq!(sent[0].heartbeat_last_sn, Some(1));
+        assert_eq!(
+            writer.next_heartbeat_count(),
+            count_before + 2,
+            "one heartbeat sent, one count used"
+        );
+        assert!(
+            is_first_heartbeat_sent(&writer, readers[0]),
+            "the reliable member was told nothing about the heartbeat it was sent"
+        );
+        assert!(
+            !is_first_heartbeat_sent(&writer, readers[1]),
+            "a best-effort member does not take part in the heartbeat exchange"
+        );
+    }
+
+    #[test]
+    fn a_group_send_with_only_best_effort_members_carries_no_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, _) =
+            group_writer(&[false, false], false);
+        stage_small_sample(&writer, 1);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(sent.len(), 1, "one sample to one group is one datagram: {sent:?}");
+        assert_eq!(sent[0].locator, group);
+        assert!(!sent[0].carries_heartbeat, "no member would answer this heartbeat");
+    }
+
+    /// With piggybacking disabled the group, like a unicast reader, waits for the periodic
+    /// heartbeat.
+    #[test]
+    fn a_group_send_with_piggyback_disabled_carries_no_heartbeat() {
+        let (_participant, user_logic, recorder, writer, group, readers) =
+            group_writer(&[true, true], true);
+        stage_small_sample(&writer, 1);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert_eq!(
+            sent.len(),
+            1,
+            "a unicast heartbeat went out alongside the group DATA: {sent:?}"
+        );
+        assert_eq!(sent[0].locator, group);
+        assert!(!sent[0].carries_heartbeat, "the writer disabled piggybacked heartbeats");
+        assert!(!is_first_heartbeat_sent(&writer, readers[0]));
+    }
+
+    #[test]
+    fn a_fragmented_group_send_carries_the_heartbeat_on_its_last_fragment_only() {
+        let (_participant, user_logic, recorder, writer, group, _) =
+            group_writer(&[true, true], false);
+        stage_fragmented_sample(&writer, 200 * 1024);
+
+        let sent = first_transmission(&user_logic, &writer, &recorder);
+
+        assert!(sent.len() > 1, "the sample did not span several datagrams: {sent:?}");
+        assert!(
+            sent.iter().all(|datagram| datagram.locator == group),
+            "a datagram left the group, so a member was served over unicast: {sent:?}"
+        );
+        assert_datagrams_tile(&sent, "group burst");
+        let heartbeats = sent.iter().filter(|datagram| datagram.carries_heartbeat).count();
+        assert_eq!(heartbeats, 1, "{heartbeats} heartbeats in one burst, expected one");
+        assert!(
+            sent.last().unwrap().carries_heartbeat,
+            "the heartbeat did not ride the last fragment"
+        );
     }
 
     /// The writer's KEEP_LAST history moved past a hole while later samples sat in the in-order
@@ -7863,6 +9195,7 @@ mod tests {
         assert_eq!(acknack_timer_adds(prefix, reader_id, writer_guid), 0);
         terminate_timers(prefix);
     }
+
     /// A peer that validates the sequence number set drops a base below 1 as malformed, so the
     /// writer never answers and a reader with nothing heard yet has no heartbeat to start from.
     #[test]
@@ -7959,6 +9292,50 @@ mod tests {
         while nack_frag_sns(payloads, prefix).len() < n && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A HEARTBEAT_FRAG only says which fragments the writer has sent so far. Asking past its
+    /// lastFragmentNum requests fragments still on their way, and the writer sends them twice.
+    #[test]
+    fn a_heartbeat_frag_asks_only_for_fragments_up_to_its_last_fragment_num() {
+        let (participant, mut user_logic, reader, writer_guid, sn, _, payloads) =
+            reader_recording_nack_frags(ReaderReliabilityExtensionQosPolicy::DEFAULT);
+        let prefix = participant.guid().prefix();
+        let reader_id = reader.guid().entity_id();
+
+        // Fragment 1 of the 4-fragment sample arrives; fragment 2 does not.
+        feed_fragment(&mut user_logic, prefix, writer_guid, sn, reader_id, 1, 1, vec![1; 4]);
+
+        let heartbeat_frag = HeartbeatFrag {
+            reader_id,
+            writer_id: writer_guid.entity_id(),
+            writer_sn: sn,
+            last_fragment_num: 2,
+            count: 1,
+        };
+        user_logic
+            .handle_heartbeatfrag_message(&Header::new(writer_guid.prefix()), &heartbeat_frag)
+            .expect("HEARTBEAT_FRAG handling must not error");
+
+        let from_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7400);
+        let mut requested: Vec<u32> = Vec::new();
+        for payload in payloads.lock().unwrap().iter() {
+            let mut receiver = MessageReceiver::new(prefix, &from_addr);
+            let message = receiver.init(&bytes::Bytes::from(payload.clone())).unwrap();
+            for submessage in &message.submessages {
+                if let crate::rtps::messages::submessage_body::SubmessageBody::NackFrag(nack_frag) =
+                    &submessage.body
+                {
+                    requested.extend(nack_frag.fragment_number_state.extract_numbers());
+                }
+            }
+        }
+
+        assert_eq!(
+            requested,
+            vec![2],
+            "the reader must ask only for the missing fragments the HEARTBEAT_FRAG announced"
+        );
     }
 
     /// The oldest incomplete sample is the one the writer drops next; asking only for it failed.

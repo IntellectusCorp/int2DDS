@@ -20,7 +20,7 @@ use crate::{
     },
     infrastructure::history_cache::HistoryCache,
     rtps::{
-        common::{guid::Guid, rtps_error_code::RtpsResult, time::RtpsDuration},
+        common::{guid::Guid, locator::Locator, rtps_error_code::RtpsResult, time::RtpsDuration},
         entities::{
             endpoint::Endpoint,
             entity::Entity,
@@ -44,6 +44,8 @@ pub(crate) trait Reader: Entity + Endpoint + Debug + Any {
     fn nack_frag_max_retries(&self) -> u32;
     fn matched_writer_is_matched(&self, writer_guid: Guid) -> bool;
     fn matched_writers_guids(&self) -> Vec<Guid>;
+    /// The multicast locators this Reader listens on, lent rather than copied.
+    fn multicast_locators(&self) -> &[Locator];
     fn on_change(&self, change: Arc<CacheChange>);
 
     // Mark that a callback-producing access to this reader has started. Balanced by
